@@ -1,0 +1,189 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>AGY 本地采集器 · 额度监控</title>
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%232563eb'/%3E%3Ctext x='16' y='21' text-anchor='middle' font-family='sans-serif' font-weight='700' font-size='14' fill='white'%3EAQ%3C/text%3E%3C/svg%3E" />
+  <link rel="stylesheet" href="/static/css/style.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-inner">
+      <div class="brand">
+        <div class="brand-mark">AQ</div>
+        <div>
+          <div class="brand-title">AGY 本地采集器</div>
+          <div class="brand-sub" id="agent-subtitle">只读增量扫描 · 严格隐私脱敏</div>
+        </div>
+      </div>
+      <div class="topbar-actions">
+        <button id="btn-pause-toggle" class="switch-pill" type="button">
+          <span id="pause-dot" class="dot dot-ok"></span>
+          <span id="pause-label">上报中（拼车模式）</span>
+        </button>
+        <button id="btn-manual-sync" class="btn btn-primary" type="button">立即扫描同步</button>
+        <button id="btn-agent-calibrate" class="btn btn-warn hidden" type="button">撞限流校准</button>
+      </div>
+    </div>
+  </header>
+
+  <main class="container">
+    <!-- 状态提示条 -->
+    <div id="agent-alert" class="banner banner-warn hidden"></div>
+
+    <!-- 窗口与池子筛选（同时作用于本机用量与全队看板） -->
+    <div class="filter-bar">
+      <div class="segmented" id="agent-window-filter">
+        <button class="seg-btn" data-window="5h" type="button">5 小时</button>
+        <button class="seg-btn active" data-window="7d" type="button">7 天滚动</button>
+        <button class="seg-btn" data-window="today" type="button">今日</button>
+        <button class="seg-btn" data-window="30d" type="button">近 30 天</button>
+      </div>
+      <div class="segmented" id="agent-pool-filter">
+        <button class="seg-btn active" data-pool="all" type="button">全部合并</button>
+        <button class="seg-btn" data-pool="gemini" type="button">Gemini 池</button>
+        <button class="seg-btn" data-pool="claude_gpt" type="button">Claude &amp; GPT 池</button>
+      </div>
+    </div>
+
+    <!-- 本机统计 + 远端连接与目录配置 -->
+    <section class="agent-grid">
+      <article class="card">
+        <div class="card-header">
+          <div>
+            <h2 class="card-title">本机实时用量</h2>
+            <div class="card-subtitle" id="local-scan-meta">等待扫描...</div>
+          </div>
+          <span id="remote-status-badge" class="badge badge-neutral">纯本地模式</span>
+        </div>
+
+        <div class="metric-big num" id="local-total-cost">$0.00</div>
+        <div class="kv-row" id="local-pool-split"></div>
+
+        <div class="token-strip" style="margin-top:14px">
+          <div>
+            <div class="token-cell-label">已扫描总记录</div>
+            <div class="token-cell-val num" id="stat-total">0</div>
+          </div>
+          <div>
+            <div class="token-cell-label">已同步拼车服</div>
+            <div class="token-cell-val num" id="stat-synced">0</div>
+          </div>
+          <div>
+            <div class="token-cell-label">待同步队列</div>
+            <div class="token-cell-val num" id="stat-pending">0</div>
+          </div>
+          <div>
+            <div class="token-cell-label">个人号已跳过</div>
+            <div class="token-cell-val num" id="stat-skipped">0</div>
+          </div>
+        </div>
+
+        <div style="margin-top:16px">
+          <div class="card-subtitle" style="margin-bottom:8px">本机模型使用拆解</div>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>模型</th>
+                  <th class="hide-mobile">池子</th>
+                  <th class="text-right hide-mobile">调用</th>
+                  <th class="text-right">等值额度</th>
+                </tr>
+              </thead>
+              <tbody id="local-models-tbody"></tbody>
+            </table>
+          </div>
+        </div>
+      </article>
+
+      <div class="stack-col">
+        <article class="card">
+          <div class="card-header">
+            <h2 class="card-title">远端拼车服务端绑定</h2>
+            <span class="card-subtitle">可选 · 不填即纯本地模式</span>
+          </div>
+          <form id="agent-config-form">
+            <div class="field">
+              <label for="cfg-server-url">服务端地址</label>
+              <input id="cfg-server-url" class="input" type="url" placeholder="例如：http://127.0.0.1:8096 或 https://quota.example.com" />
+            </div>
+            <div class="field">
+              <label for="cfg-token">我的专属 Token <span id="cfg-token-hint" class="card-subtitle"></span></label>
+              <input id="cfg-token" class="input" type="password" placeholder="粘贴 agy_mem_...（留空则保持当前已存 Token）" />
+            </div>
+            <div class="field">
+              <label for="cfg-extra-dirs">追加自定义扫描目录（每行一个，可选）</label>
+              <textarea id="cfg-extra-dirs" class="textarea" placeholder="自动已覆盖 AGY 桌面端、CLI 与 Orca 目录，一般无需填写"></textarea>
+            </div>
+            <div style="display:flex;gap:8px;flex-wrap:wrap;">
+              <button class="btn btn-primary" type="submit">保存并立即同步</button>
+              <button id="btn-clear-remote" class="btn" type="button">切换为纯本地</button>
+            </div>
+          </form>
+        </article>
+
+        <article class="card">
+          <div class="card-header" style="margin-bottom:6px">
+            <h2 class="card-title">只读扫描路径状态</h2>
+            <span class="card-subtitle">不修改任何 AGY 文件</span>
+          </div>
+          <div id="sources-list" class="source-list"></div>
+        </article>
+      </div>
+    </section>
+
+    <!-- 同屏展示：全队 4 人拼车对比看板 -->
+    <div class="section-head">
+      <h2 class="section-title">全队 4 人拼车对比看板</h2>
+      <span class="card-subtitle" id="team-section-sub">绑定服务端后自动同步展示</span>
+    </div>
+    <section id="team-section"></section>
+  </main>
+
+  <!-- 本地触发撞限流校准弹窗 -->
+  <div id="agent-cal-modal" class="modal-backdrop hidden">
+    <div class="modal">
+      <div class="modal-header">
+        <h3 class="modal-title">上报撞限流 · 校准全队 20x 池子</h3>
+        <button class="btn btn-sm" id="btn-close-agent-cal" type="button">关闭</button>
+      </div>
+      <form id="agent-cal-form">
+        <div class="modal-body">
+          <div class="form-grid-2">
+            <div class="field">
+              <label for="acal-pool">配额池</label>
+              <select id="acal-pool" class="select">
+                <option value="gemini">Gemini 池</option>
+                <option value="claude_gpt">Claude &amp; GPT 池</option>
+              </select>
+            </div>
+            <div class="field">
+              <label for="acal-window">限流窗口</label>
+              <select id="acal-window" class="select">
+                <option value="5h">5 小时短窗</option>
+                <option value="7d">7 天周限流</option>
+              </select>
+            </div>
+          </div>
+          <div class="field">
+            <label for="acal-note">备注（可选）</label>
+            <input id="acal-note" class="input" type="text" placeholder="记录当时的使用场景" />
+          </div>
+          <label class="checkbox-row">
+            <input id="acal-adopt" type="checkbox" checked />
+            <span>立即采纳为该池子的最新 20x 容量基准</span>
+          </label>
+        </div>
+        <div class="modal-footer">
+          <button class="btn" id="btn-cancel-agent-cal" type="button">取消</button>
+          <button class="btn btn-primary" type="submit">提交校准</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <script type="module" src="/static/js/agent.js"></script>
+</body>
+</html>

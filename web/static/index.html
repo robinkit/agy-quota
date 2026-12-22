@@ -1,0 +1,341 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>AGY 拼车额度监控</title>
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%232563eb'/%3E%3Ctext x='16' y='21' text-anchor='middle' font-family='sans-serif' font-weight='700' font-size='14' fill='white'%3EAQ%3C/text%3E%3C/svg%3E" />
+  <link rel="stylesheet" href="/static/css/style.css" />
+</head>
+<body>
+  <!-- 登录视图 -->
+  <main id="login-view" class="login-shell hidden">
+    <section class="card login-card">
+      <div class="login-header">
+        <div class="brand-mark">AQ</div>
+        <div>
+          <div class="brand-title">AGY 拼车额度监控</div>
+          <div class="brand-sub">Ultra 20x 四人透明记账 · 每人 5x 公平分摊</div>
+        </div>
+      </div>
+      <p class="login-desc">请输入管理员分配给你的专属一行 Token 登录看板。采集器上报与网页登录共用同一条 Token。</p>
+      <form id="login-form">
+        <div class="field">
+          <label for="login-token">专属 Token</label>
+          <input id="login-token" class="input" type="password" placeholder="agy_adm_... 或 agy_mem_..." autocomplete="current-password" required />
+        </div>
+        <button id="login-submit" class="btn btn-primary" type="submit" style="width:100%;padding:10px 14px;">登录看板</button>
+        <div id="login-error" class="error-text hidden"></div>
+      </form>
+      <div class="hint" style="margin-top:16px;padding-top:12px;border-top:1px solid var(--border)">
+        隐私承诺：本工具仅统计本机脱敏后的 Token 数量与模型名称，绝不读取或上传任何对话正文、思维链、代码路径或项目名称。
+      </div>
+    </section>
+  </main>
+
+  <!-- 主看板视图 -->
+  <div id="app-view" class="hidden">
+    <header class="topbar">
+      <div class="topbar-inner">
+        <div class="brand">
+          <div class="brand-mark">AQ</div>
+          <div>
+            <div class="brand-title">AGY 拼车额度监控</div>
+            <div class="brand-sub" id="topbar-user-info">Ultra 20x · 4 人拼车透明账本</div>
+          </div>
+        </div>
+        <div class="topbar-actions">
+          <button id="btn-open-calibrate" class="btn btn-warn" type="button">刚刚撞限流了（校准 20x 池子）</button>
+          <button id="btn-open-admin" class="btn hidden" type="button">管理设置</button>
+          <button id="btn-refresh" class="btn" type="button">刷新</button>
+          <button id="btn-logout" class="btn" type="button">退出</button>
+        </div>
+      </div>
+    </header>
+
+    <main class="container">
+      <!-- 时间窗口与池子筛选 -->
+      <div class="filter-bar">
+        <div class="segmented" id="window-filter" role="tablist" aria-label="时间窗口">
+          <button class="seg-btn" data-window="5h" type="button">5 小时</button>
+          <button class="seg-btn active" data-window="7d" type="button">7 天滚动</button>
+          <button class="seg-btn" data-window="today" type="button">今日</button>
+          <button class="seg-btn" data-window="30d" type="button">近 30 天</button>
+        </div>
+        <div class="segmented" id="pool-filter" role="tablist" aria-label="配额池筛选">
+          <button class="seg-btn active" data-pool="all" type="button">全部合并</button>
+          <button class="seg-btn" data-pool="gemini" type="button">Gemini 池</button>
+          <button class="seg-btn" data-pool="claude_gpt" type="button">Claude &amp; GPT 池</button>
+        </div>
+      </div>
+
+      <!-- 未配置模型提醒 -->
+      <div id="unconfigured-banner" class="banner banner-warn hidden">
+        <span id="unconfigured-text"></span>
+        <button id="btn-banner-pricing" class="btn btn-sm hidden" type="button">去配置单价</button>
+      </div>
+
+      <!-- 顶部 20x 总池与双池概览卡片 -->
+      <section class="summary-grid" id="summary-grid"></section>
+
+      <!-- 4 位成员配额进度卡片 -->
+      <div class="section-head">
+        <h2 class="section-title">成员配额进度（每人 5x 均摊对比）</h2>
+        <span class="card-subtitle" id="window-range-label"></span>
+      </div>
+      <section class="members-grid" id="members-grid"></section>
+
+      <!-- 底部趋势图、模型分布与限流校准时间线 -->
+      <section class="analytics-grid">
+        <div class="stack-col">
+          <article class="card">
+            <div class="card-header">
+              <h3 class="card-title" id="trend-title">每日等值消耗趋势</h3>
+              <span class="card-subtitle">单位：等值美元（东八区）</span>
+            </div>
+            <div id="trend-chart" class="trend-chart"></div>
+            <div class="trend-legend">
+              <span class="legend-item"><span class="legend-swatch" style="background:var(--gemini)"></span>Gemini 池</span>
+              <span class="legend-item"><span class="legend-swatch" style="background:var(--claude)"></span>Claude &amp; GPT 池</span>
+            </div>
+          </article>
+
+          <article class="card">
+            <div class="card-header">
+              <h3 class="card-title">全队模型消耗拆解</h3>
+              <span class="card-subtitle">按当前生效单价实时重算</span>
+            </div>
+            <div class="table-wrap">
+              <table>
+                <thead>
+                  <tr>
+                    <th>模型</th>
+                    <th class="hide-mobile">所属池</th>
+                    <th class="text-right hide-mobile">输入</th>
+                    <th class="text-right hide-mobile">缓存读</th>
+                    <th class="text-right hide-mobile">输出</th>
+                    <th class="text-right">等值额度</th>
+                  </tr>
+                </thead>
+                <tbody id="models-tbody"></tbody>
+              </table>
+            </div>
+          </article>
+        </div>
+
+        <div class="stack-col">
+          <article class="card">
+            <div class="card-header">
+              <h3 class="card-title">限流事件与 20x 池子校准记录</h3>
+              <span class="card-subtitle">自动 429 采集 + 手动校准</span>
+            </div>
+            <div id="events-timeline" class="timeline"></div>
+          </article>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <!-- 撞限流校准弹窗 -->
+  <div id="calibrate-modal" class="modal-backdrop hidden">
+    <div class="modal">
+      <div class="modal-header">
+        <h3 class="modal-title">撞限流校准 20x 池子容量</h3>
+        <button class="btn btn-sm" data-close-modal="calibrate-modal" type="button">关闭</button>
+      </div>
+      <form id="calibrate-form">
+        <div class="modal-body">
+          <p class="card-subtitle" style="margin:0 0 14px">
+            当任意成员触发 AGY 限流时，点击提交即可立刻记录当前窗口内全队总消耗作为 20x 池子的真实容量样本。
+          </p>
+          <div class="form-grid-2">
+            <div class="field">
+              <label for="cal-pool">触发限流的配额池</label>
+              <select id="cal-pool" class="select">
+                <option value="gemini">Gemini 池</option>
+                <option value="claude_gpt">Claude &amp; GPT 池</option>
+              </select>
+            </div>
+            <div class="field">
+              <label for="cal-window">判断限流窗口</label>
+              <select id="cal-window" class="select">
+                <option value="5h">5 小时短窗限流</option>
+                <option value="7d">7 天周限流</option>
+              </select>
+            </div>
+          </div>
+          <div class="field">
+            <label for="cal-note">备注（可选）</label>
+            <input id="cal-note" class="input" type="text" placeholder="例如：连续跑 Carbon 高档后触发 429" />
+          </div>
+          <label class="checkbox-row">
+            <input id="cal-adopt" type="checkbox" checked />
+            <span>立即采纳当前窗口全队总消耗为该池子的最新 20x 容量基准</span>
+          </label>
+          <div id="cal-error" class="error-text hidden"></div>
+        </div>
+        <div class="modal-footer">
+          <button class="btn" data-close-modal="calibrate-modal" type="button">取消</button>
+          <button class="btn btn-primary" type="submit">记录并校准</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- 管理员设置弹窗 -->
+  <div id="admin-modal" class="modal-backdrop hidden">
+    <div class="modal modal-lg">
+      <div class="modal-header">
+        <h3 class="modal-title">管理员后台设置</h3>
+        <button class="btn btn-sm" data-close-modal="admin-modal" type="button">关闭</button>
+      </div>
+      <div class="modal-body">
+        <div class="tabs" id="admin-tabs">
+          <button class="tab-btn active" data-tab="members" type="button">成员与 Token</button>
+          <button class="tab-btn" data-tab="pricing" type="button">模型单价表</button>
+          <button class="tab-btn" data-tab="pools" type="button">20x 池子容量</button>
+        </div>
+
+        <!-- 一次性 Token 展示区 -->
+        <div id="one-time-token-box" class="banner banner-info hidden" style="flex-direction:column;align-items:stretch;">
+          <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;">
+            <strong id="one-time-token-title">新生成的专属 Token（仅展示一次，请立即发给对应成员）</strong>
+            <button id="btn-copy-token" class="btn btn-sm btn-primary" type="button">复制 Token</button>
+          </div>
+          <div id="one-time-token-value" class="token-reveal-box"></div>
+        </div>
+
+        <!-- Tab 1: 成员管理 -->
+        <div id="tab-members">
+          <form id="add-member-form" class="card" style="box-shadow:none;background:var(--surface-subtle);margin-bottom:14px;">
+            <div class="form-grid-3">
+              <div class="field" style="margin-bottom:0">
+                <label for="new-member-name">新成员昵称</label>
+                <input id="new-member-name" class="input" type="text" placeholder="如：老王 / Alice" required />
+              </div>
+              <div class="field" style="margin-bottom:0">
+                <label for="new-member-weight">分摊权重（默认 1.0）</label>
+                <input id="new-member-weight" class="input" type="number" step="0.1" min="0.1" value="1.0" required />
+              </div>
+              <div class="field" style="margin-bottom:0">
+                <label for="new-member-role">角色</label>
+                <div class="input-row">
+                  <select id="new-member-role" class="select">
+                    <option value="member">普通成员</option>
+                    <option value="admin">管理员</option>
+                  </select>
+                  <button class="btn btn-primary" type="submit">新增</button>
+                </div>
+              </div>
+            </div>
+          </form>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>成员</th>
+                  <th>角色</th>
+                  <th>权重</th>
+                  <th>Token 前缀</th>
+                  <th>状态</th>
+                  <th class="text-right">操作</th>
+                </tr>
+              </thead>
+              <tbody id="admin-members-tbody"></tbody>
+            </table>
+          </div>
+        </div>
+
+        <!-- Tab 2: 模型单价 -->
+        <div id="tab-pricing" class="hidden">
+          <p class="card-subtitle" style="margin:0 0 12px">单位：USD / 1M tokens（优先精确匹配，其次最长前缀匹配）。修改后历史统计立即按新价格重算。</p>
+          <form id="upsert-pricing-form" class="card" style="box-shadow:none;background:var(--surface-subtle);margin-bottom:14px;">
+            <div class="form-grid-3">
+              <div class="field">
+                <label for="price-pattern">模型前缀 / 名称</label>
+                <input id="price-pattern" class="input" type="text" placeholder="如 gemini-4-carbon" required />
+              </div>
+              <div class="field">
+                <label for="price-pool">所属池子</label>
+                <select id="price-pool" class="select">
+                  <option value="gemini">Gemini 池</option>
+                  <option value="claude_gpt">Claude &amp; GPT 池</option>
+                </select>
+              </div>
+              <div class="field">
+                <label for="price-note">备注</label>
+                <input id="price-note" class="input" type="text" placeholder="可选说明" />
+              </div>
+            </div>
+            <div class="form-grid-3">
+              <div class="field" style="margin-bottom:0">
+                <label for="price-in">输入单价 ($/1M)</label>
+                <input id="price-in" class="input" type="number" step="0.001" min="0" value="2.00" required />
+              </div>
+              <div class="field" style="margin-bottom:0">
+                <label for="price-cache">缓存读单价 ($/1M)</label>
+                <input id="price-cache" class="input" type="number" step="0.001" min="0" value="0.10" required />
+              </div>
+              <div class="field" style="margin-bottom:0">
+                <label for="price-out">输出单价 ($/1M)</label>
+                <div class="input-row">
+                  <input id="price-out" class="input" type="number" step="0.001" min="0" value="10.00" required />
+                  <button class="btn btn-primary" type="submit">保存</button>
+                </div>
+              </div>
+            </div>
+          </form>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>匹配前缀</th>
+                  <th>池子</th>
+                  <th class="text-right">输入</th>
+                  <th class="text-right">缓存读</th>
+                  <th class="text-right">输出</th>
+                  <th class="text-right">操作</th>
+                </tr>
+              </thead>
+              <tbody id="admin-pricing-tbody"></tbody>
+            </table>
+          </div>
+        </div>
+
+        <!-- Tab 3: 池子容量设置 -->
+        <div id="tab-pools" class="hidden">
+          <p class="card-subtitle" style="margin:0 0 12px">可在此直接手动设定两个 20x 配额池的 5 小时短窗与 7 天周容量基准（等值美元），成员的 5x 个人上限将按分摊权重自动折算。</p>
+          <div class="form-grid-2">
+            <form id="pool-form-gemini" class="card" style="box-shadow:none;background:var(--surface-subtle);">
+              <h4 style="margin:0 0 12px">Gemini 池（20x 总容量）</h4>
+              <div class="field">
+                <label for="cap-gemini-5h">5 小时容量基准 (USD)</label>
+                <input id="cap-gemini-5h" class="input" type="number" step="0.5" min="1" required />
+              </div>
+              <div class="field">
+                <label for="cap-gemini-7d">7 天容量基准 (USD)</label>
+                <input id="cap-gemini-7d" class="input" type="number" step="1" min="1" required />
+              </div>
+              <button class="btn btn-primary" type="submit">保存 Gemini 池基准</button>
+            </form>
+            <form id="pool-form-claude" class="card" style="box-shadow:none;background:var(--surface-subtle);">
+              <h4 style="margin:0 0 12px">Claude &amp; GPT 池（20x 总容量）</h4>
+              <div class="field">
+                <label for="cap-claude-5h">5 小时容量基准 (USD)</label>
+                <input id="cap-claude-5h" class="input" type="number" step="0.5" min="1" required />
+              </div>
+              <div class="field">
+                <label for="cap-claude-7d">7 天容量基准 (USD)</label>
+                <input id="cap-claude-7d" class="input" type="number" step="1" min="1" required />
+              </div>
+              <button class="btn btn-primary" type="submit">保存 Claude &amp; GPT 池基准</button>
+            </form>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <script type="module" src="/static/js/server.js"></script>
+</body>
+</html>
