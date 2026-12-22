@@ -26,6 +26,8 @@ type UsageRecord struct {
 	InputTokens     int64  `json:"input_tokens"`
 	CacheReadTokens int64  `json:"cache_read_tokens"`
 	OutputTokens    int64  `json:"output_tokens"`
+	// AccountEmail 仅用于采集器本机账号过滤归属，标记 json:"-" 绝不序列化上传至服务端。
+	AccountEmail string `json:"-"`
 }
 
 // RateLimitRecord 仅保留脱敏后的限流事件元数据，绝不包含原始错误正文。
@@ -35,6 +37,8 @@ type RateLimitRecord struct {
 	CreatedAt     string `json:"created_at"`
 	Pool          string `json:"pool"`
 	ErrorCategory string `json:"error_category"`
+	// AccountEmail 仅用于采集器本机账号过滤归属，标记 json:"-" 绝不序列化上传至服务端。
+	AccountEmail string `json:"-"`
 }
 
 // SourceRoot 描述一个待扫描目录及其来源类型。

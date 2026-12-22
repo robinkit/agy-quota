@@ -3,11 +3,70 @@ package server
 import (
 	"net/http"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/agy-quota/agy-quota/internal/pricing"
 	"github.com/agy-quota/agy-quota/internal/storage"
 )
+
+func (s *Server) handleAdminGetSettings(w http.ResponseWriter, r *http.Request, _ *storage.Member) {
+	settings, err := s.store.GetAccountFilterSettings()
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "读取全局设置失败")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"settings": settings,
+	})
+}
+
+type updateAdminSettingsRequest struct {
+	BoundAccounts      any   `json:"bound_accounts"`
+	StrictAccountMatch *bool `json:"strict_account_match"`
+}
+
+func (s *Server) handleAdminUpdateSettings(w http.ResponseWriter, r *http.Request, _ *storage.Member) {
+	var req updateAdminSettingsRequest
+	if err := decodeJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "参数格式无效")
+		return
+	}
+
+	var rawAccounts string
+	switch v := req.BoundAccounts.(type) {
+	case string:
+		rawAccounts = v
+	case []any:
+		parts := make([]string, 0, len(v))
+		for _, item := range v {
+			if str, ok := item.(string); ok && strings.TrimSpace(str) != "" {
+				parts = append(parts, str)
+			}
+		}
+		rawAccounts = strings.Join(parts, ",")
+	case nil:
+		rawAccounts = ""
+	default:
+		writeError(w, http.StatusBadRequest, "bound_accounts 必须为逗号分隔字符串或字符串数组")
+		return
+	}
+
+	strict := true
+	if req.StrictAccountMatch != nil {
+		strict = *req.StrictAccountMatch
+	}
+
+	saved, err := s.store.SaveAccountFilterSettings(rawAccounts, strict)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "保存全局设置失败: "+err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":       true,
+		"settings": saved,
+	})
+}
 
 func (s *Server) handleAdminListMembers(w http.ResponseWriter, r *http.Request, _ *storage.Member) {
 	members, err := s.store.ListMembers()

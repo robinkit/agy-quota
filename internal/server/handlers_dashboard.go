@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/agy-quota/agy-quota/internal/pricing"
+	"github.com/agy-quota/agy-quota/internal/scanner"
 	"github.com/agy-quota/agy-quota/internal/storage"
 )
 
@@ -40,11 +41,14 @@ type MemberCard struct {
 	OutputTokens    int64            `json:"output_tokens"`
 	CacheHitRate    float64          `json:"cache_hit_rate"`
 	EventCount      int              `json:"event_count"`
-	HeartbeatStatus string           `json:"heartbeat_status"`
-	LastHeartbeatAt string           `json:"last_heartbeat_at"`
-	AgentVersion    string           `json:"agent_version"`
-	AgentOS         string           `json:"agent_os"`
-	Models          []ModelBreakdown `json:"models"`
+	HeartbeatStatus    string           `json:"heartbeat_status"`
+	LastHeartbeatAt    string           `json:"last_heartbeat_at"`
+	AgentVersion       string           `json:"agent_version"`
+	AgentOS            string           `json:"agent_os"`
+	AccountMatchStatus string           `json:"account_match_status"`
+	AccountMasked      string           `json:"account_masked"`
+	FilteredCount      int              `json:"filtered_count"`
+	Models             []ModelBreakdown `json:"models"`
 }
 
 // PoolSummary 描述单个配额池的窗口消耗与容量基准。
@@ -87,21 +91,31 @@ type TeamSummary struct {
 	Pools           map[string]PoolSummary `json:"pools"`
 }
 
+// DashboardAccountFilter 描述展示在看板上的全局账号绑定过滤状态。
+type DashboardAccountFilter struct {
+	Enabled            bool     `json:"enabled"`
+	BoundAccounts      []string `json:"bound_accounts"`
+	BoundAccountsMask  []string `json:"bound_accounts_mask"`
+	StrictAccountMatch bool     `json:"strict_account_match"`
+	UpdatedAt          string   `json:"updated_at"`
+}
+
 // DashboardResponse 为主看板完整响应体。
 type DashboardResponse struct {
-	Window             string                      `json:"window"`
-	Pool               string                      `json:"pool"`
-	WindowStart        string                      `json:"window_start"`
-	WindowEnd          string                      `json:"window_end"`
-	Timezone           string                      `json:"timezone"`
-	CurrentMember      *storage.Member             `json:"current_member"`
-	Team               TeamSummary                 `json:"team"`
-	Members            []MemberCard                `json:"members"`
-	Models             []ModelBreakdown            `json:"models"`
-	UnconfiguredModels []string                    `json:"unconfigured_models"`
-	Trend              []TrendBucket               `json:"trend"`
-	RecentRateLimits   []storage.RateLimitEventRow `json:"recent_rate_limits"`
-	RecentCalibrations []storage.PoolCalibration   `json:"recent_calibrations"`
+	Window             string                         `json:"window"`
+	Pool               string                         `json:"pool"`
+	WindowStart        string                         `json:"window_start"`
+	WindowEnd          string                         `json:"window_end"`
+	Timezone           string                         `json:"timezone"`
+	CurrentMember      *storage.Member                `json:"current_member"`
+	AccountFilter      DashboardAccountFilter         `json:"account_filter"`
+	Team               TeamSummary                    `json:"team"`
+	Members            []MemberCard                   `json:"members"`
+	Models             []ModelBreakdown               `json:"models"`
+	UnconfiguredModels []string                       `json:"unconfigured_models"`
+	Trend              []TrendBucket                  `json:"trend"`
+	RecentRateLimits   []storage.RateLimitEventRow    `json:"recent_rate_limits"`
+	RecentCalibrations []storage.PoolCalibration      `json:"recent_calibrations"`
 	PoolSettings       map[string]storage.PoolSetting `json:"pool_settings"`
 }
 
@@ -366,11 +380,14 @@ func (s *Server) handleDashboard(w http.ResponseWriter, r *http.Request, current
 			OutputTokens:    acc.outTok,
 			CacheHitRate:    calcCacheHitRate(acc.inTok, acc.cacheTok),
 			EventCount:      acc.events,
-			HeartbeatStatus: resolveHeartbeatStatus(m.LastHeartbeatAt, nowUTC),
-			LastHeartbeatAt: m.LastHeartbeatAt,
-			AgentVersion:    m.AgentVersion,
-			AgentOS:         m.AgentOS,
-			Models:          sortModelBreakdown(acc.modelStats),
+			HeartbeatStatus:    resolveHeartbeatStatus(m.LastHeartbeatAt, nowUTC),
+			LastHeartbeatAt:    m.LastHeartbeatAt,
+			AgentVersion:       m.AgentVersion,
+			AgentOS:            m.AgentOS,
+			AccountMatchStatus: m.AccountMatchStatus,
+			AccountMasked:      m.AccountMasked,
+			FilteredCount:      m.FilteredCount,
+			Models:             sortModelBreakdown(acc.modelStats),
 		})
 	}
 	// 按等值消耗从高到低排序，消耗相同时按 ID 稳定排序。
@@ -398,6 +415,16 @@ func (s *Server) handleDashboard(w http.ResponseWriter, r *http.Request, current
 
 	recentLimits, _ := s.store.ListRecentRateLimits(15)
 	recentCals, _ := s.store.ListRecentCalibrations(15)
+	accSettings, _ := s.store.GetAccountFilterSettings()
+
+	boundMasks := make([]string, 0, len(accSettings.BoundAccounts))
+	for _, e := range accSettings.BoundAccounts {
+		boundMasks = append(boundMasks, scanner.MaskEmail(e))
+	}
+	visibleBound := boundMasks
+	if currentMember != nil && currentMember.Role == "admin" {
+		visibleBound = accSettings.BoundAccounts
+	}
 
 	writeJSON(w, http.StatusOK, DashboardResponse{
 		Window:        window,
@@ -406,6 +433,13 @@ func (s *Server) handleDashboard(w http.ResponseWriter, r *http.Request, current
 		WindowEnd:     endUTC.UTC().Format(time.RFC3339),
 		Timezone:      "Asia/Shanghai (UTC+8)",
 		CurrentMember: currentMember,
+		AccountFilter: DashboardAccountFilter{
+			Enabled:            len(accSettings.BoundAccounts) > 0,
+			BoundAccounts:      visibleBound,
+			BoundAccountsMask:  boundMasks,
+			StrictAccountMatch: accSettings.StrictAccountMatch,
+			UpdatedAt:          accSettings.UpdatedAt,
+		},
 		Team: TeamSummary{
 			TotalCostUSD:    round4(teamCost),
 			PoolCapUSD:      round2(selectedCapUSD),

@@ -20,17 +20,28 @@ import (
 
 // Member 表示拼车成员记录（数据库不存明文 Token，仅存 SHA-256 哈希）。
 type Member struct {
-	ID              int64   `json:"id"`
-	Name            string  `json:"name"`
-	Role            string  `json:"role"`
-	ShareWeight     float64 `json:"share_weight"`
-	TokenHash       string  `json:"-"`
-	TokenPrefix     string  `json:"token_prefix"`
-	Enabled         bool    `json:"enabled"`
-	LastHeartbeatAt string  `json:"last_heartbeat_at"`
-	AgentVersion    string  `json:"agent_version"`
-	AgentOS         string  `json:"agent_os"`
-	CreatedAt       string  `json:"created_at"`
+	ID                 int64   `json:"id"`
+	Name               string  `json:"name"`
+	Role               string  `json:"role"`
+	ShareWeight        float64 `json:"share_weight"`
+	TokenHash          string  `json:"-"`
+	TokenPrefix        string  `json:"token_prefix"`
+	Enabled            bool    `json:"enabled"`
+	LastHeartbeatAt    string  `json:"last_heartbeat_at"`
+	AgentVersion       string  `json:"agent_version"`
+	AgentOS            string  `json:"agent_os"`
+	AccountMatchStatus string  `json:"account_match_status"`
+	AccountMasked      string  `json:"account_masked"`
+	FilteredCount      int     `json:"filtered_count"`
+	CreatedAt          string  `json:"created_at"`
+}
+
+// AccountFilterSettings 表示团队全局的 Google 账号绑定与过滤规则。
+type AccountFilterSettings struct {
+	BoundAccounts      []string `json:"bound_accounts"`
+	BoundAccountsRaw   string   `json:"bound_accounts_raw"`
+	StrictAccountMatch bool     `json:"strict_account_match"`
+	UpdatedAt          string   `json:"updated_at"`
 }
 
 // UsageEventRow 表示服务端持久化的单条模型调用记录。
@@ -146,7 +157,16 @@ CREATE TABLE IF NOT EXISTS members (
 	last_heartbeat_at TEXT NOT NULL DEFAULT '',
 	agent_version TEXT NOT NULL DEFAULT '',
 	agent_os TEXT NOT NULL DEFAULT '',
+	account_match_status TEXT NOT NULL DEFAULT '',
+	account_masked TEXT NOT NULL DEFAULT '',
+	filtered_count INTEGER NOT NULL DEFAULT 0,
 	created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS settings (
+	key TEXT PRIMARY KEY,
+	value TEXT NOT NULL DEFAULT '',
+	updated_at TEXT NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS sessions (
@@ -225,7 +245,40 @@ CREATE INDEX IF NOT EXISTS idx_pool_calibrations_created_at ON pool_calibrations
 	if _, err := s.db.Exec(schema); err != nil {
 		return fmt.Errorf("数据库建表失败: %w", err)
 	}
+	// 兼容旧版数据库平滑增量补齐列。
+	alterCols := [][3]string{
+		{"members", "account_match_status", "TEXT NOT NULL DEFAULT ''"},
+		{"members", "account_masked", "TEXT NOT NULL DEFAULT ''"},
+		{"members", "filtered_count", "INTEGER NOT NULL DEFAULT 0"},
+	}
+	for _, c := range alterCols {
+		if err := ensureTableColumn(s.db, c[0], c[1], c[2]); err != nil {
+			return fmt.Errorf("迁移表 %s.%s 失败: %w", c[0], c[1], err)
+		}
+	}
 	return nil
+}
+
+func ensureTableColumn(db *sql.DB, table, column, colDef string) error {
+	rows, err := db.Query(fmt.Sprintf("PRAGMA table_info(%s)", table))
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var cid int
+		var name, ctype string
+		var notnull, pk int
+		var dflt sql.NullString
+		if err := rows.Scan(&cid, &name, &ctype, &notnull, &dflt, &pk); err != nil {
+			return err
+		}
+		if strings.EqualFold(name, column) {
+			return nil
+		}
+	}
+	_, err = db.Exec(fmt.Sprintf("ALTER TABLE %s ADD COLUMN %s %s", table, column, colDef))
+	return err
 }
 
 // HashToken 返回明文 Token 的 SHA-256 小写十六进制摘要。
@@ -319,7 +372,9 @@ func (s *ServerStore) EnsureBootstrap(envAdminToken string) (generatedAdminToken
 // ListMembers 返回全部成员列表。
 func (s *ServerStore) ListMembers() ([]Member, error) {
 	rows, err := s.db.Query(`
-		SELECT id, name, role, share_weight, token_hash, token_prefix, enabled, last_heartbeat_at, agent_version, agent_os, created_at
+		SELECT id, name, role, share_weight, token_hash, token_prefix, enabled,
+		       last_heartbeat_at, agent_version, agent_os,
+		       account_match_status, account_masked, filtered_count, created_at
 		FROM members ORDER BY CASE WHEN role='admin' THEN 0 ELSE 1 END, id ASC
 	`)
 	if err != nil {
@@ -333,7 +388,8 @@ func (s *ServerStore) ListMembers() ([]Member, error) {
 		var enabled int
 		if err := rows.Scan(
 			&m.ID, &m.Name, &m.Role, &m.ShareWeight, &m.TokenHash, &m.TokenPrefix,
-			&enabled, &m.LastHeartbeatAt, &m.AgentVersion, &m.AgentOS, &m.CreatedAt,
+			&enabled, &m.LastHeartbeatAt, &m.AgentVersion, &m.AgentOS,
+			&m.AccountMatchStatus, &m.AccountMasked, &m.FilteredCount, &m.CreatedAt,
 		); err != nil {
 			return nil, err
 		}
@@ -347,7 +403,9 @@ func (s *ServerStore) ListMembers() ([]Member, error) {
 func (s *ServerStore) GetMemberByToken(plainToken string) (*Member, error) {
 	hash := HashToken(plainToken)
 	return s.scanSingleMember(`
-		SELECT id, name, role, share_weight, token_hash, token_prefix, enabled, last_heartbeat_at, agent_version, agent_os, created_at
+		SELECT id, name, role, share_weight, token_hash, token_prefix, enabled,
+		       last_heartbeat_at, agent_version, agent_os,
+		       account_match_status, account_masked, filtered_count, created_at
 		FROM members WHERE token_hash = ?
 	`, hash)
 }
@@ -355,7 +413,9 @@ func (s *ServerStore) GetMemberByToken(plainToken string) (*Member, error) {
 // GetMemberByID 按 ID 查找成员。
 func (s *ServerStore) GetMemberByID(id int64) (*Member, error) {
 	return s.scanSingleMember(`
-		SELECT id, name, role, share_weight, token_hash, token_prefix, enabled, last_heartbeat_at, agent_version, agent_os, created_at
+		SELECT id, name, role, share_weight, token_hash, token_prefix, enabled,
+		       last_heartbeat_at, agent_version, agent_os,
+		       account_match_status, account_masked, filtered_count, created_at
 		FROM members WHERE id = ?
 	`, id)
 }
@@ -365,7 +425,8 @@ func (s *ServerStore) scanSingleMember(query string, args ...any) (*Member, erro
 	var enabled int
 	err := s.db.QueryRow(query, args...).Scan(
 		&m.ID, &m.Name, &m.Role, &m.ShareWeight, &m.TokenHash, &m.TokenPrefix,
-		&enabled, &m.LastHeartbeatAt, &m.AgentVersion, &m.AgentOS, &m.CreatedAt,
+		&enabled, &m.LastHeartbeatAt, &m.AgentVersion, &m.AgentOS,
+		&m.AccountMatchStatus, &m.AccountMasked, &m.FilteredCount, &m.CreatedAt,
 	)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
@@ -519,6 +580,102 @@ func (s *ServerStore) UpdateHeartbeat(memberID int64, agentVersion, agentOS stri
 		now, strings.TrimSpace(agentVersion), strings.TrimSpace(agentOS), memberID,
 	)
 	return err
+}
+
+// UpdateHeartbeatWithAccountStatus 更新成员心跳及脱敏后的账号匹配状态（仅在匹配时存脱敏掩码，绝不存非目标邮箱）。
+func (s *ServerStore) UpdateHeartbeatWithAccountStatus(memberID int64, agentVersion, agentOS, matchStatus, matchedAccountMask string, filteredCount int) error {
+	now := time.Now().UTC().Format(time.RFC3339)
+	if filteredCount < 0 {
+		filteredCount = 0
+	}
+	// 仅在 matched 状态允许保存匹配到的账号掩码，杜绝意外留存非目标邮箱信息。
+	if matchStatus != "matched" {
+		matchedAccountMask = ""
+	}
+	_, err := s.db.Exec(`
+		UPDATE members
+		SET last_heartbeat_at=?, agent_version=?, agent_os=?,
+		    account_match_status=?, account_masked=?, filtered_count=?
+		WHERE id=?
+	`, now, strings.TrimSpace(agentVersion), strings.TrimSpace(agentOS),
+		strings.TrimSpace(matchStatus), strings.TrimSpace(matchedAccountMask), filteredCount, memberID)
+	return err
+}
+
+// GetAccountFilterSettings 读取团队全局绑定 Google 账号过滤规则。
+func (s *ServerStore) GetAccountFilterSettings() (AccountFilterSettings, error) {
+	out := AccountFilterSettings{
+		BoundAccounts:      []string{},
+		StrictAccountMatch: true,
+	}
+	rows, err := s.db.Query(`SELECT key, value, updated_at FROM settings WHERE key IN ('bound_accounts', 'strict_account_match')`)
+	if err != nil {
+		return out, err
+	}
+	defer rows.Close()
+
+	var latestUpdated string
+	for rows.Next() {
+		var k, v, u string
+		if err := rows.Scan(&k, &v, &u); err != nil {
+			return out, err
+		}
+		if u > latestUpdated {
+			latestUpdated = u
+		}
+		switch k {
+		case "bound_accounts":
+			out.BoundAccounts = scanner.ParseBoundAccounts(v)
+			out.BoundAccountsRaw = scanner.FormatBoundAccounts(out.BoundAccounts)
+		case "strict_account_match":
+			out.StrictAccountMatch = !strings.EqualFold(strings.TrimSpace(v), "false")
+		}
+	}
+	out.UpdatedAt = latestUpdated
+	return out, rows.Err()
+}
+
+// SaveAccountFilterSettings 保存团队全局绑定 Google 账号过滤规则。
+func (s *ServerStore) SaveAccountFilterSettings(boundAccountsRaw string, strict bool) (AccountFilterSettings, error) {
+	parsed := scanner.ParseBoundAccounts(boundAccountsRaw)
+	formatted := scanner.FormatBoundAccounts(parsed)
+	strictVal := "true"
+	if !strict {
+		strictVal = "false"
+	}
+	now := time.Now().UTC().Format(time.RFC3339)
+
+	tx, err := s.db.Begin()
+	if err != nil {
+		return AccountFilterSettings{}, err
+	}
+	defer func() {
+		if err != nil {
+			_ = tx.Rollback()
+		}
+	}()
+
+	for _, kv := range [][2]string{
+		{"bound_accounts", formatted},
+		{"strict_account_match", strictVal},
+	} {
+		if _, err = tx.Exec(`
+			INSERT INTO settings(key, value, updated_at)
+			VALUES(?, ?, ?)
+			ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at
+		`, kv[0], kv[1], now); err != nil {
+			return AccountFilterSettings{}, err
+		}
+	}
+	if err = tx.Commit(); err != nil {
+		return AccountFilterSettings{}, err
+	}
+	return AccountFilterSettings{
+		BoundAccounts:      parsed,
+		BoundAccountsRaw:   formatted,
+		StrictAccountMatch: strict,
+		UpdatedAt:          now,
+	}, nil
 }
 
 // CreateSession 为登录成功的成员签发 Web 会话，返回明文 Cookie 值。

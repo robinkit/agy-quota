@@ -126,6 +126,8 @@ func runAgent(args []string) {
 	paused := fs.Bool("paused", false, "以暂停上报（个人号模式）启动")
 	noDefaultRoots := fs.Bool("no-default-roots", false, "不扫描默认 AGY/Orca 目录（仅扫描 --extra-dir 或配置中的 extra_dirs）")
 	extraDir := fs.String("extra-dir", "", "追加自定义扫描目录（多个目录可用逗号分隔）")
+	boundAccounts := fs.String("bound-accounts", "", "本地指定绑定的 Google 邮箱（逗号分隔，启用本机覆盖过滤）")
+	strictMatch := fs.Bool("strict-account-match", true, "账号过滤严格模式（仅与 --bound-accounts 配合或纯本地模式使用）")
 	_ = fs.Parse(args)
 
 	cfg, err := config.LoadAgentConfig(*cfgPath)
@@ -151,6 +153,12 @@ func runAgent(args []string) {
 				cfg.ExtraDirs = append(cfg.ExtraDirs, d)
 			}
 		}
+	}
+	if strings.TrimSpace(*boundAccounts) != "" {
+		cfg.LocalBoundAccounts = scanner.ParseBoundAccounts(*boundAccounts)
+		v := *strictMatch
+		cfg.LocalStrictAccountMatch = &v
+		cfg.UseLocalAccountOverride = true
 	}
 	cfg.Normalize()
 

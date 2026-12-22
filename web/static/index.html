@@ -69,6 +69,12 @@
         </div>
       </div>
 
+      <!-- 绑定 Google 账号过滤状态条 -->
+      <div id="account-filter-bar" class="account-filter-bar hidden">
+        <div class="account-filter-left" id="account-filter-summary"></div>
+        <button id="btn-open-account-setting" class="btn btn-sm hidden" type="button">配置绑定账号</button>
+      </div>
+
       <!-- 未配置模型提醒 -->
       <div id="unconfigured-banner" class="banner banner-warn hidden">
         <span id="unconfigured-text"></span>
@@ -192,6 +198,7 @@
       <div class="modal-body">
         <div class="tabs" id="admin-tabs">
           <button class="tab-btn active" data-tab="members" type="button">成员与 Token</button>
+          <button class="tab-btn" data-tab="account" type="button">拼车账号绑定</button>
           <button class="tab-btn" data-tab="pricing" type="button">模型单价表</button>
           <button class="tab-btn" data-tab="pools" type="button">20x 池子容量</button>
         </div>
@@ -246,7 +253,37 @@
           </div>
         </div>
 
-        <!-- Tab 2: 模型单价 -->
+        <!-- Tab 2: 拼车 Google 账号绑定 -->
+        <div id="tab-account" class="hidden">
+          <form id="account-settings-form" class="card" style="box-shadow:none;background:var(--surface-subtle);">
+            <div class="card-header" style="margin-bottom:10px">
+              <div>
+                <h4 style="margin:0;font-size:15px">拼车 Google 账号绑定</h4>
+                <div class="card-subtitle">仅统计指定拼车 Google 账号的调用，队友本机其他个人账号会自动跳过不上报</div>
+              </div>
+              <span id="setting-account-badge" class="badge badge-neutral">未配置</span>
+            </div>
+            <div class="field">
+              <label for="setting-bound-accounts">目标 Google 邮箱（支持逗号分隔多个，留空即不过滤）</label>
+              <input id="setting-bound-accounts" class="input" type="text" placeholder="例如：ultra@gmail.com 或 a@gmail.com,b@gmail.com" />
+            </div>
+            <div class="field">
+              <label class="checkbox-row">
+                <input id="setting-strict-match" type="checkbox" checked />
+                <span>严格模式（推荐：未识别到归属账号的历史孤儿记录不计入，避免混入个人号旧记录）</span>
+              </label>
+            </div>
+            <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;margin-top:12px;">
+              <button class="btn btn-primary" type="submit">保存账号绑定设置</button>
+              <span id="setting-account-updated" class="card-subtitle"></span>
+            </div>
+            <div class="banner banner-info" style="margin-top:14px;margin-bottom:0;">
+              <span>提示：保存后所有在线队友的采集器会在 15 秒内自动同步，仅统计该账号用量；非绑定账号会在队友本机直接过滤，绝不上传任何其他私人邮箱。</span>
+            </div>
+          </form>
+        </div>
+
+        <!-- Tab 3: 模型单价 -->
         <div id="tab-pricing" class="hidden">
           <p class="card-subtitle" style="margin:0 0 12px">单位：USD / 1M tokens（优先精确匹配，其次最长前缀匹配）。修改后历史统计立即按新价格重算。</p>
           <form id="upsert-pricing-form" class="card" style="box-shadow:none;background:var(--surface-subtle);margin-bottom:14px;">

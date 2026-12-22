@@ -10,10 +10,29 @@ import (
 )
 
 type ingestRequest struct {
-	AgentVersion string                    `json:"agent_version"`
-	AgentOS      string                    `json:"agent_os"`
-	Usage        []scanner.UsageRecord     `json:"usage"`
-	RateLimits   []scanner.RateLimitRecord `json:"rate_limits"`
+	AgentVersion         string                    `json:"agent_version"`
+	AgentOS              string                    `json:"agent_os"`
+	Usage                []scanner.UsageRecord     `json:"usage"`
+	RateLimits           []scanner.RateLimitRecord `json:"rate_limits"`
+	DetectedAccountMatch *bool                     `json:"detected_account_match,omitempty"`
+	MatchedAccountMask   string                    `json:"matched_account_mask,omitempty"`
+	FilteredCount        int                       `json:"filtered_count,omitempty"`
+	Paused               bool                      `json:"paused,omitempty"`
+}
+
+func (s *Server) handleAgentConfig(w http.ResponseWriter, r *http.Request, member *storage.Member) {
+	settings, err := s.store.GetAccountFilterSettings()
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "读取账号绑定配置失败")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"bound_accounts":       settings.BoundAccounts,
+		"bound_accounts_raw":   settings.BoundAccountsRaw,
+		"strict_account_match": settings.StrictAccountMatch,
+		"updated_at":           settings.UpdatedAt,
+		"member_name":          member.Name,
+	})
 }
 
 func (s *Server) handleIngest(w http.ResponseWriter, r *http.Request, member *storage.Member) {
@@ -23,7 +42,23 @@ func (s *Server) handleIngest(w http.ResponseWriter, r *http.Request, member *st
 		return
 	}
 
-	_ = s.store.UpdateHeartbeat(member.ID, req.AgentVersion, req.AgentOS)
+	accSettings, _ := s.store.GetAccountFilterSettings()
+	matchStatus := ""
+	switch {
+	case req.Paused:
+		matchStatus = "paused"
+	case len(accSettings.BoundAccounts) == 0:
+		matchStatus = "unfiltered"
+	case req.DetectedAccountMatch != nil && *req.DetectedAccountMatch:
+		matchStatus = "matched"
+	case req.DetectedAccountMatch != nil && !*req.DetectedAccountMatch:
+		matchStatus = "mismatched"
+	}
+	matchedMask := ""
+	if matchStatus == "matched" {
+		matchedMask = req.MatchedAccountMask
+	}
+	_ = s.store.UpdateHeartbeatWithAccountStatus(member.ID, req.AgentVersion, req.AgentOS, matchStatus, matchedMask, req.FilteredCount)
 
 	usageInserted, err := s.store.IngestUsageEvents(member.ID, req.Usage)
 	if err != nil {
@@ -51,6 +86,12 @@ func (s *Server) handleIngest(w http.ResponseWriter, r *http.Request, member *st
 		"member_name":          member.Name,
 		"usage_inserted":       usageInserted,
 		"rate_limits_inserted": rlInserted,
+		"agent_config": map[string]any{
+			"bound_accounts":       accSettings.BoundAccounts,
+			"bound_accounts_raw":   accSettings.BoundAccountsRaw,
+			"strict_account_match": accSettings.StrictAccountMatch,
+			"updated_at":           accSettings.UpdatedAt,
+		},
 	})
 }
 

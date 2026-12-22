@@ -74,10 +74,14 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("POST /api/calibrations", s.requireAuth(s.handleCreateCalibration))
 	s.mux.HandleFunc("POST /api/rate-limits/{id}/adopt", s.requireAuth(s.handleAdoptRateLimit))
 
-	// 采集器上报（Bearer Token 认证）
+	// 采集器配置同步与上报（Bearer Token 认证）
+	s.mux.HandleFunc("GET /api/agent/config", s.requireBearer(s.handleAgentConfig))
 	s.mux.HandleFunc("POST /api/ingest", s.requireBearer(s.handleIngest))
 
 	// 管理员接口（需 admin 角色）
+	s.mux.HandleFunc("GET /api/admin/settings", s.requireAdmin(s.handleAdminGetSettings))
+	s.mux.HandleFunc("PUT /api/admin/settings", s.requireAdmin(s.handleAdminUpdateSettings))
+	s.mux.HandleFunc("POST /api/admin/settings", s.requireAdmin(s.handleAdminUpdateSettings))
 	s.mux.HandleFunc("GET /api/admin/members", s.requireAdmin(s.handleAdminListMembers))
 	s.mux.HandleFunc("POST /api/admin/members", s.requireAdmin(s.handleAdminCreateMember))
 	s.mux.HandleFunc("PUT /api/admin/members/{id}", s.requireAdmin(s.handleAdminUpdateMember))

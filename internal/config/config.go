@@ -10,22 +10,32 @@ import (
 
 // AgentConfig 保存本机采集器配置。
 type AgentConfig struct {
-	ServerURL       string   `json:"server_url"`
-	Token           string   `json:"token"`
-	Paused          bool     `json:"paused"`
-	ExtraDirs       []string `json:"extra_dirs"`
-	ListenAddr      string   `json:"listen_addr"`
-	ScanIntervalSec int      `json:"scan_interval_sec"`
-	SyncIntervalSec int      `json:"sync_interval_sec"`
+	ServerURL                string   `json:"server_url"`
+	Token                    string   `json:"token"`
+	Paused                   bool     `json:"paused"`
+	ExtraDirs                []string `json:"extra_dirs"`
+	ListenAddr               string   `json:"listen_addr"`
+	ScanIntervalSec          int      `json:"scan_interval_sec"`
+	SyncIntervalSec          int      `json:"sync_interval_sec"`
+	LocalBoundAccounts       []string `json:"local_bound_accounts"`
+	LocalStrictAccountMatch  *bool    `json:"local_strict_account_match,omitempty"`
+	UseLocalAccountOverride  bool     `json:"use_local_account_override"`
+	RemoteBoundAccounts      []string `json:"remote_bound_accounts"`
+	RemoteStrictAccountMatch *bool    `json:"remote_strict_account_match,omitempty"`
+	RemoteConfigSyncedAt     string   `json:"remote_config_synced_at,omitempty"`
 }
 
 // DefaultAgentConfig 返回采集器默认配置。
 func DefaultAgentConfig() *AgentConfig {
+	strictDefault := true
 	return &AgentConfig{
-		ListenAddr:      "127.0.0.1:17890",
-		ScanIntervalSec: 10,
-		SyncIntervalSec: 15,
-		ExtraDirs:       []string{},
+		ListenAddr:              "127.0.0.1:17890",
+		ScanIntervalSec:         10,
+		SyncIntervalSec:         15,
+		ExtraDirs:               []string{},
+		LocalBoundAccounts:      []string{},
+		LocalStrictAccountMatch: &strictDefault,
+		RemoteBoundAccounts:     []string{},
 	}
 }
 
@@ -76,6 +86,64 @@ func (c *AgentConfig) Normalize() {
 		cleaned = append(cleaned, d)
 	}
 	c.ExtraDirs = cleaned
+	c.LocalBoundAccounts = normalizeEmailSlice(c.LocalBoundAccounts)
+	c.RemoteBoundAccounts = normalizeEmailSlice(c.RemoteBoundAccounts)
+	if c.LocalStrictAccountMatch == nil {
+		v := true
+		c.LocalStrictAccountMatch = &v
+	}
+}
+
+func normalizeEmailSlice(in []string) []string {
+	out := make([]string, 0, len(in))
+	seen := make(map[string]struct{}, len(in))
+	for _, item := range in {
+		for _, part := range strings.FieldsFunc(item, func(r rune) bool {
+			return r == ',' || r == ';' || r == '\n' || r == '\r' || r == '\t' || r == ' '
+		}) {
+			e := strings.ToLower(strings.TrimSpace(part))
+			if e == "" {
+				continue
+			}
+			if _, ok := seen[e]; ok {
+				continue
+			}
+			seen[e] = struct{}{}
+			out = append(out, e)
+		}
+	}
+	return out
+}
+
+// EffectiveAccountFilter 返回当前采集器实际生效的绑定账号列表、严格模式开关与规则来源。
+// 规则优先级：本机自定义覆盖 / 纯本地模式 > 服务端统一下发（断网时沿用本地缓存）。
+func (c *AgentConfig) EffectiveAccountFilter() (boundAccounts []string, strict bool, source string) {
+	hasRemote := strings.TrimSpace(c.ServerURL) != "" && strings.TrimSpace(c.Token) != ""
+	localStrict := true
+	if c.LocalStrictAccountMatch != nil {
+		localStrict = *c.LocalStrictAccountMatch
+	}
+	remoteStrict := true
+	if c.RemoteStrictAccountMatch != nil {
+		remoteStrict = *c.RemoteStrictAccountMatch
+	}
+
+	if c.UseLocalAccountOverride {
+		return append([]string(nil), c.LocalBoundAccounts...), localStrict, "local_override"
+	}
+	if !hasRemote {
+		if len(c.LocalBoundAccounts) > 0 {
+			return append([]string(nil), c.LocalBoundAccounts...), localStrict, "local"
+		}
+		return nil, localStrict, "none"
+	}
+	if len(c.RemoteBoundAccounts) > 0 || c.RemoteConfigSyncedAt != "" {
+		return append([]string(nil), c.RemoteBoundAccounts...), remoteStrict, "server"
+	}
+	if len(c.LocalBoundAccounts) > 0 {
+		return append([]string(nil), c.LocalBoundAccounts...), localStrict, "local"
+	}
+	return nil, true, "none"
 }
 
 // LoadAgentConfig 读取本机采集器配置，文件不存在时返回默认配置。

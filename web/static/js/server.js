@@ -156,11 +156,33 @@ function bindEvents() {
   // 管理员弹窗
   document.getElementById('btn-open-admin').addEventListener('click', () => openAdminModal('members'));
   document.getElementById('btn-banner-pricing').addEventListener('click', () => openAdminModal('pricing'));
+  document.getElementById('btn-open-account-setting').addEventListener('click', () => openAdminModal('account'));
 
   document.getElementById('admin-tabs').addEventListener('click', (e) => {
     const btn = e.target.closest('button[data-tab]');
     if (!btn) return;
     switchAdminTab(btn.dataset.tab);
+  });
+
+  // 保存拼车账号绑定设置
+  document.getElementById('account-settings-form').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    try {
+      const boundRaw = document.getElementById('setting-bound-accounts').value.trim();
+      const strict = document.getElementById('setting-strict-match').checked;
+      const res = await apiFetch('/api/admin/settings', {
+        method: 'PUT',
+        body: JSON.stringify({
+          bound_accounts: boundRaw,
+          strict_account_match: strict,
+        }),
+      });
+      renderAdminAccountSettings(res.settings);
+      showToast(boundRaw ? '已保存拼车账号绑定规则，在线采集器将在 15 秒内自动同步' : '已清空账号绑定（恢复全部账号统计）');
+      await loadDashboard();
+    } catch (err) {
+      showToast(err.message, true);
+    }
   });
 
   document.getElementById('btn-copy-token').addEventListener('click', async () => {
@@ -256,7 +278,30 @@ async function loadDashboard(showFeedback = false) {
 }
 
 function renderDashboard(data) {
-  const { team, members, models, unconfigured_models, trend, recent_rate_limits, recent_calibrations } = data;
+  const { team, members, models, unconfigured_models, trend, recent_rate_limits, recent_calibrations, account_filter } = data;
+  const isAdmin = state.member?.role === 'admin';
+
+  // 账号绑定过滤状态条
+  const afBar = document.getElementById('account-filter-bar');
+  const afSummary = document.getElementById('account-filter-summary');
+  const afBtn = document.getElementById('btn-open-account-setting');
+  if (account_filter) {
+    afBar.classList.remove('hidden');
+    afBtn.classList.toggle('hidden', !isAdmin);
+    if (account_filter.enabled && account_filter.bound_accounts?.length) {
+      const emailsHTML = account_filter.bound_accounts
+        .map((e) => `<span class="account-email-code">${escapeHTML(e)}</span>`)
+        .join(' ');
+      const modeBadge = account_filter.strict_account_match
+        ? '<span class="badge badge-ok">严格模式</span>'
+        : '<span class="badge badge-neutral">宽松模式</span>';
+      afSummary.innerHTML = `<span class="dot dot-ok"></span><strong>已绑定拼车账号：</strong>${emailsHTML}${modeBadge}`;
+      afBtn.textContent = '调整绑定';
+    } else {
+      afSummary.innerHTML = `<span class="dot dot-neutral"></span><span>未绑定指定 Google 账号（当前统计全部账号用量）</span>`;
+      afBtn.textContent = '绑定拼车账号';
+    }
+  }
 
   // 未配置单价提醒
   const banner = document.getElementById('unconfigured-banner');
@@ -494,15 +539,41 @@ async function openAdminModal(tab = 'members') {
   document.getElementById('one-time-token-box').classList.add('hidden');
   document.getElementById('admin-modal').classList.remove('hidden');
   switchAdminTab(tab);
-  await Promise.all([loadAdminMembers(), loadAdminPricing(), loadAdminPools()]);
+  await Promise.all([loadAdminMembers(), loadAdminAccountSettings(), loadAdminPricing(), loadAdminPools()]);
 }
 
 function switchAdminTab(tab) {
   state.adminTab = tab;
   document.querySelectorAll('#admin-tabs .tab-btn').forEach((b) => b.classList.toggle('active', b.dataset.tab === tab));
   document.getElementById('tab-members').classList.toggle('hidden', tab !== 'members');
+  document.getElementById('tab-account').classList.toggle('hidden', tab !== 'account');
   document.getElementById('tab-pricing').classList.toggle('hidden', tab !== 'pricing');
   document.getElementById('tab-pools').classList.toggle('hidden', tab !== 'pools');
+}
+
+async function loadAdminAccountSettings() {
+  try {
+    const res = await apiFetch('/api/admin/settings');
+    renderAdminAccountSettings(res.settings || {});
+  } catch (err) {
+    showToast(err.message, true);
+  }
+}
+
+function renderAdminAccountSettings(settings) {
+  const list = settings.bound_accounts || [];
+  document.getElementById('setting-bound-accounts').value = settings.bound_accounts_raw || list.join(',');
+  document.getElementById('setting-strict-match').checked = settings.strict_account_match !== false;
+  const badge = document.getElementById('setting-account-badge');
+  if (list.length > 0) {
+    badge.className = 'badge badge-ok';
+    badge.textContent = `已绑定 ${list.length} 个账号`;
+  } else {
+    badge.className = 'badge badge-neutral';
+    badge.textContent = '未设过滤 · 全部计入';
+  }
+  const updatedEl = document.getElementById('setting-account-updated');
+  updatedEl.textContent = settings.updated_at ? `最近更新：${fmtTimeShort(settings.updated_at)}` : '尚未保存过自定义规则';
 }
 
 function revealOneTimeToken(title, token) {

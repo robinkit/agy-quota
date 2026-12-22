@@ -14,6 +14,7 @@ import {
 const state = {
   window: '7d',
   pool: 'all',
+  accountScope: 'bound',
   paused: false,
   configLoaded: false,
 };
@@ -38,6 +39,34 @@ function bindEvents() {
     state.pool = btn.dataset.pool;
     document.querySelectorAll('#agent-pool-filter .seg-btn').forEach((b) => b.classList.toggle('active', b === btn));
     refreshAll();
+  });
+
+  // 仅绑定拼车账号 vs 本机全部账号切换
+  document.getElementById('agent-scope-filter').addEventListener('click', (e) => {
+    const btn = e.target.closest('button[data-scope]');
+    if (!btn) return;
+    state.accountScope = btn.dataset.scope;
+    document.querySelectorAll('#agent-scope-filter .seg-btn').forEach((b) => b.classList.toggle('active', b === btn));
+    refreshAll();
+  });
+
+  // 重新扫描本机（按当前账号规则重新归属并评估过滤）
+  document.getElementById('btn-rescan-local').addEventListener('click', async () => {
+    const btn = document.getElementById('btn-rescan-local');
+    btn.disabled = true;
+    btn.textContent = '重扫中...';
+    try {
+      const res = await apiFetch('/api/local/rescan', { method: 'POST' });
+      const inc = res.scan_summary?.usage_included || 0;
+      const flt = res.scan_summary?.usage_filtered || 0;
+      showToast(`本机重扫完成：已计入 ${inc} 笔，已自动过滤 ${flt} 笔`);
+      await refreshAll();
+    } catch (err) {
+      showToast(err.message, true);
+    } finally {
+      btn.disabled = false;
+      btn.textContent = '重新扫描本机';
+    }
   });
 
   // 暂停上报（个人号模式）开关
@@ -90,6 +119,9 @@ function bindEvents() {
           server_url: document.getElementById('cfg-server-url').value.trim(),
           token: document.getElementById('cfg-token').value.trim(),
           extra_dirs: extraDirs,
+          local_bound_accounts: document.getElementById('cfg-local-bound-accounts').value.trim(),
+          local_strict_account_match: document.getElementById('cfg-local-strict-match').checked,
+          use_local_account_override: document.getElementById('cfg-use-local-override').checked,
         }),
       });
       document.getElementById('cfg-token').value = '';
@@ -154,8 +186,9 @@ function bindEvents() {
 
 async function refreshAll() {
   const q = `?window=${encodeURIComponent(state.window)}&pool=${encodeURIComponent(state.pool)}`;
+  const localQ = `${q}&account_scope=${encodeURIComponent(state.accountScope)}`;
   try {
-    const localData = await apiFetch('/api/local/status' + q);
+    const localData = await apiFetch('/api/local/status' + localQ);
     renderLocalStatus(localData);
   } catch (err) {
     showToast(err.message, true);
@@ -170,9 +203,72 @@ async function refreshAll() {
   }
 }
 
+function sourceLabel(src) {
+  switch (src) {
+    case 'desktop_app_storage': return '桌面端 app_storage.json';
+    case 'cli_log': return 'CLI 认证日志';
+    case 'orca_log': return 'Orca 会话日志';
+    case 'extra_log': return '自定义目录日志';
+    default: return '未检测到登录日志';
+  }
+}
+
+function filterSourceLabel(src) {
+  switch (src) {
+    case 'server': return '服务端统一下发';
+    case 'local_override': return '本机自定义覆盖';
+    case 'local': return '本地配置';
+    default: return '未设过滤';
+  }
+}
+
 function renderLocalStatus(data) {
-  const { config, runtime, sources, sync_stats, local_summary } = data;
+  const { config, runtime, sources, sync_stats, local_summary, account_status } = data;
   state.paused = !!config.paused;
+
+  // 顶部 AGY 账号识别与过滤状态卡
+  if (account_status) {
+    const heroCard = document.getElementById('account-hero-card');
+    const emailEl = document.getElementById('detected-account-email');
+    const srcEl = document.getElementById('detected-account-source');
+    const badgeEl = document.getElementById('detected-account-badge');
+    const ruleEl = document.getElementById('effective-rule-summary');
+
+    emailEl.textContent = account_status.detected_account || '未检测到登录邮箱';
+    srcEl.textContent = sourceLabel(account_status.detected_source);
+
+    const ms = account_status.current_match_status || 'unfiltered';
+    heroCard.classList.remove('state-matched', 'state-mismatched', 'state-unfiltered');
+    heroCard.classList.add('state-' + ms);
+    if (ms === 'matched') {
+      badgeEl.className = 'badge badge-ok';
+      badgeEl.textContent = '已匹配拼车账号 · 正常计入';
+    } else if (ms === 'mismatched') {
+      badgeEl.className = 'badge badge-warn';
+      badgeEl.textContent = '非绑定账号 · 已自动跳过上报';
+    } else {
+      badgeEl.className = 'badge badge-gemini';
+      badgeEl.textContent = '未设账号绑定 · 全部计入';
+    }
+
+    const modeText = account_status.effective_strict ? '严格模式' : '宽松模式';
+    if (account_status.filter_active && account_status.effective_bound_raw) {
+      ruleEl.textContent = `当前生效规则（${filterSourceLabel(account_status.filter_source)} · ${modeText}）：仅统计 ${account_status.effective_bound_raw}`;
+    } else {
+      ruleEl.textContent = `当前生效规则（${filterSourceLabel(account_status.filter_source)}）：未限制指定 Google 账号，所有本机调用均计入`;
+    }
+
+    document.getElementById('acct-stat-included').textContent = account_status.included_usage ?? sync_stats.included_usage ?? 0;
+    document.getElementById('acct-stat-filtered').textContent = account_status.filtered_usage ?? sync_stats.account_filtered_usage ?? 0;
+
+    const scopeHint = document.getElementById('local-scope-hint');
+    scopeHint.textContent = `本窗口计入 ${account_status.window_included_count || 0} 笔 / 过滤 ${account_status.window_filtered_count || 0} 笔`;
+
+    // 设置区规则来源徽章
+    const srcBadge = document.getElementById('cfg-filter-source-badge');
+    srcBadge.textContent = `生效来源：${filterSourceLabel(account_status.filter_source)}`;
+    srcBadge.className = 'badge ' + (account_status.filter_active ? 'badge-ok' : 'badge-neutral');
+  }
 
   // 顶部状态与暂停按钮
   const pauseBtn = document.getElementById('btn-pause-toggle');
@@ -227,10 +323,13 @@ function renderLocalStatus(data) {
     <span class="kv-item">输入 <strong class="num">${fmtTokens(local_summary.input_tokens)}</strong> / 输出 <strong class="num">${fmtTokens(local_summary.output_tokens)}</strong></span>
   `;
 
-  document.getElementById('stat-total').textContent = sync_stats.total_usage;
+  document.getElementById('stat-included').textContent = sync_stats.included_usage ?? sync_stats.total_usage;
   document.getElementById('stat-synced').textContent = sync_stats.synced_usage;
   document.getElementById('stat-pending').textContent = sync_stats.pending_usage;
-  document.getElementById('stat-skipped').textContent = sync_stats.skipped_usage;
+  const filteredTotal = Number(sync_stats.account_filtered_usage || 0) + Number(sync_stats.skipped_usage || 0);
+  document.getElementById('stat-skipped').textContent = filteredTotal;
+  document.getElementById('stat-skipped').title =
+    `账号过滤跳过 ${sync_stats.account_filtered_usage || 0} 笔，手动暂停跳过 ${sync_stats.skipped_usage || 0} 笔`;
 
   const tbody = document.getElementById('local-models-tbody');
   const models = local_summary.models || [];
@@ -250,11 +349,29 @@ function renderLocalStatus(data) {
     `).join('');
   }
 
+  // 服务端统一下发提示
+  const remoteRuleHint = document.getElementById('cfg-remote-rule-hint');
+  if (hasRemote) {
+    if (config.remote_bound_accounts_raw) {
+      remoteRuleHint.textContent = `服务端下发：${config.remote_bound_accounts_raw}（${config.remote_strict_account_match ? '严格模式' : '宽松模式'}）`;
+    } else if (config.remote_config_synced_at) {
+      remoteRuleHint.textContent = '服务端当前未限制绑定账号（全部计入）';
+    } else {
+      remoteRuleHint.textContent = '尚未拉取到服务端账号绑定配置，点击同步即可获取';
+    }
+  } else {
+    remoteRuleHint.textContent = '当前为纯本地模式，直接生效下方填写的本地绑定邮箱与严格模式';
+  }
+  document.getElementById('cfg-override-row').classList.toggle('hidden', !hasRemote);
+
   // 表单回填（仅首次加载避免打断用户输入）
   if (!state.configLoaded) {
     document.getElementById('cfg-server-url').value = config.server_url || '';
     document.getElementById('cfg-token-hint').textContent = config.has_token ? `（当前已保存：${config.token_prefix}）` : '（未配置）';
     document.getElementById('cfg-extra-dirs').value = (config.extra_dirs || []).join('\n');
+    document.getElementById('cfg-local-bound-accounts').value = config.local_bound_accounts_raw || '';
+    document.getElementById('cfg-local-strict-match').checked = config.local_strict_account_match !== false;
+    document.getElementById('cfg-use-local-override').checked = !!config.use_local_account_override;
     state.configLoaded = true;
   }
 

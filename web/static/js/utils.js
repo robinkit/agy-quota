@@ -121,6 +121,23 @@ export function renderQuotaStatusBadge(status, pct) {
   return `<span class="badge badge-ok num">健康 (${fmtPct(pct)})</span>`;
 }
 
+export function renderAccountMatchBadge(m) {
+  const st = m?.account_match_status || '';
+  const filtered = Number(m?.filtered_count || 0);
+  const filterHint = filtered > 0 ? ` · 本机已过滤 ${filtered} 笔其他账号` : '';
+  if (st === 'matched') {
+    const maskHint = m.account_masked ? `匹配账号：${m.account_masked}` : '已匹配拼车账号';
+    return `<span class="badge badge-ok" title="${escapeHTML(maskHint + filterHint)}">已匹配</span>`;
+  }
+  if (st === 'mismatched') {
+    return `<span class="badge badge-warn" title="${escapeHTML('当前识别到非绑定账号，已自动跳过上报' + filterHint)}">非拼车号</span>`;
+  }
+  if (st === 'paused') {
+    return `<span class="badge badge-warn" title="成员当前已手动暂停上报（个人号模式）">已暂停</span>`;
+  }
+  return '';
+}
+
 export function renderMemberCardHTML(m) {
   const fillCls = m.quota_status === 'over' ? 'fill-danger' : m.quota_status === 'warn' ? 'fill-warn' : 'fill-ok';
   const quotaBarWidth = Math.min(100, Math.max(0, Number(m.quota_usage_pct || 0)));
@@ -146,9 +163,10 @@ export function renderMemberCardHTML(m) {
             ${m.role === 'admin' ? '<span class="badge badge-neutral">管理员</span>' : ''}
             ${!m.enabled ? '<span class="badge badge-danger">已禁用</span>' : ''}
             ${renderHeartbeatBadge(m.heartbeat_status, m.last_heartbeat_at)}
+            ${renderAccountMatchBadge(m)}
           </div>
           <div class="card-subtitle" style="margin-top:4px">
-            均摊基准 ${fmtPct(m.share_pct)}（5x 参考）${m.agent_os ? ' · ' + escapeHTML(m.agent_os) : ''}
+            均摊基准 ${fmtPct(m.share_pct)}（5x 参考）${m.agent_os ? ' · ' + escapeHTML(m.agent_os) : ''}${Number(m.filtered_count || 0) > 0 ? ` · 已跳过 ${Number(m.filtered_count)} 笔非拼车调用` : ''}
           </div>
         </div>
         <div class="member-cost-box">

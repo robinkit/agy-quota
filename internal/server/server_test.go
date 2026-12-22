@@ -184,6 +184,46 @@ func TestServerEndToEndAuthDashboardPricingAndCalibration(t *testing.T) {
 	if blocked.StatusCode != http.StatusTooManyRequests {
 		t.Fatalf("expected 429 rate limit after 10 failures, got %d", blocked.StatusCode)
 	}
+
+	// 9. 验证管理员配置拼车账号绑定接口权限、采集器 /api/agent/config 拉取与看板脱敏展示。
+	memPutSettings := mustJSONReq(t, http.MethodPut, ts.URL+"/api/admin/settings", memberTokens["张三"], map[string]any{
+		"bound_accounts":       "admin@koraalab.com",
+		"strict_account_match": true,
+	})
+	if memPutSettings.StatusCode != http.StatusForbidden {
+		t.Fatalf("member updating admin settings want 403, got %d", memPutSettings.StatusCode)
+	}
+
+	admPutSettings := mustJSONReq(t, http.MethodPut, ts.URL+"/api/admin/settings", adminToken, map[string]any{
+		"bound_accounts":       "Admin@KoraaLab.com",
+		"strict_account_match": true,
+	})
+	if admPutSettings.StatusCode != http.StatusOK {
+		t.Fatalf("admin updating settings want 200, got %d", admPutSettings.StatusCode)
+	}
+
+	cfgResp := mustJSONReq(t, http.MethodGet, ts.URL+"/api/agent/config", memberTokens["张三"], nil)
+	if cfgResp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /api/agent/config want 200, got %d", cfgResp.StatusCode)
+	}
+	var agCfg struct {
+		BoundAccounts      []string `json:"bound_accounts"`
+		StrictAccountMatch bool     `json:"strict_account_match"`
+	}
+	_ = json.NewDecoder(cfgResp.Body).Decode(&agCfg)
+	if len(agCfg.BoundAccounts) != 1 || agCfg.BoundAccounts[0] != "admin@koraalab.com" || !agCfg.StrictAccountMatch {
+		t.Fatalf("unexpected /api/agent/config response: %+v", agCfg)
+	}
+
+	// 看板返回：管理员可见明文绑定邮箱，普通成员仅见脱敏掩码
+	dashAdmin := fetchDashboard(t, ts.URL+"/api/dashboard?window=7d&pool=all", adminToken)
+	if !dashAdmin.AccountFilter.Enabled || len(dashAdmin.AccountFilter.BoundAccounts) != 1 || dashAdmin.AccountFilter.BoundAccounts[0] != "admin@koraalab.com" {
+		t.Fatalf("admin dashboard should expose bound account, got %+v", dashAdmin.AccountFilter)
+	}
+	dashMember := fetchDashboard(t, ts.URL+"/api/dashboard?window=7d&pool=all", memberTokens["张三"])
+	if !dashMember.AccountFilter.Enabled || len(dashMember.AccountFilter.BoundAccounts) != 1 || dashMember.AccountFilter.BoundAccounts[0] != "ad***@koraalab.com" {
+		t.Fatalf("member dashboard should mask bound account, got %+v", dashMember.AccountFilter)
+	}
 }
 
 func mustJSONReq(t *testing.T, method, url, bearer string, body any) *http.Response {

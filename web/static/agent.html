@@ -32,6 +32,32 @@
     <!-- 状态提示条 -->
     <div id="agent-alert" class="banner banner-warn hidden"></div>
 
+    <!-- 顶部显眼展示：当前识别到的 AGY 登录账号与过滤计数 -->
+    <section id="account-hero-card" class="card account-hero-card state-unfiltered">
+      <div class="account-hero-info">
+        <div class="account-hero-eyebrow">
+          <span>当前识别到的 AGY 登录账号</span>
+          <span id="detected-account-source" class="badge badge-neutral">探测中</span>
+        </div>
+        <div class="account-hero-main">
+          <span id="detected-account-email" class="account-hero-email">等待扫描...</span>
+          <span id="detected-account-badge" class="badge badge-gemini">未设账号绑定 · 全部计入</span>
+        </div>
+        <div id="effective-rule-summary" class="account-hero-rule"></div>
+      </div>
+      <div class="account-hero-actions">
+        <div class="mini-stat-box">
+          <div class="mini-stat-label">已计入笔数</div>
+          <div class="mini-stat-val num" id="acct-stat-included">0</div>
+        </div>
+        <div class="mini-stat-box">
+          <div class="mini-stat-label">已自动过滤（其他账号）</div>
+          <div class="mini-stat-val num" id="acct-stat-filtered">0</div>
+        </div>
+        <button id="btn-rescan-local" class="btn" type="button">重新扫描本机</button>
+      </div>
+    </section>
+
     <!-- 窗口与池子筛选（同时作用于本机用量与全队看板） -->
     <div class="filter-bar">
       <div class="segmented" id="agent-window-filter">
@@ -58,13 +84,21 @@
           <span id="remote-status-badge" class="badge badge-neutral">纯本地模式</span>
         </div>
 
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;margin-bottom:12px;">
+          <div class="segmented" id="agent-scope-filter" role="tablist" aria-label="本地账号视图">
+            <button class="seg-btn active" data-scope="bound" type="button">仅绑定拼车账号（默认）</button>
+            <button class="seg-btn" data-scope="all" type="button">本机全部账号（含已过滤）</button>
+          </div>
+          <span class="card-subtitle" id="local-scope-hint"></span>
+        </div>
+
         <div class="metric-big num" id="local-total-cost">$0.00</div>
         <div class="kv-row" id="local-pool-split"></div>
 
         <div class="token-strip" style="margin-top:14px">
           <div>
-            <div class="token-cell-label">已扫描总记录</div>
-            <div class="token-cell-val num" id="stat-total">0</div>
+            <div class="token-cell-label">已计入记录</div>
+            <div class="token-cell-val num" id="stat-included">0</div>
           </div>
           <div>
             <div class="token-cell-label">已同步拼车服</div>
@@ -75,7 +109,7 @@
             <div class="token-cell-val num" id="stat-pending">0</div>
           </div>
           <div>
-            <div class="token-cell-label">个人号已跳过</div>
+            <div class="token-cell-label">已过滤 / 暂停</div>
             <div class="token-cell-val num" id="stat-skipped">0</div>
           </div>
         </div>
@@ -117,7 +151,30 @@
               <label for="cfg-extra-dirs">追加自定义扫描目录（每行一个，可选）</label>
               <textarea id="cfg-extra-dirs" class="textarea" placeholder="自动已覆盖 AGY 桌面端、CLI 与 Orca 目录，一般无需填写"></textarea>
             </div>
-            <div style="display:flex;gap:8px;flex-wrap:wrap;">
+
+            <div class="cfg-subsection">
+              <div class="cfg-subsection-head">
+                <strong style="font-size:13px">拼车 Google 账号过滤规则</strong>
+                <span id="cfg-filter-source-badge" class="badge badge-neutral">未配置</span>
+              </div>
+              <div id="cfg-remote-rule-hint" class="card-subtitle" style="margin-bottom:10px"></div>
+              <div class="field" id="cfg-override-row" style="margin-bottom:10px">
+                <label class="checkbox-row">
+                  <input id="cfg-use-local-override" type="checkbox" />
+                  <span>本机自定义覆盖服务端统一下发的绑定规则</span>
+                </label>
+              </div>
+              <div class="field" style="margin-bottom:10px">
+                <label for="cfg-local-bound-accounts">本地绑定 Google 邮箱（逗号分隔，留空即不过滤）</label>
+                <input id="cfg-local-bound-accounts" class="input" type="text" placeholder="例如：admin@koraalab.com" />
+              </div>
+              <label class="checkbox-row">
+                <input id="cfg-local-strict-match" type="checkbox" checked />
+                <span>严格模式（未识别账号的历史记录不计入）</span>
+              </label>
+            </div>
+
+            <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:14px;">
               <button class="btn btn-primary" type="submit">保存并立即同步</button>
               <button id="btn-clear-remote" class="btn" type="button">切换为纯本地</button>
             </div>
