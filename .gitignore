@@ -1,0 +1,9 @@
+# Binaries & build artifacts
+/bin/
+/dist/
+*.exe
+*.db
+*.db-wal
+*.db-shm
+.env
+
