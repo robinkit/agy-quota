@@ -10,14 +10,15 @@ import (
 )
 
 type ingestRequest struct {
-	AgentVersion         string                    `json:"agent_version"`
-	AgentOS              string                    `json:"agent_os"`
-	Usage                []scanner.UsageRecord     `json:"usage"`
-	RateLimits           []scanner.RateLimitRecord `json:"rate_limits"`
-	DetectedAccountMatch *bool                     `json:"detected_account_match,omitempty"`
-	MatchedAccountMask   string                    `json:"matched_account_mask,omitempty"`
-	FilteredCount        int                       `json:"filtered_count,omitempty"`
-	Paused               bool                      `json:"paused,omitempty"`
+	AgentVersion         string                          `json:"agent_version"`
+	AgentOS              string                          `json:"agent_os"`
+	Usage                []scanner.UsageRecord           `json:"usage"`
+	RateLimits           []scanner.RateLimitRecord       `json:"rate_limits"`
+	OfficialQuotas       []storage.OfficialQuotaSnapshot `json:"official_quotas,omitempty"`
+	DetectedAccountMatch *bool                           `json:"detected_account_match,omitempty"`
+	MatchedAccountMask   string                          `json:"matched_account_mask,omitempty"`
+	FilteredCount        int                             `json:"filtered_count,omitempty"`
+	Paused               bool                            `json:"paused,omitempty"`
 }
 
 // resolveMemberFilterAccounts 纯家庭组模式：每个成员的采集器自动以自己的 member.Email 作为本地 AGY 过滤白名单。
@@ -63,6 +64,10 @@ func (s *Server) handleIngest(w http.ResponseWriter, r *http.Request, member *st
 		writeError(w, http.StatusRequestEntityTooLarge, "单批上报记录数超过上限（最多 500 条）")
 		return
 	}
+	if len(req.OfficialQuotas) > 16 {
+		writeError(w, http.StatusRequestEntityTooLarge, "单批官方配额快照数超过上限")
+		return
+	}
 
 	accSettings, _ := s.store.GetCarpoolAccountFilter(cp.ID)
 	effectiveAccounts := resolveMemberFilterAccounts(member)
@@ -105,13 +110,21 @@ func (s *Server) handleIngest(w http.ResponseWriter, r *http.Request, member *st
 		}
 	}
 
+	officialUpdated := 0
+	if len(req.OfficialQuotas) > 0 {
+		if n, qErr := s.store.UpsertOfficialQuotaSnapshots(cp.ID, member.ID, req.OfficialQuotas, s.nowFunc()); qErr == nil {
+			officialUpdated = n
+		}
+	}
+
 	writeJSON(w, http.StatusOK, map[string]any{
-		"ok":                   true,
-		"carpool_name":         cp.Name,
-		"member_name":          member.Name,
-		"member_email":         member.Email,
-		"usage_inserted":       usageInserted,
-		"rate_limits_inserted": rlInserted,
+		"ok":                     true,
+		"carpool_name":           cp.Name,
+		"member_name":            member.Name,
+		"member_email":           member.Email,
+		"usage_inserted":         usageInserted,
+		"rate_limits_inserted":   rlInserted,
+		"official_quotas_updated": officialUpdated,
 		"agent_config": map[string]any{
 			"member_email":              member.Email,
 			"bound_accounts":            effectiveAccounts,

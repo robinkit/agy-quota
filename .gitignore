@@ -6,4 +6,5 @@
 *.db-wal
 *.db-shm
 .env
-
+.orca/
+node_modules/

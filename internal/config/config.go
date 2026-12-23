@@ -17,7 +17,7 @@ const (
 	ConfigEnvVar = "AGY_QUOTA_CONFIG"
 
 	// 首次自动生成的极简 3 参数模板占位值。
-	TemplateServerURL   = "https://quota.ucuu.de"
+	TemplateServerURL   = "https://quota.example.com"
 	TemplateCarpoolCode = "AGY-XXXX-XXXX-XXXX"
 	TemplateEmail       = "your-email@gmail.com"
 )

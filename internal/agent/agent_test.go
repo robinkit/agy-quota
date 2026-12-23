@@ -503,7 +503,7 @@ func TestInspectStatusAndRotatingLogger(t *testing.T) {
 	defer store.Close()
 
 	cfg := &config.AgentConfig{
-		ServerURL:   "quota.ucuu.de",
+		ServerURL:   "quota.example.com",
 		CarpoolCode: "AGY-2345-6789-ABCD",
 		Email:       "alice@gmail.com",
 	}

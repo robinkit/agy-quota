@@ -2,6 +2,7 @@ import {
   apiFetch,
   escapeHTML,
   fmtPct,
+  fmtRelativeTime,
   fmtTimeShort,
   fmtTokens,
   fmtUSD,
@@ -20,6 +21,7 @@ const state = {
   member: null,
   carpool: null,
   carpools: [],
+  carpoolMembers: [],
   window: '7d',
   pool: 'all',
   dashboard: null,
@@ -74,10 +76,11 @@ function applyAuthState(me) {
   state.role = me.role || '';
   state.isOwner = Boolean(me.is_owner);
   state.isCaptain = Boolean(me.is_captain);
-  state.canManageCarpool = Boolean(me.can_manage_carpool || me.is_owner || me.is_captain);
+  state.canManageCarpool = Boolean(me.can_manage_carpool && me.is_owner);
   state.member = me.member || null;
   state.carpool = me.carpool || null;
   state.carpools = Array.isArray(me.carpools) ? me.carpools : [];
+  state.carpoolMembers = Array.isArray(me.carpool_members) ? me.carpool_members : [];
 }
 
 function showLoginView(errorMsg = '') {
@@ -103,9 +106,9 @@ function showDashboardView() {
 
   const isViewer = state.role === 'viewer';
   const hasMember = Boolean(state.member);
-  byId('btn-open-admin')?.classList.toggle('hidden', !state.canManageCarpool);
-  byId('btn-banner-pricing')?.classList.toggle('hidden', !state.canManageCarpool);
-  byId('btn-open-calibrate')?.classList.toggle('hidden', isViewer);
+  byId('btn-open-admin')?.classList.toggle('hidden', !state.isOwner);
+  byId('btn-banner-pricing')?.classList.toggle('hidden', !state.isOwner);
+  byId('btn-open-calibrate')?.classList.toggle('hidden', isViewer || (!state.isOwner && !hasMember));
   byId('btn-topbar-profile')?.classList.toggle('hidden', !hasMember);
 
   const cpName = state.carpool?.name || 'AGY 拼车额度监控';
@@ -113,11 +116,11 @@ function showDashboardView() {
   if (cpTitleEl) cpTitleEl.textContent = cpName;
   const roleBadge = byId('topbar-role-badge');
   if (roleBadge) {
-    roleBadge.textContent = roleLabel(state.role);
-    roleBadge.className = 'badge ' + (state.isOwner ? 'badge-claude' : state.isCaptain ? 'badge-gemini' : 'badge-neutral');
+    roleBadge.textContent = state.isOwner ? '站长' : hasMember ? '我的视角' : '全队总览';
+    roleBadge.className = 'badge ' + (state.isOwner ? 'badge-claude' : hasMember ? 'badge-ok' : 'badge-gemini');
   }
 
-  let who = '已进入车队 · 请先绑定你的 Google 邮箱';
+  let who = '全队直看模式（可在顶栏点选自己邮箱）';
   if (state.isOwner) {
     who = '站长管理视角';
   } else if (state.member) {
@@ -128,7 +131,29 @@ function showDashboardView() {
   if (userInfoEl) userInfoEl.textContent = `${who} · Google 家庭组 Ultra 20x 账本`;
 
   renderOwnerCarpoolSwitcher();
+  renderIdentitySwitcher();
   renderIdentityArea();
+}
+
+function renderIdentitySwitcher() {
+  const wrap = byId('identity-picker-wrap');
+  const sel = byId('identity-switcher');
+  if (!wrap || !sel) return;
+  if (state.isOwner) {
+    wrap.classList.add('hidden');
+    return;
+  }
+  wrap.classList.remove('hidden');
+  const currentId = state.member ? Number(state.member.id) : 0;
+  const opts = ['<option value="0">仅查看全队（未选身份）</option>'];
+  for (const m of state.carpoolMembers || []) {
+    const label = m.name && m.email && m.name !== m.email
+      ? `${m.name} (${m.email})`
+      : (m.email || m.name || `成员 #${m.id}`);
+    opts.push(`<option value="${m.id}" ${currentId === Number(m.id) ? 'selected' : ''}>${escapeHTML(label)}</option>`);
+  }
+  sel.innerHTML = opts.join('');
+  sel.value = String(currentId);
 }
 
 function renderOwnerCarpoolSwitcher() {
@@ -146,48 +171,46 @@ function renderOwnerCarpoolSwitcher() {
 }
 
 function renderIdentityArea() {
-  const bindHero = document.getElementById('bind-self-hero');
-  const bindForm = document.getElementById('bind-self-form');
-  const bindLocked = document.getElementById('bind-self-locked-notice');
-  const memberBar = document.getElementById('member-identity-bar');
-  const ownerBar = document.getElementById('owner-filter-bar');
+  const memberBar = byId('member-identity-bar');
+  const ownerBar = byId('owner-filter-bar');
 
   if (state.isOwner) {
-    bindHero.classList.add('hidden');
-    memberBar.classList.add('hidden');
-    ownerBar.classList.remove('hidden');
+    memberBar?.classList.add('hidden');
+    ownerBar?.classList.remove('hidden');
     const strict = state.carpool?.strict_account_match !== false;
-    document.getElementById('owner-filter-summary').innerHTML =
-      `<span class="badge badge-ok"><span class="dot dot-ok"></span>家庭组模式</span> ` +
-      `<span>每位成员自动按本人 Google 邮箱过滤</span> ` +
-      `<span class="badge badge-neutral">${strict ? '严格过滤' : '宽松过滤'}</span>`;
+    const ownerSummary = byId('owner-filter-summary');
+    if (ownerSummary) {
+      ownerSummary.innerHTML =
+        `<span class="badge badge-ok"><span class="dot dot-ok"></span>家庭组模式</span> ` +
+        `<span>每位成员自动按本人 Google 邮箱过滤</span> ` +
+        `<span class="badge badge-neutral">${strict ? '严格过滤' : '宽松过滤'}</span>`;
+    }
     return;
   }
 
-  ownerBar.classList.add('hidden');
+  ownerBar?.classList.add('hidden');
 
   if (state.member) {
-    bindHero.classList.add('hidden');
-    memberBar.classList.remove('hidden');
-    document.getElementById('identity-member-name').textContent = state.member.name || '成员';
-    const emailEl = document.getElementById('identity-member-email');
-    if (state.member.email) {
-      emailEl.textContent = state.member.email;
-      emailEl.classList.remove('hidden');
-    } else {
-      emailEl.classList.add('hidden');
+    memberBar?.classList.remove('hidden');
+    const nameEl = byId('identity-member-name');
+    if (nameEl) nameEl.textContent = state.member.name || '成员';
+    const emailEl = byId('identity-member-email');
+    if (emailEl) {
+      if (state.member.email) {
+        emailEl.textContent = state.member.email;
+        emailEl.classList.remove('hidden');
+      } else {
+        emailEl.classList.add('hidden');
+      }
     }
     const devCount = Number(state.member.device_count || 1);
-    document.getElementById('identity-device-badge').textContent = `${devCount} 台设备`;
+    const devEl = byId('identity-device-badge');
+    if (devEl) devEl.textContent = `${devCount} 台设备`;
     return;
   }
 
-  // 只读进入车队主页但尚未绑定个人 Google 邮箱 -> 顶部醒目引导绑定
-  memberBar.classList.add('hidden');
-  bindHero.classList.remove('hidden');
-  const locked = Boolean(state.carpool?.locked);
-  bindForm.classList.toggle('hidden', locked);
-  bindLocked.classList.toggle('hidden', !locked);
+  // 纯拼车码直看全队模式（未选身份）：不展示阻塞引导横幅，直接清爽看全队看板
+  memberBar?.classList.add('hidden');
 }
 
 function normalizeCodeInput(raw) {
@@ -245,40 +268,30 @@ function bindEvents() {
     }
   });
 
-  // 主页顶部醒目横幅：绑定自己的家庭组 Google 邮箱（+ 可选昵称备注）
-  on('bind-self-form', 'submit', async (e) => {
-    e.preventDefault();
-    const errEl = byId('bind-self-error');
-    const btn = byId('bind-self-submit');
-    const emailInput = byId('bind-self-email');
-    const nameInput = byId('bind-self-name');
-    const email = (emailInput?.value || '').trim();
-    const name = (nameInput?.value || '').trim();
-    errEl?.classList.add('hidden');
-    if (btn) btn.disabled = true;
+  // 顶栏「我的身份」下拉切换自己邮箱（或切回仅查看全队）
+  on('identity-switcher', 'change', async (e) => {
+    const memberId = Number(e.target.value || 0);
+    const sel = byId('identity-switcher');
+    if (sel) sel.disabled = true;
     try {
-      const res = await apiFetch('/api/carpool/bind-self', {
+      await apiFetch('/api/carpool/select-identity', {
         method: 'POST',
-        body: JSON.stringify({ email, name }),
+        body: JSON.stringify({ member_id: memberId }),
       });
-      if (emailInput) emailInput.value = '';
-      if (nameInput) nameInput.value = '';
       const me = await apiFetch('/api/auth/me');
       applyAuthState(me);
       showDashboardView();
       await loadDashboard();
-      showToast(
-        res.reclaimed
-          ? `欢迎回来，${state.member?.name || email}`
-          : `已绑定 ${state.member?.email || email}${state.isCaptain ? '（你是本车首位车主）' : ''}`
-      );
-    } catch (err) {
-      if (errEl) {
-        errEl.textContent = err.message;
-        errEl.classList.remove('hidden');
+      if (state.member) {
+        showToast(`已切换为「${state.member.name}」（${state.member.email}）`);
+      } else {
+        showToast('已切换为仅查看全队模式');
       }
+    } catch (err) {
+      showToast(err.message, true);
+      renderIdentitySwitcher();
     } finally {
-      if (btn) btn.disabled = false;
+      if (sel) sel.disabled = false;
     }
   });
 
@@ -634,9 +647,11 @@ async function loadDashboard(showFeedback = false) {
       state.carpool = data.carpool;
       document.getElementById('topbar-carpool-name').textContent = data.carpool.name;
     }
-    if (data.current_member) {
-      state.member = data.current_member;
+    if (Array.isArray(data.carpool_members)) {
+      state.carpoolMembers = data.carpool_members;
     }
+    state.member = data.current_member || null;
+    renderIdentitySwitcher();
     renderIdentityArea();
     renderDashboard(data);
     if (showFeedback) showToast('看板数据已刷新');
@@ -649,6 +664,101 @@ async function loadDashboard(showFeedback = false) {
   }
 }
 
+function fmtUSDCompact(v) {
+  const n = Number(v || 0);
+  if (Math.abs(n - Math.round(n)) < 1e-6) return '$' + Math.round(n);
+  return fmtUSD(n);
+}
+
+function renderPoolSummaryCard(ps, badgeCls, badgeText, fillCls) {
+  const p = ps || {
+    cost_usd: 0,
+    cap_usd: 0,
+    usage_pct_of_cap: 0,
+    event_count: 0,
+    cap_5h_usd: 0,
+    cap_7d_usd: 0,
+    official_available: false,
+  };
+  const hasOfficial = Boolean(p.official_available && p.official_remaining_pct !== undefined);
+  const remPct = Number(p.official_remaining_pct ?? 100);
+  const usedPct = Number(p.official_used_pct ?? 0);
+  const barPct = hasOfficial ? Math.min(100, Math.max(0, usedPct)) : Math.min(100, Math.max(0, Number(p.usage_pct_of_cap || 0)));
+  const effectiveFillCls = barPct >= 95 ? 'fill-danger' : barPct >= 80 ? 'fill-warn' : fillCls;
+  const sourceBadge = hasOfficial
+    ? '<span class="badge badge-ok">官方 agy usage 同步</span>'
+    : '<span class="badge badge-neutral">静态参考池</span>';
+
+  let heroHtml = '';
+  let resetLineHtml = '';
+  if (hasOfficial) {
+    heroHtml = `
+      <div class="pool-official-hero">
+        <span class="metric-big num">剩余 ${fmtPct(remPct)}</span>
+        <span class="badge ${usedPct >= 95 ? 'badge-danger' : usedPct >= 80 ? 'badge-warn' : 'badge-neutral'} num">已用 ${fmtPct(usedPct)}</span>
+      </div>
+    `;
+    const resetText = p.official_reset_at
+      ? `重置于 ${fmtTimeShort(p.official_reset_at)}`
+      : '尚未消耗（满额待启）';
+    const obsText = p.official_observed_at ? ` · 同步于 ${fmtRelativeTime(p.official_observed_at)}` : '';
+    resetLineHtml = `<div class="metric-sub num">${escapeHTML(resetText + obsText)}</div>`;
+  } else {
+    heroHtml = `<div class="metric-big num">${fmtUSD(p.cost_usd)}</div>`;
+    resetLineHtml = `<div class="metric-sub num">官方参考额度 ${fmtUSD(p.cap_usd)} · 已用 ${fmtPct(p.usage_pct_of_cap)}</div>`;
+  }
+
+  const hasImplied = p.implied_pool_usd !== undefined && p.implied_pool_usd !== null && Number(p.implied_pool_usd) > 0;
+  const impliedValText = hasImplied
+    ? fmtUSD(p.implied_pool_usd)
+    : hasOfficial
+      ? '待消耗 ≥1%'
+      : '待官方同步';
+  const impliedSubText = hasImplied
+    ? '全员接入后最准'
+    : hasOfficial
+      ? '已用≥1%自动反推'
+      : '需 agy CLI 同步';
+
+  const sourceHint = hasOfficial
+    ? '来源：官方 agy usage 同步 · 实时计算额度 = 全车已上报 ÷ 官方已用%'
+    : '使用静态参考池（任意队友本机安装 agy CLI 后将自动校准为官方实时百分比）';
+
+  return `
+    <article class="card pool-summary-card">
+      <div class="card-header" style="margin-bottom:8px">
+        <span class="badge ${badgeCls}">${escapeHTML(badgeText)}</span>
+        ${sourceBadge}
+      </div>
+      ${heroHtml}
+      ${resetLineHtml}
+      <div class="progress-wrap">
+        <div class="progress-track">
+          <div class="progress-fill ${effectiveFillCls}" style="width:${barPct}%"></div>
+        </div>
+      </div>
+      <div class="pool-metrics-grid">
+        <div class="pool-metric-cell">
+          <div class="pool-metric-label">全车已上报</div>
+          <div class="pool-metric-val num">${fmtUSD(p.cost_usd)}</div>
+          <div class="pool-metric-sub num">${Number(p.event_count || 0)} 次调用</div>
+        </div>
+        <div class="pool-metric-cell">
+          <div class="pool-metric-label">官方参考额度</div>
+          <div class="pool-metric-val num">${fmtUSD(p.cap_usd)}</div>
+          <div class="pool-metric-sub num">5h ${fmtUSDCompact(p.cap_5h_usd)} / 7d ${fmtUSDCompact(p.cap_7d_usd)}</div>
+        </div>
+        <div class="pool-metric-cell" title="基于已接入成员上报自动反推：全车已上报 ÷ 官方已用%，全员接入后最准">
+          <div class="pool-metric-label">实时计算额度</div>
+          <div class="pool-metric-val num ${hasImplied ? 'text-primary' : ''}">${escapeHTML(impliedValText)}</div>
+          <div class="pool-metric-sub">${escapeHTML(impliedSubText)}</div>
+        </div>
+      </div>
+      <div class="pool-source-note">${escapeHTML(sourceHint)}</div>
+    </article>
+  `;
+}
+
 function renderDashboard(data) {
   const { team, members, models, unconfigured_models, trend, recent_rate_limits, recent_calibrations } = data;
 
@@ -656,89 +766,67 @@ function renderDashboard(data) {
   const banner = document.getElementById('unconfigured-banner');
   if (unconfigured_models && unconfigured_models.length > 0) {
     document.getElementById('unconfigured-text').textContent =
-      `检测到未配置单价的模型：${unconfigured_models.join('、')}（当前暂按兜底单价估算，建议车主补充精确单价）`;
+      `检测到未配置单价的模型：${unconfigured_models.join('、')}（当前暂按兜底单价估算，建议站长补充精确单价）`;
     banner.classList.remove('hidden');
   } else {
     banner.classList.add('hidden');
   }
 
-  // 顶部三张概览卡
-  const totalFillCls = team.usage_pct_of_cap > 100 ? 'fill-danger' : team.usage_pct_of_cap >= 80 ? 'fill-warn' : 'fill-primary';
-  const totalCalBadge = team.cap_calibrated
-    ? '<span class="badge badge-ok">已限流校准</span>'
-    : '<span class="badge badge-warn">参考估算 · 撞限流后点击校准更准</span>';
-
+  // 顶部三张概览卡（总上报卡 + Gemini 独立池卡 + Claude & GPT 独立池卡，绝不混算双池官方百分比）
   const gem = team.pools?.gemini || { cost_usd: 0, cap_usd: 0, usage_pct_of_cap: 0, event_count: 0 };
   const cld = team.pools?.claude_gpt || { cost_usd: 0, cap_usd: 0, usage_pct_of_cap: 0, event_count: 0 };
+  const anyOfficial = Boolean(gem.official_available || cld.official_available);
+
+  let teamCardBadge = anyOfficial
+    ? '<span class="badge badge-ok">官方实时同步中</span>'
+    : '<span class="badge badge-neutral">静态参考模式</span>';
+  let teamSubLine = `官方参考合计 ${fmtUSD(team.pool_cap_usd)} · Gemini 与 Claude/GPT 独立计额`;
+  if (state.pool !== 'all' && team.official_available && team.official_remaining_pct !== undefined) {
+    const impliedTxt = team.implied_pool_usd ? ` · 实时计算 ${fmtUSD(team.implied_pool_usd)}` : '';
+    teamSubLine = `官方剩余 ${fmtPct(team.official_remaining_pct)} · 官方参考 ${fmtUSD(team.pool_cap_usd)}${impliedTxt}`;
+  }
 
   document.getElementById('summary-grid').innerHTML = `
     <article class="card">
       <div class="card-header" style="margin-bottom:8px">
-        <span class="card-title">全队 20x 总消耗（${escapeHTML(poolLabel(state.pool))}）</span>
-        ${totalCalBadge}
+        <span class="card-title">全队已上报消耗（${escapeHTML(poolLabel(state.pool))}）</span>
+        ${teamCardBadge}
       </div>
       <div class="metric-big num">${fmtUSD(team.total_cost_usd)}</div>
-      <div class="metric-sub num">${escapeHTML(team.cap_label)}：${fmtUSD(team.pool_cap_usd)}（已用 ${fmtPct(team.usage_pct_of_cap)}）</div>
-      <div class="progress-wrap">
-        <div class="progress-track">
-          <div class="progress-fill ${totalFillCls}" style="width:${Math.min(100, team.usage_pct_of_cap)}%"></div>
-        </div>
-      </div>
-      <div class="kv-row">
+      <div class="metric-sub num">${escapeHTML(teamSubLine)}</div>
+      <div class="kv-row" style="margin-top:14px">
+        <span class="kv-item">在车 <strong class="num">${team.enabled_members}</strong> 人</span>
         <span class="kv-item">调用 <strong class="num">${team.event_count}</strong> 次</span>
         <span class="kv-item">输入 <strong class="num">${fmtTokens(team.input_tokens)}</strong></span>
-        <span class="kv-item">缓存命中率 <strong class="num">${Math.round(team.cache_hit_rate)}%</strong></span>
+        <span class="kv-item">缓存命中 <strong class="num">${Math.round(team.cache_hit_rate)}%</strong></span>
         <span class="kv-item">输出 <strong class="num">${fmtTokens(team.output_tokens)}</strong></span>
       </div>
-    </article>
-
-    <article class="card">
-      <div class="card-header" style="margin-bottom:8px">
-        <span class="badge badge-gemini">Gemini 池</span>
-        ${gem.cap_calibrated ? '<span class="badge badge-ok">已校准</span>' : '<span class="badge badge-neutral">估算基准</span>'}
-      </div>
-      <div class="metric-big num">${fmtUSD(gem.cost_usd)}</div>
-      <div class="metric-sub num">窗口 20x 基准 ${fmtUSD(gem.cap_usd)} · 已用 ${fmtPct(gem.usage_pct_of_cap)}</div>
-      <div class="progress-wrap">
-        <div class="progress-track">
-          <div class="progress-fill fill-gemini" style="width:${Math.min(100, gem.usage_pct_of_cap)}%"></div>
-        </div>
-      </div>
-      <div class="kv-row">
-        <span class="kv-item">5h 基准 <strong class="num">${fmtUSD(gem.cap_5h_usd)}</strong></span>
-        <span class="kv-item">7d 基准 <strong class="num">${fmtUSD(gem.cap_7d_usd)}</strong></span>
-        <span class="kv-item"><strong class="num">${gem.event_count}</strong> 次</span>
+      <div class="pool-source-note" style="margin-top:12px">
+        ${anyOfficial
+          ? '右侧两池独立展示官方真实剩余水位与自动反推满池额度；若计算额度明显低于官方参考额度，可排查是否有队友尚未接入客户端。'
+          : '任意队友本机安装 agy CLI 并登录家庭组邮箱后，客户端每 5 分钟自动只读校准两池官方实时百分比。'}
       </div>
     </article>
 
-    <article class="card">
-      <div class="card-header" style="margin-bottom:8px">
-        <span class="badge badge-claude">Claude &amp; GPT 池</span>
-        ${cld.cap_calibrated ? '<span class="badge badge-ok">已校准</span>' : '<span class="badge badge-neutral">估算基准</span>'}
-      </div>
-      <div class="metric-big num">${fmtUSD(cld.cost_usd)}</div>
-      <div class="metric-sub num">窗口 20x 基准 ${fmtUSD(cld.cap_usd)} · 已用 ${fmtPct(cld.usage_pct_of_cap)}</div>
-      <div class="progress-wrap">
-        <div class="progress-track">
-          <div class="progress-fill fill-claude" style="width:${Math.min(100, cld.usage_pct_of_cap)}%"></div>
-        </div>
-      </div>
-      <div class="kv-row">
-        <span class="kv-item">5h 基准 <strong class="num">${fmtUSD(cld.cap_5h_usd)}</strong></span>
-        <span class="kv-item">7d 基准 <strong class="num">${fmtUSD(cld.cap_7d_usd)}</strong></span>
-        <span class="kv-item"><strong class="num">${cld.event_count}</strong> 次</span>
-      </div>
-    </article>
+    ${renderPoolSummaryCard(gem, 'badge-gemini', 'Gemini 池', 'fill-gemini')}
+    ${renderPoolSummaryCard(cld, 'badge-claude', 'Claude & GPT 池', 'fill-claude')}
   `;
 
-  const lockSuffix = data.carpool?.locked ? ' · 车主已手动锁车' : ' · 不限人数';
+  const lockSuffix = data.carpool?.locked ? ' · 站长已手动锁车' : ' · 不限人数';
   document.getElementById('window-range-label').textContent =
     `${fmtTimeShort(data.window_start)} 至 ${fmtTimeShort(data.window_end)} · 当前 ${team.enabled_members} 人在车${lockSuffix}`;
 
   // 成员卡片
   const membersGrid = document.getElementById('members-grid');
   if (!members || members.length === 0) {
-    membersGrid.innerHTML = '<div class="card empty-state" style="grid-column:1/-1">车队尚无成员绑定邮箱，在上方输入你的家庭组 Google 邮箱即可成为首位成员。</div>';
+    membersGrid.innerHTML = `
+      <div class="card empty-state" style="grid-column:1/-1;text-align:center;padding:28px 20px">
+        <div style="font-size:15px;font-weight:700;margin-bottom:8px">车队暂时还没有成员上报数据</div>
+        <div class="card-subtitle" style="max-width:560px;margin:0 auto;line-height:1.6">
+          在 <strong>Go 客户端</strong>、<strong>Orca 插件</strong> 或 <strong>Magpie 插件</strong> 任一端填好相同的服务地址、拼车码与自己的 Google 邮箱后，你的成员卡片与实时额度进度会自动出现在这里。
+        </div>
+      </div>
+    `;
   } else {
     membersGrid.innerHTML = members.map((m) => renderMemberCardHTML(m, { allowEditSelf: true })).join('');
   }

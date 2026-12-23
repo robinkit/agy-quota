@@ -1,0 +1,623 @@
+// Worker 端到端单元测试：自动 join 换 Token、改邮箱重绑、严格账号过滤、分批幂等上报、断网补传与状态栏联动。
+import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
+import { assert, mockHost, mountWorker, test } from 'orca/testing'
+import type { HttpRequestSpec, HttpResponseData, HttpTransport } from './api-client'
+import {
+  normalizeCarpoolCode,
+  normalizeServerUrl,
+  STORAGE_AUTH_KEY,
+  type DashboardResponse,
+  type WorkerStatusSnapshot
+} from './protocol'
+import type { SourceRoot } from './scanner'
+import {
+  buildBroadcastSnapshot,
+  buildStatusBarUpdate,
+  createWorkerActivation,
+  deactivate,
+  MAX_BROADCAST_SNAPSHOT_BYTES
+} from './worker'
+
+const CST_OFFSET_MIN = 8 * 60
+
+function cstTimeMs(y: number, m: number, d: number, h: number, min: number, s = 0): number {
+  return Date.UTC(y, m - 1, d, h, min, s) - CST_OFFSET_MIN * 60_000
+}
+
+function makeTempDir(prefix: string): string {
+  return fs.mkdtempSync(path.join(os.tmpdir(), prefix))
+}
+
+function makeMockDashboard(email: string, name: string): DashboardResponse {
+  return {
+    window: '7d',
+    pool: 'all',
+    window_start: '2026-12-16T00:00:00Z',
+    window_end: '2026-12-23T00:00:00Z',
+    timezone: 'Asia/Shanghai (UTC+8)',
+    role: 'member',
+    is_owner: false,
+    can_manage_carpool: false,
+    carpool: {
+      id: 1,
+      name: '极客 20x 家庭组',
+      code_hint: 'AGY-****-WXYZ',
+      max_seats: 5,
+      used_seats: 2,
+      remaining_seats: 3,
+      locked: false,
+      strict_account_match: true
+    },
+    current_member: {
+      id: 10,
+      email,
+      name,
+      role: 'member'
+    },
+    account_filter: {
+      strict_account_match: true,
+      updated_at: '2026-12-23T00:00:00Z'
+    },
+    team: {
+      total_cost_usd: 42.5,
+      pool_cap_usd: 200,
+      cap_label: '7 天 20x 滚动总容量',
+      cap_calibrated: true,
+      usage_pct_of_cap: 21.25,
+      input_tokens: 1_200_000,
+      cache_read_tokens: 4_800_000,
+      output_tokens: 350_000,
+      cache_hit_rate: 80,
+      event_count: 68,
+      enabled_members: 2,
+      pools: {
+        gemini: {
+          pool: 'gemini',
+          label: 'Gemini 池',
+          cost_usd: 30,
+          cap_usd: 120,
+          cap_calibrated: true,
+          usage_pct_of_cap: 25,
+          event_count: 50,
+          cap_5h_usd: 30,
+          cap_7d_usd: 120,
+          cap_5h_calibrated: true,
+          cap_7d_calibrated: true
+        },
+        claude_gpt: {
+          pool: 'claude_gpt',
+          label: 'Claude & GPT 池',
+          cost_usd: 12.5,
+          cap_usd: 80,
+          cap_calibrated: false,
+          usage_pct_of_cap: 15.63,
+          event_count: 18,
+          cap_5h_usd: 20,
+          cap_7d_usd: 80,
+          cap_5h_calibrated: false,
+          cap_7d_calibrated: false
+        }
+      }
+    },
+    members: [
+      {
+        id: 10,
+        name,
+        email,
+        email_mask: 'al***@gmail.com',
+        device_count: 1,
+        is_self: true,
+        role: 'member',
+        enabled: true,
+        share_weight: 1,
+        share_pct: 50,
+        quota_cap_usd: 100,
+        cost_usd: 30,
+        team_share_pct: 70.59,
+        quota_usage_pct: 30,
+        quota_status: 'ok',
+        input_tokens: 900_000,
+        cache_read_tokens: 3_600_000,
+        output_tokens: 220_000,
+        cache_hit_rate: 80,
+        event_count: 45,
+        heartbeat_status: 'online',
+        last_heartbeat_at: '2026-12-23T00:00:00Z',
+        agent_version: 'orca-plugin/0.1.0',
+        agent_os: 'windows/amd64',
+        account_match_status: 'matched',
+        account_masked: 'al***@gmail.com',
+        filtered_count: 2
+      }
+    ]
+  }
+}
+
+interface RecordedRequest {
+  method: string
+  url: string
+  authHeader: string
+  body: Record<string, unknown> | null
+}
+
+function createFakeServer() {
+  const requests: RecordedRequest[] = []
+  let failIngest = false
+  let strictAccountMatch = true
+  let tokenSeq = 0
+  const uploadedUsageKeys = new Set<string>()
+  const activeTokens = new Map<string, { email: string; name: string }>()
+
+  const transport: HttpTransport = async (req: HttpRequestSpec): Promise<HttpResponseData> => {
+    const parsedBody = req.body ? (JSON.parse(req.body) as Record<string, unknown>) : null
+    const authHeader = req.headers?.Authorization ?? ''
+    requests.push({
+      method: req.method,
+      url: req.url,
+      authHeader,
+      body: parsedBody
+    })
+
+    const urlObj = new URL(req.url)
+    if (urlObj.pathname === '/api/carpool/join' && req.method === 'POST') {
+      const email = String(parsedBody?.email ?? '').toLowerCase()
+      const code = String(parsedBody?.code ?? '')
+      if (!code.startsWith('AGY-')) {
+        return { status: 401, body: JSON.stringify({ error: '拼车码无效' }) }
+      }
+      tokenSeq += 1
+      const token = `agy_dev_test_token_${tokenSeq}_${email.split('@')[0]}`
+      const name = email.split('@')[0] || 'member'
+      activeTokens.set(token, { email, name })
+      return {
+        status: 201,
+        body: JSON.stringify({
+          carpool: {
+            id: 1,
+            name: '极客 20x 家庭组',
+            code_hint: 'AGY-****-WXYZ',
+            strict_account_match: strictAccountMatch
+          },
+          member: {
+            id: 10 + tokenSeq,
+            email,
+            name,
+            role: 'member'
+          },
+          device_token: token,
+          reclaimed: false
+        })
+      }
+    }
+
+    const token = authHeader.replace(/^Bearer\s+/i, '').trim()
+    const member = activeTokens.get(token)
+    if (!member) {
+      return { status: 401, body: JSON.stringify({ error: '无效设备 Token' }) }
+    }
+
+    if (urlObj.pathname === '/api/agent/config' && req.method === 'GET') {
+      return {
+        status: 200,
+        body: JSON.stringify({
+          carpool_id: 1,
+          carpool_name: '极客 20x 家庭组',
+          member_name: member.name,
+          member_email: member.email,
+          member_role: 'member',
+          bound_accounts: [member.email],
+          bound_accounts_raw: member.email,
+          bound_accounts_configured: true,
+          strict_account_match: strictAccountMatch,
+          updated_at: '2026-12-23T00:00:00Z'
+        })
+      }
+    }
+
+    if (urlObj.pathname === '/api/ingest' && req.method === 'POST') {
+      if (failIngest) {
+        throw new Error('simulated network offline')
+      }
+      const usage = Array.isArray(parsedBody?.usage)
+        ? (parsedBody?.usage as Array<{ session_hash: string; step_index: number }>)
+        : []
+      let inserted = 0
+      for (const u of usage) {
+        const key = `${u.session_hash}:${u.step_index}`
+        if (!uploadedUsageKeys.has(key)) {
+          uploadedUsageKeys.add(key)
+          inserted += 1
+        }
+      }
+      return {
+        status: 200,
+        body: JSON.stringify({
+          ok: true,
+          carpool_name: '极客 20x 家庭组',
+          member_name: member.name,
+          member_email: member.email,
+          usage_inserted: inserted,
+          rate_limits_inserted: Array.isArray(parsedBody?.rate_limits)
+            ? parsedBody.rate_limits.length
+            : 0
+        })
+      }
+    }
+
+    if (urlObj.pathname === '/api/dashboard' && req.method === 'GET') {
+      const dash = makeMockDashboard(member.email, member.name)
+      dash.window = urlObj.searchParams.get('window') || '7d'
+      dash.pool = urlObj.searchParams.get('pool') || 'all'
+      return { status: 200, body: JSON.stringify(dash) }
+    }
+
+    return { status: 404, body: JSON.stringify({ error: 'not found' }) }
+  }
+
+  return {
+    transport,
+    requests,
+    uploadedUsageKeys,
+    setFailIngest(v: boolean) {
+      failIngest = v
+    },
+    setStrict(v: boolean) {
+      strictAccountMatch = v
+    }
+  }
+}
+
+test('normalizeServerUrl 与 normalizeCarpoolCode 自动补全与归一化', () => {
+  assert.equal(normalizeServerUrl('quota.example.com/'), 'https://quota.example.com')
+  assert.equal(normalizeServerUrl('  http://127.0.0.1:8080/// '), 'http://127.0.0.1:8080')
+  assert.equal(normalizeCarpoolCode(' agy abcd 2345 wxyz '), 'AGY-ABCD-2345-WXYZ')
+  assert.equal(normalizeCarpoolCode('abcd2345wxyz'), 'AGY-ABCD-2345-WXYZ')
+})
+
+test('自动 join 换取 Token、严格过滤非绑定账号与改邮箱自动重绑', async () => {
+  const dir = makeTempDir('agy-quota-worker-')
+  try {
+    // 准备模拟 Orca 会话目录：09:00 登录 alice@gmail.com，14:00 切换 personal@gmail.com
+    const orcaRoot = path.join(dir, 'agy-sessions')
+    const sessDir = path.join(orcaRoot, 'sess-1')
+    const logDir = path.join(sessDir, 'log')
+    const convDir = path.join(sessDir, 'brain', 'conv-shared', '.system_generated', 'logs')
+    fs.mkdirSync(logDir, { recursive: true })
+    fs.mkdirSync(convDir, { recursive: true })
+
+    fs.writeFileSync(
+      path.join(logDir, 'acp-server-20261222_090000-1.log'),
+      [
+        'I1222 09:00:00.000000 1 server_oauth.go:385] applyAuthResult: email=alice@gmail.com',
+        'I1222 14:00:00.000000 1 server_oauth.go:385] applyAuthResult: email=personal@gmail.com'
+      ].join('\n') + '\n',
+      'utf8'
+    )
+
+    const tAlice = new Date(cstTimeMs(2026, 12, 22, 10, 0)).toISOString()
+    const tPersonal = new Date(cstTimeMs(2026, 12, 22, 15, 0)).toISOString()
+    fs.writeFileSync(
+      path.join(convDir, 'transcript.jsonl'),
+      [
+        JSON.stringify({
+          step_index: 1,
+          type: 'PLANNER_RESPONSE',
+          created_at: tAlice,
+          model: 'gemini-4-neon-high',
+          input_tokens: 1000,
+          cache_read_tokens: 2000,
+          output_tokens: 300,
+          content: 'PRIVATE_ALICE_PROMPT'
+        }),
+        JSON.stringify({
+          step_index: 2,
+          type: 'PLANNER_RESPONSE',
+          created_at: tPersonal,
+          model: 'claude-opus-5-5',
+          input_tokens: 5000,
+          cache_read_tokens: 0,
+          output_tokens: 1000,
+          content: 'PRIVATE_PERSONAL_PROMPT'
+        })
+      ].join('\n') + '\n',
+      'utf8'
+    )
+
+    const fake = createFakeServer()
+    const roots: SourceRoot[] = [{ kind: 'orca_sessions', label: 'Orca', path: orcaRoot }]
+    const stateFile = path.join(dir, 'orca-plugin-state.json')
+
+    const host = mockHost({
+      capabilities: ['storage:own', 'settings:own'],
+      settings: {
+        serverUrl: '',
+        carpoolCode: '',
+        email: '',
+        syncIntervalSec: 15,
+        paused: false,
+        statusBarEnabled: false
+      }
+    })
+
+    const worker = await mountWorker(
+      {
+        default: createWorkerActivation({
+          transport: fake.transport,
+          sourceRoots: roots,
+          appStoragePath: path.join(dir, 'missing-app-storage.json'),
+          stateFilePath: stateFile,
+          tzOffsetMinutes: CST_OFFSET_MIN,
+          nowMs: () => cstTimeMs(2026, 12, 22, 15, 30),
+          autoStartBackground: false
+        }),
+        deactivate
+      },
+      { host }
+    )
+
+    try {
+      // 1. 面板保存 3 参数（裸域名 + 无连字符拼车码 + 大写邮箱），自动调用 /api/carpool/join
+      const snap1 = (await worker.request('quota.saveSettings', {
+        serverUrl: 'quota.example.com/',
+        carpoolCode: 'abcd2345wxyz',
+        email: 'Alice@Gmail.COM'
+      })) as WorkerStatusSnapshot
+
+      assert.equal(snap1.connection.status, 'connected')
+      assert.equal(snap1.connection.serverUrl, 'https://quota.example.com')
+      assert.equal(snap1.connection.carpoolName, '极客 20x 家庭组')
+      assert.equal(snap1.connection.memberEmail, 'alice@gmail.com')
+      assert.equal(snap1.stats.syncedUsageTotal, 1)
+      assert.equal(snap1.stats.filteredCount, 1)
+      // 本机最新登录为 personal@gmail.com，不匹配绑定邮箱 alice@gmail.com，且绝不泄露 personal@gmail.com！
+      assert.equal(snap1.detectedAccount.matchStatus, 'mismatched')
+      assert.equal(snap1.detectedAccount.masked, '')
+      assert.equal(JSON.stringify(snap1).includes('personal@gmail.com'), false)
+
+      // 验证 join 请求参数与 storage:own 不落盘拼车码明文
+      const joinReqs = fake.requests.filter((r) => r.url.endsWith('/api/carpool/join'))
+      assert.equal(joinReqs.length, 1)
+      assert.equal(joinReqs[0].body?.client, 'orca-plugin')
+      assert.equal(joinReqs[0].body?.code, 'AGY-ABCD-2345-WXYZ')
+      assert.equal(joinReqs[0].body?.email, 'alice@gmail.com')
+
+      const storedAuth = host.data().storage[STORAGE_AUTH_KEY] as Record<string, unknown>
+      assert.ok(typeof storedAuth.deviceToken === 'string' && storedAuth.deviceToken.startsWith('agy_dev_'))
+      assert.equal(JSON.stringify(storedAuth).includes('AGY-ABCD-2345-WXYZ'), false)
+
+      // 验证上报载荷严格只含 alice 的 step_index=1，零隐私正文、零 personal 邮箱
+      const ingestReqs = fake.requests.filter((r) => r.url.endsWith('/api/ingest'))
+      assert.equal(ingestReqs.length, 1)
+      const uploadedUsage = ingestReqs[0].body?.usage as Array<Record<string, unknown>>
+      assert.equal(uploadedUsage.length, 1)
+      assert.equal(uploadedUsage[0].step_index, 1)
+      assert.equal(ingestReqs[0].body?.detected_account_match, false)
+      const ingestStr = JSON.stringify(ingestReqs[0].body)
+      assert.equal(ingestStr.includes('personal@gmail.com'), false)
+      assert.equal(ingestStr.includes('PRIVATE_ALICE_PROMPT'), false)
+      assert.equal(ingestStr.includes('accountEmail'), false)
+
+      // 2. 切换看板时间窗与配额池，使用 Bearer Token 鉴权拉取 /api/dashboard
+      const snapDash = (await worker.request('quota.fetchDashboard', {
+        window: '5h',
+        pool: 'gemini'
+      })) as WorkerStatusSnapshot
+      assert.equal(snapDash.dashboard?.window, '5h')
+      assert.equal(snapDash.dashboard?.pool, 'gemini')
+
+      // 3. 更改邮箱为 personal@gmail.com -> 触发自动重新 join 换新 Token 并重扫上报 step_index=2
+      const snap2 = (await worker.request('quota.saveSettings', {
+        email: 'personal@gmail.com'
+      })) as WorkerStatusSnapshot
+      assert.equal(snap2.connection.status, 'connected')
+      assert.equal(snap2.connection.memberEmail, 'personal@gmail.com')
+      assert.equal(snap2.detectedAccount.matchStatus, 'matched')
+      assert.equal(snap2.stats.syncedUsageTotal, 1)
+      assert.equal(snap2.stats.filteredCount, 1)
+
+      const joinReqsAfter = fake.requests.filter((r) => r.url.endsWith('/api/carpool/join'))
+      assert.equal(joinReqsAfter.length, 2)
+      assert.equal(joinReqsAfter[1].body?.email, 'personal@gmail.com')
+    } finally {
+      await worker.deactivate()
+    }
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('大批量分批幂等上报（>200 条）与断网本地缓存恢复补传', async () => {
+  const dir = makeTempDir('agy-quota-batch-')
+  try {
+    const orcaRoot = path.join(dir, 'agy-sessions')
+    const sessDir = path.join(orcaRoot, 'sess-batch')
+    const logDir = path.join(sessDir, 'log')
+    const convDir = path.join(sessDir, 'brain', 'conv-big', '.system_generated', 'logs')
+    fs.mkdirSync(logDir, { recursive: true })
+    fs.mkdirSync(convDir, { recursive: true })
+
+    fs.writeFileSync(
+      path.join(logDir, 'acp-server-20261222_090000-1.log'),
+      'I1222 09:00:00.000000 1 server_oauth.go:385] applyAuthResult: email=batch@gmail.com\n',
+      'utf8'
+    )
+
+    // 写入 235 条 PLANNER_RESPONSE 记录（应分 2 批：200 + 35）
+    const baseTs = cstTimeMs(2026, 12, 22, 10, 0)
+    const rows: string[] = []
+    for (let i = 1; i <= 235; i++) {
+      rows.push(
+        JSON.stringify({
+          step_index: i,
+          type: 'PLANNER_RESPONSE',
+          created_at: new Date(baseTs + i * 1000).toISOString(),
+          model: 'gemini-4-neon',
+          input_tokens: 100,
+          cache_read_tokens: 50,
+          output_tokens: 20
+        })
+      )
+    }
+    fs.writeFileSync(path.join(convDir, 'transcript.jsonl'), `${rows.join('\n')}\n`, 'utf8')
+
+    const fake = createFakeServer()
+    fake.setFailIngest(true) // 先模拟断网
+
+    const stateFile = path.join(dir, 'orca-plugin-state.json')
+    const roots: SourceRoot[] = [{ kind: 'orca_sessions', label: 'Orca', path: orcaRoot }]
+
+    const host = mockHost({
+      capabilities: ['storage:own', 'settings:own'],
+      settings: {
+        serverUrl: 'quota.example.com',
+        carpoolCode: 'AGY-ABCD-2345-WXYZ',
+        email: 'batch@gmail.com',
+        syncIntervalSec: 15,
+        paused: false,
+        statusBarEnabled: false
+      }
+    })
+
+    const worker = await mountWorker(
+      {
+        default: createWorkerActivation({
+          transport: fake.transport,
+          sourceRoots: roots,
+          appStoragePath: path.join(dir, 'missing-app-storage.json'),
+          stateFilePath: stateFile,
+          tzOffsetMinutes: CST_OFFSET_MIN,
+          nowMs: () => cstTimeMs(2026, 12, 22, 11, 0),
+          autoStartBackground: false
+        }),
+        deactivate
+      },
+      { host }
+    )
+
+    try {
+      // 首次同步断网：记录仍缓存在本地 stateFile 中
+      const offlineSnap = (await worker.request('quota.syncNow')) as WorkerStatusSnapshot
+      assert.equal(offlineSnap.connection.status, 'error')
+      assert.equal(offlineSnap.stats.pendingUsage, 235)
+      assert.equal(offlineSnap.stats.syncedUsageTotal, 0)
+      assert.equal(fs.existsSync(stateFile), true)
+
+      // 恢复网络后再次同步：自动分 2 批（200 + 35）全部补传
+      fake.setFailIngest(false)
+      const onlineSnap = (await worker.request('quota.syncNow')) as WorkerStatusSnapshot
+      assert.equal(onlineSnap.connection.status, 'connected')
+      assert.equal(onlineSnap.stats.pendingUsage, 0)
+      assert.equal(onlineSnap.stats.syncedUsageTotal, 235)
+      assert.equal(fake.uploadedUsageKeys.size, 235)
+
+      const okIngests = fake.requests.filter(
+        (r) => r.url.endsWith('/api/ingest') && Array.isArray(r.body?.usage) && r.body.usage.length > 0
+      )
+      // 1 次断网尝试（200）+ 2 次成功分批（200 + 35）
+      assert.equal(okIngests.length, 3)
+      assert.equal((okIngests[1].body?.usage as unknown[]).length, 200)
+      assert.equal((okIngests[2].body?.usage as unknown[]).length, 35)
+
+      // 再次触发同步：幂等不重复上传任何记录
+      const beforeCount = fake.requests.length
+      await worker.request('quota.syncNow')
+      const lastIngest = fake.requests.slice(beforeCount).find((r) => r.url.endsWith('/api/ingest'))
+      assert.equal((lastIngest?.body?.usage as unknown[]).length, 0)
+
+      // 测试暂停开关：发送 paused=true 心跳
+      const pausedSnap = (await worker.request('quota.togglePaused', { paused: true })) as WorkerStatusSnapshot
+      assert.equal(pausedSnap.connection.paused, true)
+      const pausedIngest = [...fake.requests].reverse().find((r) => r.url.endsWith('/api/ingest'))
+      assert.equal(pausedIngest?.body?.paused, true)
+    } finally {
+      await worker.deactivate()
+    }
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('buildStatusBarUpdate 与 buildBroadcastSnapshot 字节守卫', () => {
+  assert.equal(
+    buildStatusBarUpdate({
+      enabled: false,
+      connectionStatus: 'connected',
+      paused: false,
+      memberEmail: 'alice@gmail.com',
+      dashboard7d: makeMockDashboard('alice@gmail.com', 'alice')
+    }).visible,
+    false
+  )
+
+  const shown = buildStatusBarUpdate({
+    enabled: true,
+    connectionStatus: 'connected',
+    paused: false,
+    memberEmail: 'alice@gmail.com',
+    dashboard7d: makeMockDashboard('alice@gmail.com', 'alice')
+  })
+  assert.equal(shown.visible, true)
+  assert.equal(shown.text, 'AGY 7d 30%')
+
+  // 验证超大快照会被安全裁剪到 <= 240 KiB
+  const hugeDash = makeMockDashboard('alice@gmail.com', 'alice')
+  hugeDash.members = Array.from({ length: 80 }, (_, idx) => ({
+    ...hugeDash.members[0],
+    id: idx + 1,
+    name: `member-${idx}`,
+    models: Array.from({ length: 40 }, (__, mIdx) => ({
+      model: `model-${idx}-${mIdx}-${'x'.repeat(120)}`,
+      pool: 'gemini',
+      cost_usd: 1,
+      input_tokens: 100,
+      cache_read_tokens: 0,
+      output_tokens: 10,
+      event_count: 1,
+      unconfigured: false
+    }))
+  }))
+  const compact = buildBroadcastSnapshot({
+    settings: {
+      serverUrl: 'https://quota.example.com',
+      carpoolCode: 'AGY-ABCD-2345-WXYZ',
+      email: 'alice@gmail.com',
+      syncIntervalSec: 15,
+      paused: false,
+      statusBarEnabled: false
+    },
+    connection: {
+      status: 'connected',
+      error: '',
+      serverUrl: 'https://quota.example.com',
+      carpoolName: '测试车队',
+      memberName: 'alice',
+      memberEmail: 'alice@gmail.com',
+      memberRole: 'member',
+      tokenPrefix: 'agy_dev_1234...',
+      strictAccountMatch: true,
+      paused: false,
+      lastScanAt: '',
+      lastSyncAt: '',
+      lastDashboardAt: ''
+    },
+    detectedAccount: {
+      masked: 'al***@gmail.com',
+      source: 'orca_log',
+      matchStatus: 'matched'
+    },
+    stats: {
+      filesDiscovered: 1,
+      pendingUsage: 0,
+      pendingRateLimits: 0,
+      syncedUsageTotal: 10,
+      filteredCount: 0
+    },
+    dashboard: hugeDash,
+    dashboardWindow: '7d',
+    dashboardPool: 'all',
+    dashboardError: ''
+  })
+  assert.ok(Buffer.byteLength(JSON.stringify(compact), 'utf8') <= MAX_BROADCAST_SNAPSHOT_BYTES)
+})

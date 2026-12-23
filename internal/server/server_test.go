@@ -54,11 +54,11 @@ func TestCarpoolEmailBoardingUnlimitedSeatsManualLockAndProfileEdit(t *testing.T
 			viewerInitCookie = c
 		}
 	}
-	if viewerInitCookie == nil || !viewerInitCookie.HttpOnly || viewerInitCookie.SameSite != http.SameSiteStrictMode {
-		t.Fatalf("expected HttpOnly SameSite=Strict cookie on enter, got %+v", viewerInitCookie)
+	if viewerInitCookie == nil || !viewerInitCookie.HttpOnly || viewerInitCookie.SameSite != http.SameSiteLaxMode {
+		t.Fatalf("expected HttpOnly SameSite=Lax cookie on enter, got %+v", viewerInitCookie)
 	}
 
-	// 2. 在主页顶部绑定个人 Google 邮箱（POST /api/carpool/bind-self）-> 首位成员自动成为车主 captain，升级为成员 Cookie
+	// 2. 在主页顶部绑定个人 Google 邮箱（POST /api/carpool/bind-self）-> 首位成员自动成为 captain，升级为成员 Cookie
 	bindFirst := mustCookieReq(t, http.MethodPost, ts.URL+"/api/carpool/bind-self", viewerInitCookie, ts.URL, "agy-quota", map[string]any{
 		"email": "Captain.Wang@Gmail.com",
 		"name":  "车主老王",
@@ -72,8 +72,8 @@ func TestCarpoolEmailBoardingUnlimitedSeatsManualLockAndProfileEdit(t *testing.T
 			captainCookie = c
 		}
 	}
-	if captainCookie == nil || !captainCookie.HttpOnly || captainCookie.SameSite != http.SameSiteStrictMode {
-		t.Fatalf("expected upgraded HttpOnly SameSite=Strict captain cookie, got %+v", captainCookie)
+	if captainCookie == nil || !captainCookie.HttpOnly || captainCookie.SameSite != http.SameSiteLaxMode {
+		t.Fatalf("expected upgraded HttpOnly SameSite=Lax captain cookie, got %+v", captainCookie)
 	}
 	var bindBody struct {
 		IsCaptain bool           `json:"is_captain"`
@@ -206,10 +206,23 @@ func TestCarpoolEmailBoardingUnlimitedSeatsManualLockAndProfileEdit(t *testing.T
 		t.Fatalf("6th person join on unlimited carpool want 201, got %d", sixthResp.StatusCode)
 	}
 
-	// 6. 车主手动锁车 -> 新邮箱与同邮箱新设备绑定（含 /join 与 /bind-self）均返回 403，但只读进入看板仍返回 200
-	lockResp := mustCookieReq(t, http.MethodPost, ts.URL+"/api/carpool/lock", captainCookie, ts.URL, "agy-quota", map[string]any{"locked": true})
+	// 6. 普通拼车码会话（含首位 captain）绝不能越权锁车；仅站长可手动锁车
+	if capLockTry := mustCookieReq(t, http.MethodPost, ts.URL+"/api/carpool/lock", captainCookie, ts.URL, "agy-quota", map[string]any{"locked": true}); capLockTry.StatusCode != http.StatusForbidden {
+		t.Fatalf("captain manual lock must be 403 (owner only), got %d", capLockTry.StatusCode)
+	}
+	ownerLogin := mustJSONReq(t, http.MethodPost, ts.URL+"/api/owner/login", "", map[string]any{"owner_key": boot.GeneratedOwnerKey})
+	if ownerLogin.StatusCode != http.StatusOK {
+		t.Fatalf("owner login want 200, got %d", ownerLogin.StatusCode)
+	}
+	var ownerCookie *http.Cookie
+	for _, c := range ownerLogin.Cookies() {
+		if c.Name == sessionCookieName {
+			ownerCookie = c
+		}
+	}
+	lockResp := mustCookieReq(t, http.MethodPost, ts.URL+"/api/carpool/lock", ownerCookie, ts.URL, "agy-quota", map[string]any{"locked": true})
 	if lockResp.StatusCode != http.StatusOK {
-		t.Fatalf("captain manual lock want 200, got %d", lockResp.StatusCode)
+		t.Fatalf("owner manual lock want 200, got %d", lockResp.StatusCode)
 	}
 	if r := mustJSONReq(t, http.MethodPost, ts.URL+"/api/carpool/join", "", map[string]any{"code": code, "email": "seventh@gmail.com", "client": "agent"}); r.StatusCode != http.StatusForbidden {
 		t.Fatalf("7th person join while locked want 403, got %d", r.StatusCode)
@@ -288,15 +301,13 @@ func TestCarpoolEmailBoardingUnlimitedSeatsManualLockAndProfileEdit(t *testing.T
 			if mc.Name != "三哥" || mc.Email != "zhangsan@gmail.com" || math.Abs(mc.CostUSD-20.0) > 1e-6 || mc.EventCount != 1 {
 				t.Fatalf("renamed member card mismatch: %+v", mc)
 			}
-		} else if mc.Email != "" {
-			t.Fatalf("ordinary member should not see other members' raw email, got %+v", mc)
 		}
 	}
 	if !foundZhang {
 		t.Fatal("renamed member 三哥 not found in dashboard")
 	}
 
-	// 8. 权限边界严格断言：普通成员与只读队友禁止修改车队设置、改价、删人、锁车、重设拼车码、重置他人凭据、建新车
+	// 8. 权限边界严格断言：普通成员、首位 captain 与只读队友均禁止修改车队设置、改价、删人、锁车、重设拼车码、重置他人凭据、建新车
 	forbiddenCases := []struct {
 		name   string
 		method string
@@ -309,6 +320,7 @@ func TestCarpoolEmailBoardingUnlimitedSeatsManualLockAndProfileEdit(t *testing.T
 		{"lock_carpool", http.MethodPost, "/api/carpool/lock", map[string]any{"locked": false}},
 		{"rotate_code", http.MethodPost, "/api/carpool/rotate-code", map[string]any{}},
 		{"reset_other_token", http.MethodPost, fmt.Sprintf("/api/admin/members/%d/reset-token", memberIDs["lisi@gmail.com"]), map[string]any{}},
+		{"update_pool", http.MethodPut, "/api/admin/pools/gemini", map[string]any{"cap_5h_usd": 100, "cap_7d_usd": 500}},
 		{"create_carpool", http.MethodPost, "/api/owner/carpools", map[string]any{"name": "白嫖车", "max_seats": 4}},
 	}
 	for _, tc := range forbiddenCases {
@@ -316,20 +328,21 @@ func TestCarpoolEmailBoardingUnlimitedSeatsManualLockAndProfileEdit(t *testing.T
 		if rMem.StatusCode != http.StatusForbidden {
 			t.Fatalf("member %s want 403, got %d", tc.name, rMem.StatusCode)
 		}
+		rCap := mustCookieReq(t, tc.method, ts.URL+tc.path, captainCookie, ts.URL, "agy-quota", tc.body)
+		if rCap.StatusCode != http.StatusForbidden {
+			t.Fatalf("captain %s want 403 (owner only), got %d", tc.name, rCap.StatusCode)
+		}
 		rView := mustCookieReq(t, tc.method, ts.URL+tc.path, viewerCookie, ts.URL, "agy-quota", tc.body)
 		if rView.StatusCode != http.StatusForbidden {
 			t.Fatalf("viewer %s want 403, got %d", tc.name, rView.StatusCode)
 		}
 	}
-	if capCreateCP := mustCookieReq(t, http.MethodPost, ts.URL+"/api/owner/carpools", captainCookie, ts.URL, "agy-quota", map[string]any{"name": "车主建车"}); capCreateCP.StatusCode != http.StatusForbidden {
-		t.Fatalf("captain creating carpool want 403, got %d", capCreateCP.StatusCode)
-	}
 	if anonCreateCP := mustJSONReq(t, http.MethodPost, ts.URL+"/api/owner/carpools", "", map[string]any{"name": "匿名建车"}); anonCreateCP.StatusCode != http.StatusUnauthorized {
 		t.Fatalf("anonymous creating carpool want 401, got %d", anonCreateCP.StatusCode)
 	}
 
-	// 9. 车主动态改价 + 成员提交校准
-	reprice := mustCookieReq(t, http.MethodPost, ts.URL+"/api/admin/pricing", captainCookie, ts.URL, "agy-quota", map[string]any{
+	// 9. 站长动态改价 + 成员提交校准
+	reprice := mustCookieReq(t, http.MethodPost, ts.URL+"/api/admin/pricing", ownerCookie, ts.URL, "agy-quota", map[string]any{
 		"model_pattern":    "gemini-4-carbon",
 		"pool":             pricing.PoolGemini,
 		"input_price":      4.0,
@@ -337,7 +350,7 @@ func TestCarpoolEmailBoardingUnlimitedSeatsManualLockAndProfileEdit(t *testing.T
 		"output_price":     30.0,
 	})
 	if reprice.StatusCode != http.StatusOK {
-		t.Fatalf("captain reprice want 200, got %d", reprice.StatusCode)
+		t.Fatalf("owner reprice want 200, got %d", reprice.StatusCode)
 	}
 	calResp := mustJSONReq(t, http.MethodPost, ts.URL+"/api/calibrations", memberTokens["zhangsan@gmail.com"], map[string]any{
 		"pool":        pricing.PoolGemini,
@@ -512,8 +525,20 @@ func TestMultiDeviceConcurrentIngestLegacyCompatAndRevocation(t *testing.T) {
 	}
 	_ = json.NewDecoder(legacyDev2Resp.Body).Decode(&legacyDev2Body)
 
-	// 5. 重置该成员设备凭据 -> 其老 Token 与第二台设备 Token 全部返回 401，仅重置后的新 Token 返回 200
-	resetLegacy := mustCookieReq(t, http.MethodPost, fmt.Sprintf("%s/api/admin/members/%d/reset-token", ts.URL, mLegacy.ID), capCookie, ts.URL, "agy-quota", map[string]any{})
+	// 5. 站长重置该成员设备凭据 -> 其老 Token 与第二台设备 Token 全部返回 401，仅重置后的新 Token 返回 200
+	ownerLogin := mustJSONReq(t, http.MethodPost, ts.URL+"/api/owner/login", "", map[string]any{
+		"owner_key": "agy_own_multidev_owner_secret_key_99999",
+	})
+	if ownerLogin.StatusCode != http.StatusOK {
+		t.Fatalf("owner login want 200, got %d", ownerLogin.StatusCode)
+	}
+	var ownerCookie *http.Cookie
+	for _, c := range ownerLogin.Cookies() {
+		if c.Name == sessionCookieName {
+			ownerCookie = c
+		}
+	}
+	resetLegacy := mustCookieReq(t, http.MethodPost, fmt.Sprintf("%s/api/admin/members/%d/reset-token", ts.URL, mLegacy.ID), ownerCookie, ts.URL, "agy-quota", map[string]any{})
 	if resetLegacy.StatusCode != http.StatusOK {
 		t.Fatalf("reset legacy token want 200, got %d", resetLegacy.StatusCode)
 	}
@@ -540,7 +565,7 @@ func TestMultiDeviceConcurrentIngestLegacyCompatAndRevocation(t *testing.T) {
 	if err != nil || createdQ2 {
 		t.Fatalf("阿强 device B join failed: created=%v err=%v", createdQ2, err)
 	}
-	disableQiang := mustCookieReq(t, http.MethodPut, fmt.Sprintf("%s/api/admin/members/%d", ts.URL, mQiang.ID), capCookie, ts.URL, "agy-quota", map[string]any{
+	disableQiang := mustCookieReq(t, http.MethodPut, fmt.Sprintf("%s/api/admin/members/%d", ts.URL, mQiang.ID), ownerCookie, ts.URL, "agy-quota", map[string]any{
 		"email":        mQiang.Email,
 		"name":         mQiang.Name,
 		"role":         mQiang.Role,
@@ -560,19 +585,7 @@ func TestMultiDeviceConcurrentIngestLegacyCompatAndRevocation(t *testing.T) {
 		t.Fatalf("disabled member reclaim want 403, got %d", r.StatusCode)
 	}
 
-	// 7. 站长口令登录并开启手动锁车 -> 锁车后新邮箱与同邮箱认领均返回 403
-	ownerLogin := mustJSONReq(t, http.MethodPost, ts.URL+"/api/owner/login", "", map[string]any{
-		"owner_key": "agy_own_multidev_owner_secret_key_99999",
-	})
-	if ownerLogin.StatusCode != http.StatusOK {
-		t.Fatalf("owner login want 200, got %d", ownerLogin.StatusCode)
-	}
-	var ownerCookie *http.Cookie
-	for _, c := range ownerLogin.Cookies() {
-		if c.Name == sessionCookieName {
-			ownerCookie = c
-		}
-	}
+	// 7. 站长开启手动锁车 -> 锁车后新邮箱与同邮箱认领均返回 403
 	if lockRes := mustCookieReq(t, http.MethodPost, ts.URL+"/api/carpool/lock", ownerCookie, ts.URL, "agy-quota", map[string]any{"locked": true}); lockRes.StatusCode != http.StatusOK {
 		t.Fatalf("owner lock carpool want 200, got %d", lockRes.StatusCode)
 	}
@@ -656,14 +669,14 @@ func TestMultiCarpoolStrictIsolation(t *testing.T) {
 		t.Fatalf("cross-carpool dashboard want 403, got %d", crossDash.StatusCode)
 	}
 
-	// 车队 A 车主尝试踢掉或重置车队 B 成员 -> 404 Not Found
+	// 车队 A 成员尝试越权删除或重置车队 B 成员 -> 403 Forbidden（所有管理接口仅限站长）
 	crossDel := mustJSONReq(t, http.MethodDelete, fmt.Sprintf("%s/api/admin/members/%d", ts.URL, bOut.Member.ID), aOut.DeviceToken, nil)
-	if crossDel.StatusCode != http.StatusNotFound {
-		t.Fatalf("cross-carpool delete member want 404, got %d", crossDel.StatusCode)
+	if crossDel.StatusCode != http.StatusForbidden {
+		t.Fatalf("non-owner delete member want 403, got %d", crossDel.StatusCode)
 	}
 	crossReset := mustJSONReq(t, http.MethodPost, fmt.Sprintf("%s/api/admin/members/%d/reset-token", ts.URL, bOut.Member.ID), aOut.DeviceToken, map[string]any{})
-	if crossReset.StatusCode != http.StatusNotFound {
-		t.Fatalf("cross-carpool reset token want 404, got %d", crossReset.StatusCode)
+	if crossReset.StatusCode != http.StatusForbidden {
+		t.Fatalf("non-owner reset token want 403, got %d", crossReset.StatusCode)
 	}
 }
 
@@ -761,8 +774,8 @@ func TestSecurityHeadersRateLimitAntiSpoofCSRFAndBodyLimit(t *testing.T) {
 			ownerCookie = c
 		}
 	}
-	if ownerCookie == nil || !ownerCookie.HttpOnly || !ownerCookie.Secure || ownerCookie.SameSite != http.SameSiteStrictMode {
-		t.Fatalf("expected HttpOnly+Secure+SameSite=Strict cookie behind HTTPS proxy, got %+v", ownerCookie)
+	if ownerCookie == nil || !ownerCookie.HttpOnly || !ownerCookie.Secure || ownerCookie.SameSite != http.SameSiteLaxMode {
+		t.Fatalf("expected HttpOnly+Secure+SameSite=Lax cookie behind HTTPS proxy, got %+v", ownerCookie)
 	}
 
 	// CSRF 测试：跨站 Origin 被拒 (403)

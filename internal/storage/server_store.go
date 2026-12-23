@@ -4,6 +4,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"strings"
@@ -173,6 +174,27 @@ type PoolCalibration struct {
 	Note           string  `json:"note"`
 	Adopted        bool    `json:"adopted"`
 	CreatedAt      string  `json:"created_at"`
+}
+
+// OfficialQuotaSnapshot 表示通过 `agy usage --json` 采集到的官方共享池配额快照。
+type OfficialQuotaSnapshot struct {
+	CarpoolID          int64   `json:"carpool_id,omitempty"`
+	BucketID           string  `json:"bucket_id"`
+	RemainingFraction  float64 `json:"remaining_fraction"`
+	ResetTime          string  `json:"reset_time,omitempty"`
+	ObservedAt         string  `json:"observed_at"`
+	ReportedByMemberID int64   `json:"reported_by_member_id,omitempty"`
+	UpdatedAt          string  `json:"updated_at,omitempty"`
+}
+
+// IsValidOfficialQuotaBucket 校验官方配额桶 ID 是否在严格白名单内。
+func IsValidOfficialQuotaBucket(bucketID string) bool {
+	switch strings.TrimSpace(bucketID) {
+	case "gemini-weekly", "gemini-5h", "3p-weekly", "3p-5h":
+		return true
+	default:
+		return false
+	}
 }
 
 // ServerStore 封装服务端 SQLite 数据存取。
@@ -362,6 +384,17 @@ CREATE TABLE IF NOT EXISTS pool_calibrations (
 	created_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_pool_calibrations_carpool_time ON pool_calibrations(carpool_id, created_at);
+
+CREATE TABLE IF NOT EXISTS carpool_quota_snapshots (
+	carpool_id INTEGER NOT NULL REFERENCES carpools(id) ON DELETE CASCADE,
+	bucket_id TEXT NOT NULL,
+	remaining_fraction REAL NOT NULL,
+	reset_time TEXT NOT NULL DEFAULT '',
+	observed_at TEXT NOT NULL,
+	reported_by_member_id INTEGER NOT NULL DEFAULT 0,
+	updated_at TEXT NOT NULL,
+	PRIMARY KEY(carpool_id, bucket_id)
+);
 `
 	if _, err := s.db.Exec(schema); err != nil {
 		return fmt.Errorf("数据库建表失败: %w", err)
@@ -514,14 +547,14 @@ func (s *ServerStore) CreateCarpool(name string, maxSeats int) (*Carpool, string
 		}
 	}
 
-	// 为该车队初始化独立的双池 20x 参考估算容量。
+	// 为该车队初始化独立的双池 20x 官方参考额度（Gemini: 5h=$600 / 7d=$2400；Claude & GPT: 5h=$25 / 7d=$50）。
 	defaultCaps := []struct {
-		pool   string
-		cap5h  float64
-		cap7d  float64
+		pool  string
+		cap5h float64
+		cap7d float64
 	}{
-		{pricing.PoolGemini, 60.0, 400.0},
-		{pricing.PoolClaudeGPT, 40.0, 250.0},
+		{pricing.PoolGemini, 600.0, 2400.0},
+		{pricing.PoolClaudeGPT, 25.0, 50.0},
 	}
 	for _, c := range defaultCaps {
 		if _, err = tx.Exec(`
@@ -1480,6 +1513,30 @@ func (s *ServerStore) UpdateSessionCarpool(plainSession string, carpoolID int64)
 	return err
 }
 
+// UpdateSessionIdentity 在当前车队内切换普通拼车码会话绑定的成员身份（memberID=0 表示仅查看全队）。
+func (s *ServerStore) UpdateSessionIdentity(plainSession string, carpoolID, memberID int64) error {
+	if strings.TrimSpace(plainSession) == "" {
+		return ErrNotFound
+	}
+	sessType := SessionTypeViewer
+	if memberID > 0 {
+		sessType = SessionTypeMember
+	} else {
+		memberID = 0
+	}
+	res, err := s.db.Exec(
+		`UPDATE sessions SET session_type=?, member_id=? WHERE token_hash=? AND carpool_id=? AND session_type != ?`,
+		sessType, memberID, HashSecret(plainSession), carpoolID, SessionTypeOwner,
+	)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
 // DeleteSession 注销指定会话。
 func (s *ServerStore) DeleteSession(plainSession string) error {
 	if strings.TrimSpace(plainSession) == "" {
@@ -1857,4 +1914,133 @@ func (s *ServerStore) GetRateLimitEventByID(carpoolID, id int64) (*RateLimitEven
 func (s *ServerStore) MarkRateLimitAdopted(carpoolID, id int64, windowType string) error {
 	_, err := s.db.Exec(`UPDATE rate_limit_events SET adopted_window=? WHERE carpool_id=? AND id=?`, windowType, carpoolID, id)
 	return err
+}
+
+// UpsertOfficialQuotaSnapshots 校验并幂等入库来自 `agy usage --json` 的官方共享池配额快照。
+// 仅接受合法白名单 bucket_id 与 [0, 1] 比例值；若收到的 observed_at 早于库内已有快照则忽略（防止离线旧包倒灌）。
+func (s *ServerStore) UpsertOfficialQuotaSnapshots(carpoolID, memberID int64, snapshots []OfficialQuotaSnapshot, nowUTC time.Time) (int, error) {
+	if len(snapshots) == 0 {
+		return 0, nil
+	}
+	if nowUTC.IsZero() {
+		nowUTC = time.Now().UTC()
+	} else {
+		nowUTC = nowUTC.UTC()
+	}
+
+	tx, err := s.db.Begin()
+	if err != nil {
+		return 0, err
+	}
+	defer func() {
+		if err != nil {
+			_ = tx.Rollback()
+		}
+	}()
+
+	updated := 0
+	nowStr := nowUTC.Format(time.RFC3339)
+	for _, snap := range snapshots {
+		bucketID := strings.TrimSpace(snap.BucketID)
+		if !IsValidOfficialQuotaBucket(bucketID) {
+			continue
+		}
+		rf := snap.RemainingFraction
+		if math.IsNaN(rf) || math.IsInf(rf, 0) || rf < 0 || rf > 1 {
+			continue
+		}
+
+		// 规范化 observed_at（允许缺省回落至服务端当前时间；防止时钟超前超过 5 分钟导致后续正常快照被拒绝）
+		obsTime := nowUTC
+		if rawObs := strings.TrimSpace(snap.ObservedAt); rawObs != "" {
+			if t, parseErr := parseFlexibleRFC3339(rawObs); parseErr == nil {
+				obsTime = t.UTC()
+			} else {
+				continue
+			}
+		}
+		if obsTime.After(nowUTC.Add(5 * time.Minute)) {
+			obsTime = nowUTC
+		}
+
+		// 规范化 reset_time（允许为空；非空时必须为合法 RFC3339）
+		resetStr := ""
+		if rawReset := strings.TrimSpace(snap.ResetTime); rawReset != "" {
+			t, parseErr := parseFlexibleRFC3339(rawReset)
+			if parseErr != nil {
+				continue
+			}
+			resetStr = t.UTC().Format(time.RFC3339)
+		}
+
+		// 防离线旧包倒灌：若已有快照且本次 observed_at 更早则跳过
+		var existingObsStr string
+		qErr := tx.QueryRow(
+			`SELECT observed_at FROM carpool_quota_snapshots WHERE carpool_id=? AND bucket_id=?`,
+			carpoolID, bucketID,
+		).Scan(&existingObsStr)
+		if qErr == nil && existingObsStr != "" {
+			if existingObs, parseErr := parseFlexibleRFC3339(existingObsStr); parseErr == nil {
+				if obsTime.Before(existingObs.UTC()) {
+					continue
+				}
+			}
+		} else if qErr != nil && !errors.Is(qErr, sql.ErrNoRows) {
+			err = qErr
+			return updated, err
+		}
+
+		if _, err = tx.Exec(`
+			INSERT INTO carpool_quota_snapshots(
+				carpool_id, bucket_id, remaining_fraction, reset_time, observed_at, reported_by_member_id, updated_at
+			) VALUES(?, ?, ?, ?, ?, ?, ?)
+			ON CONFLICT(carpool_id, bucket_id) DO UPDATE SET
+				remaining_fraction=excluded.remaining_fraction,
+				reset_time=excluded.reset_time,
+				observed_at=excluded.observed_at,
+				reported_by_member_id=excluded.reported_by_member_id,
+				updated_at=excluded.updated_at
+		`, carpoolID, bucketID, rf, resetStr, obsTime.Format(time.RFC3339), memberID, nowStr); err != nil {
+			return updated, err
+		}
+		updated++
+	}
+
+	if err = tx.Commit(); err != nil {
+		return updated, err
+	}
+	return updated, nil
+}
+
+// ListOfficialQuotaSnapshots 返回指定车队各官方配额桶的最新快照。
+func (s *ServerStore) ListOfficialQuotaSnapshots(carpoolID int64) (map[string]OfficialQuotaSnapshot, error) {
+	rows, err := s.db.Query(`
+		SELECT carpool_id, bucket_id, remaining_fraction, reset_time, observed_at, reported_by_member_id, updated_at
+		FROM carpool_quota_snapshots
+		WHERE carpool_id=?
+	`, carpoolID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	out := make(map[string]OfficialQuotaSnapshot)
+	for rows.Next() {
+		var snap OfficialQuotaSnapshot
+		if err := rows.Scan(
+			&snap.CarpoolID, &snap.BucketID, &snap.RemainingFraction,
+			&snap.ResetTime, &snap.ObservedAt, &snap.ReportedByMemberID, &snap.UpdatedAt,
+		); err != nil {
+			return nil, err
+		}
+		out[snap.BucketID] = snap
+	}
+	return out, rows.Err()
+}
+
+func parseFlexibleRFC3339(raw string) (time.Time, error) {
+	if t, err := time.Parse(time.RFC3339Nano, raw); err == nil {
+		return t, nil
+	}
+	return time.Parse(time.RFC3339, raw)
 }

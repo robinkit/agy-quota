@@ -1,0 +1,57 @@
+{
+  "name": "agy-quota",
+  "version": "0.5.0",
+  "description": "AGY Quota unified package: read-only local Antigravity usage collector, official shared-pool quota sync, and team dashboard plugin for Magpie.",
+  "type": "module",
+  "main": "./plugins/magpie/index.mjs",
+  "files": [
+    "plugins/magpie",
+    "README.md",
+    "LICENSE"
+  ],
+  "repository": "https://github.com/robinkit/agy-quota",
+  "scripts": {
+    "start": "node plugins/magpie/index.mjs",
+    "test": "node --test plugins/magpie/test/*.test.mjs"
+  },
+  "keywords": [
+    "magpie",
+    "magpie-plugin",
+    "antigravity",
+    "agy",
+    "agy-quota",
+    "quota"
+  ],
+  "license": "MIT",
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "magpie": {
+    "name": "AGY Quota",
+    "summary": {
+      "en": "Read-only Antigravity usage collector, official shared-pool quota sync & carpool dashboard for agy-quota.",
+      "zh": "只读增量扫描本机 AGY 用量、同步官方共享池剩余比例并静默上报至 agy-quota 拼车看板。"
+    },
+    "page": {
+      "title": "AGY Quota",
+      "titles": {
+        "zh": "AGY 拼车额度"
+      },
+      "file": "plugins/magpie/page/index.html",
+      "icon": "plugins/magpie/page/icon.svg",
+      "service": {
+        "port": 3498,
+        "option": "port"
+      }
+    },
+    "options": {
+      "port": 3498,
+      "serverUrl": "",
+      "carpoolCode": "",
+      "email": "",
+      "syncIntervalSec": 15,
+      "paused": false
+    },
+    "permissions": []
+  }
+}

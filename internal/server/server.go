@@ -93,13 +93,15 @@ func (s *Server) registerRoutes() {
 	// 拼车码与站长登录入口（均受 IP 失败限流保护）
 	s.mux.HandleFunc("POST /api/carpool/peek", s.handleCarpoolPeek)
 	s.mux.HandleFunc("POST /api/carpool/join", s.handleCarpoolJoin)
+	s.mux.HandleFunc("POST /api/agent/join", s.handleCarpoolJoin)
 	s.mux.HandleFunc("POST /api/carpool/enter", s.handleCarpoolEnter)
 	s.mux.HandleFunc("POST /api/owner/login", s.handleOwnerLogin)
 	s.mux.HandleFunc("POST /api/auth/logout", s.handleLogout)
 	s.mux.HandleFunc("GET /api/auth/me", s.handleMe)
 
-	// 看板、网页绑定个人邮箱、成员备注与校准（严格按 carpool_id 隔离）
+	// 看板、顶栏点选自己身份邮箱、网页绑定个人邮箱、成员备注与校准（严格按 carpool_id 隔离）
 	s.mux.HandleFunc("GET /api/dashboard", s.requireAuth(s.handleDashboard))
+	s.mux.HandleFunc("POST /api/carpool/select-identity", s.requireAuth(s.handleSelectIdentity))
 	s.mux.HandleFunc("POST /api/carpool/bind-self", s.requireAuth(s.handleCarpoolBindSelf))
 	s.mux.HandleFunc("PUT /api/member/profile", s.requireWritableMember(s.handleMemberUpdateProfile))
 	s.mux.HandleFunc("POST /api/calibrations", s.requireWritableMember(s.handleCreateCalibration))
@@ -183,7 +185,7 @@ func (s *Server) authenticateRequest(r *http.Request) (*AuthContext, error) {
 			Role:             m.Role,
 			IsOwner:          false,
 			IsCaptain:        isCap,
-			CanManageCarpool: isCap,
+			CanManageCarpool: false,
 			ViaCookie:        false,
 			CarpoolID:        cp.ID,
 			Carpool:          cp,
@@ -242,7 +244,7 @@ func (s *Server) authenticateRequest(r *http.Request) (*AuthContext, error) {
 			Role:             m.Role,
 			IsOwner:          false,
 			IsCaptain:        isCap,
-			CanManageCarpool: isCap,
+			CanManageCarpool: false,
 			ViaCookie:        true,
 			SessionToken:     cookie.Value,
 			CarpoolID:        cp.ID,
@@ -301,8 +303,8 @@ func (s *Server) requireWritableMember(next authedHandler) http.HandlerFunc {
 
 func (s *Server) requireCarpoolManager(next authedHandler) http.HandlerFunc {
 	return s.requireAuth(func(w http.ResponseWriter, r *http.Request, auth *AuthContext) {
-		if !auth.CanManageCarpool {
-			writeError(w, http.StatusForbidden, "仅车主或站长可执行此操作")
+		if !auth.IsOwner || !auth.CanManageCarpool {
+			writeError(w, http.StatusForbidden, "仅持有站长口令的站长可执行此操作")
 			return
 		}
 		next(w, r, auth)
@@ -357,7 +359,7 @@ func (s *Server) setSessionCookie(w http.ResponseWriter, r *http.Request, sessTo
 		Expires:  exp,
 		MaxAge:   int(sessionTTL.Seconds()),
 		HttpOnly: true,
-		SameSite: http.SameSiteStrictMode,
+		SameSite: http.SameSiteLaxMode,
 		Secure:   s.isHTTPS(r),
 	})
 }

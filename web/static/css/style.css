@@ -1452,6 +1452,94 @@ tr:last-child td {
   overflow-wrap: anywhere;
 }
 
+/* 顶栏「我的身份」邮箱选择器 */
+.identity-picker-wrap {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  max-width: 100%;
+}
+
+.identity-picker-label {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-secondary);
+  white-space: nowrap;
+}
+
+.identity-select {
+  width: auto;
+  min-width: 185px;
+  max-width: 260px;
+  padding: 6px 10px;
+  font-size: 12.5px;
+}
+
+/* 双池官方实时快照与参考/反推双额度展示 */
+.pool-official-hero {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.pool-metrics-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px;
+  margin-top: 12px;
+  padding: 9px 10px;
+  background: var(--surface-subtle);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+}
+
+.pool-metric-cell {
+  min-width: 0;
+}
+
+.pool-metric-label {
+  font-size: 11px;
+  color: var(--text-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.pool-metric-val {
+  font-size: 13.5px;
+  font-weight: 700;
+  color: var(--text);
+  margin-top: 1px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.pool-metric-val.text-primary {
+  color: var(--primary);
+}
+
+.pool-metric-sub {
+  font-size: 10.5px;
+  color: var(--text-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.pool-source-note {
+  margin-top: 9px;
+  font-size: 11.5px;
+  color: var(--text-muted);
+  line-height: 1.45;
+}
+
+.member-card-self {
+  border-color: var(--primary);
+  box-shadow: 0 0 0 1px rgba(37, 99, 235, 0.16), var(--shadow);
+}
+
 /* 响应式：平板与手机端（含 390x844） */
 @media (max-width: 960px) {
   .summary-grid {
@@ -1469,6 +1557,22 @@ tr:last-child td {
 }
 
 @media (max-width: 640px) {
+  .identity-picker-wrap {
+    width: 100%;
+  }
+  .identity-select {
+    flex: 1 1 auto;
+    min-width: 0;
+    max-width: 100%;
+  }
+  .pool-metrics-grid {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 6px;
+    padding: 8px;
+  }
+  .pool-metric-val {
+    font-size: 12.5px;
+  }
   .container {
     padding: 14px 12px 36px;
   }

@@ -42,7 +42,7 @@
         <div class="field">
           <label for="carpool-code-input">拼车码</label>
           <input id="carpool-code-input" class="input input-code" type="text" placeholder="AGY-XXXX-XXXX-XXXX" autocomplete="off" spellcheck="false" required />
-          <div class="hint">自动去除空格并转大写。进入车队主页后，绑定你自己的 Google 邮箱即可开始归属统计与多设备合并。</div>
+          <div class="hint">自动去除空格并转大写。进入后直看全队实时额度与成员进度，可在顶栏点选自己的邮箱身份。</div>
         </div>
         <button id="enter-submit" class="btn btn-primary btn-block" type="submit">进入车队</button>
         <div id="login-error" class="error-text hidden"></div>
@@ -82,9 +82,15 @@
           </div>
         </div>
         <div class="topbar-actions">
+          <div id="identity-picker-wrap" class="identity-picker-wrap hidden">
+            <label for="identity-switcher" class="identity-picker-label">我的身份</label>
+            <select id="identity-switcher" class="select select-compact identity-select" aria-label="选择我的邮箱身份">
+              <option value="0">仅查看全队（未选身份）</option>
+            </select>
+          </div>
           <select id="owner-carpool-switcher" class="select select-compact hidden" aria-label="切换车队"></select>
           <button id="btn-topbar-profile" class="btn hidden" type="button">修改昵称备注</button>
-          <button id="btn-open-calibrate" class="btn btn-warn" type="button">刚刚撞限流了（校准）</button>
+          <button id="btn-open-calibrate" class="btn btn-warn hidden" type="button">刚刚撞限流了（校准）</button>
           <button id="btn-open-admin" class="btn hidden" type="button">车队管理</button>
           <button id="btn-refresh" class="btn" type="button">刷新</button>
           <button id="btn-logout" class="btn" type="button">退出</button>
@@ -93,46 +99,14 @@
     </header>
 
     <main class="container">
-      <!-- 未绑定个人 Google 邮箱时的醒目顶部引导横幅（输拼车码进主页后立即可见） -->
-      <section id="bind-self-hero" class="unbound-hero hidden" aria-live="polite">
-        <div class="unbound-hero-top">
-          <span class="badge badge-warn">第一步 · 绑定你的家庭组 Google 邮箱</span>
-          <h2 class="unbound-hero-title">输入你的 Google 邮箱，一键认领身份</h2>
-          <p class="unbound-hero-desc">
-            每位家庭组成员使用各自独立的 Google 邮箱：绑定后，在配置文件 <code>agy-quota.json</code> 填入 3 个参数（域名、拼车码、你的邮箱）即可后台自动同步该邮箱的 AGY 用量，并把多台电脑的数据自动合并到你的名下（老成员填同一个邮箱直接回到自己的视角，不会重复建人）。
-          </p>
-        </div>
-
-        <form id="bind-self-form" class="unbound-hero-form">
-          <div class="bind-self-grid">
-            <div class="field" style="margin-bottom:0">
-              <label for="bind-self-email">我的 Google 邮箱（必填，成员唯一标识）</label>
-              <input id="bind-self-email" class="input" type="email" placeholder="例如：alice@gmail.com" autocomplete="email" required />
-            </div>
-            <div class="field" style="margin-bottom:0">
-              <label for="bind-self-name">显示昵称备注（选填，随时可改）</label>
-              <input id="bind-self-name" class="input" type="text" maxlength="32" placeholder="默认取邮箱前缀，如：老王 / Alice" autocomplete="off" />
-            </div>
-            <div class="bind-self-submit-wrap">
-              <button id="bind-self-submit" class="btn btn-primary btn-block" type="submit">绑定邮箱并进入</button>
-            </div>
-          </div>
-          <div id="bind-self-error" class="error-text hidden"></div>
-        </form>
-
-        <div id="bind-self-locked-notice" class="unbound-member-notice hidden">
-          车主已手动锁车，当前为只读查看模式，暂不接受新成员或新设备绑定。
-        </div>
-      </section>
-
-      <!-- 已绑定个人邮箱后的清爽身份与同步引导条（彻底移除 70 位 Token 复制弹窗） -->
+      <!-- 已选自己身份后的紧凑提示条 -->
       <section id="member-identity-bar" class="account-filter-bar bound-ok hidden" aria-live="polite">
         <div class="account-filter-left">
-          <span class="badge badge-ok"><span class="dot dot-ok"></span>我的身份</span>
+          <span class="badge badge-ok"><span class="dot dot-ok"></span>当前身份</span>
           <strong id="identity-member-name">-</strong>
           <span id="identity-member-email" class="account-email-code">-</span>
           <span id="identity-device-badge" class="badge badge-neutral">1 台设备</span>
-          <span class="identity-sync-tip">在配置文件 agy-quota.json 填入 3 个参数（域名、拼车码、邮箱）即可后台自动同步（支持多台电脑自动合并）</span>
+          <span class="identity-sync-tip">客户端（Go / Orca / Magpie）填同一服务地址、拼车码和自己邮箱即自动上报合并</span>
         </div>
         <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">
           <button id="btn-edit-self-profile" class="btn btn-sm" type="button">修改昵称备注</button>
@@ -491,31 +465,31 @@
 
         <!-- Tab 4: 池子容量设置 -->
         <div id="tab-pools" class="hidden">
-          <p class="card-subtitle" style="margin:0 0 12px">可在此手动设定当前车队两个 20x 配额池的 5 小时短窗与 7 天周容量基准（等值美元），成员个人上限按在车权重自动动态折算。</p>
+          <p class="card-subtitle" style="margin:0 0 12px">可在此自定义当前车队两个 20x 配额池的「官方参考额度」（新库默认：Gemini 5h $600 / 7d $2,400；Claude &amp; GPT 5h $25 / 7d $50）。当有成员同步官方 <code>agy usage --json</code> 后，看板会同步展示官方实时剩余百分比与实时计算额度对照。</p>
           <div class="form-grid-2">
             <form id="pool-form-gemini" class="card" style="box-shadow:none;background:var(--surface-subtle);">
-              <h4 style="margin:0 0 12px">Gemini 池（20x 总容量）</h4>
+              <h4 style="margin:0 0 12px">Gemini 池（官方参考额度）</h4>
               <div class="field">
-                <label for="cap-gemini-5h">5 小时容量基准 (USD)</label>
+                <label for="cap-gemini-5h">5 小时官方参考额度 (USD)</label>
                 <input id="cap-gemini-5h" class="input" type="number" step="0.5" min="1" required />
               </div>
               <div class="field">
-                <label for="cap-gemini-7d">7 天容量基准 (USD)</label>
+                <label for="cap-gemini-7d">7 天官方参考额度 (USD)</label>
                 <input id="cap-gemini-7d" class="input" type="number" step="1" min="1" required />
               </div>
-              <button class="btn btn-primary" type="submit">保存 Gemini 池基准</button>
+              <button class="btn btn-primary" type="submit">保存 Gemini 池参考额度</button>
             </form>
             <form id="pool-form-claude" class="card" style="box-shadow:none;background:var(--surface-subtle);">
-              <h4 style="margin:0 0 12px">Claude &amp; GPT 池（20x 总容量）</h4>
+              <h4 style="margin:0 0 12px">Claude &amp; GPT 池（官方参考额度）</h4>
               <div class="field">
-                <label for="cap-claude-5h">5 小时容量基准 (USD)</label>
+                <label for="cap-claude-5h">5 小时官方参考额度 (USD)</label>
                 <input id="cap-claude-5h" class="input" type="number" step="0.5" min="1" required />
               </div>
               <div class="field">
-                <label for="cap-claude-7d">7 天容量基准 (USD)</label>
+                <label for="cap-claude-7d">7 天官方参考额度 (USD)</label>
                 <input id="cap-claude-7d" class="input" type="number" step="1" min="1" required />
               </div>
-              <button class="btn btn-primary" type="submit">保存 Claude &amp; GPT 池基准</button>
+              <button class="btn btn-primary" type="submit">保存 Claude &amp; GPT 池参考额度</button>
             </form>
           </div>
         </div>

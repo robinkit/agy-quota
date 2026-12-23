@@ -64,7 +64,7 @@ func printUsage() {
   agy-quota version            查看构建版本信息
 
 常用示例:
-  agy-quota init --server https://quota.ucuu.de --code AGY-XXXX-XXXX-XXXX --email your-email@gmail.com
+  agy-quota init --server https://quota.example.com --code AGY-XXXX-XXXX-XXXX --email your-email@gmail.com
   agy-quota agent
   agy-quota status
   agy-quota autostart install
@@ -139,7 +139,7 @@ func runServe(args []string) {
 func runInit(args []string) {
 	fs := flag.NewFlagSet("init", flag.ExitOnError)
 	cfgPath := fs.String("config", "", "指定生成的配置文件路径（留空默认写入程序同目录 agy-quota.json，不可写时退回 ~/.agy-quota/config.json）")
-	serverURL := fs.String("server", config.TemplateServerURL, "远端服务端域名或 URL（如 https://quota.ucuu.de 或 quota.ucuu.de）")
+	serverURL := fs.String("server", config.TemplateServerURL, "远端服务端域名或 URL（如 https://quota.example.com 或 quota.example.com）")
 	code := fs.String("code", "", "拼车码（必填，如 AGY-XXXX-XXXX-XXXX）")
 	email := fs.String("email", "", "你的 Google 邮箱（必填，如 your-email@gmail.com）")
 	_ = fs.Parse(args)
@@ -358,12 +358,12 @@ func printFirstRunTemplateGuide(path string, newlyCreated bool) {
 	fmt.Println("  请编辑上述文件，填入你的服务端域名、拼车码和 Google 邮箱：")
 	fmt.Println(`
   {
-    "server_url": "https://quota.ucuu.de",
+    "server_url": "https://quota.example.com",
     "carpool_code": "AGY-XXXX-XXXX-XXXX",
     "email": "your-email@gmail.com"
   }`)
 	fmt.Println("\n  或直接运行命令行一键初始化：")
-	fmt.Println("    agy-quota init --server https://quota.ucuu.de --code AGY-XXXX-XXXX-XXXX --email your-email@gmail.com")
+	fmt.Println("    agy-quota init --server https://quota.example.com --code AGY-XXXX-XXXX-XXXX --email your-email@gmail.com")
 	fmt.Println("\n  填写完成后重新运行 agy-quota agent 即可后台静默同步（不占用任何本地端口）。")
 	fmt.Println("  额度看板请直接访问云端网页，随时可用 agy-quota status 查看本机状态。")
 	fmt.Println("==================================================================")

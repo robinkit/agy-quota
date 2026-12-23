@@ -1,0 +1,222 @@
+import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
+import { assert, mockHost, mountWorker, test } from 'orca/testing'
+import { isAllowedOfficialBucket, parseOfficialQuotaJson } from './official-quota'
+import { createWorkerActivation, deactivate } from './worker'
+
+const SAMPLE_AGY_USAGE = JSON.stringify({
+  status: 'SUCCESS',
+  command: {
+    name: 'usage',
+    data: {
+      groups: [
+        {
+          name: 'Gemini Models',
+          buckets: [
+            {
+              id: 'gemini-weekly',
+              window: 'weekly',
+              remaining_fraction: 0.8834972381591797,
+              reset_time: '2026-12-30T10:51:49Z'
+            },
+            {
+              id: 'gemini-5h',
+              window: '5h',
+              remaining_fraction: 0.9271538257598877,
+              reset_time: '2026-12-23T20:51:49Z'
+            }
+          ]
+        },
+        {
+          name: 'Claude and GPT models',
+          buckets: [
+            { id: '3p-weekly', window: 'weekly', remaining_fraction: 1 },
+            { id: '3p-5h', window: '5h', remaining_fraction: 1 },
+            { id: 'unknown-bucket', window: 'daily', remaining_fraction: 0.5 }
+          ]
+        }
+      ]
+    }
+  }
+})
+
+test('parseOfficialQuotaJson 仅提取白名单桶并校验比例与时间', () => {
+  assert.equal(isAllowedOfficialBucket('gemini-weekly'), true)
+  assert.equal(isAllowedOfficialBucket('3p-5h'), true)
+  assert.equal(isAllowedOfficialBucket('unknown-bucket'), false)
+
+  const observedMs = Date.parse('2026-12-23T16:00:00Z')
+  const parsed = parseOfficialQuotaJson(SAMPLE_AGY_USAGE, observedMs)
+  assert.equal(parsed.length, 4)
+  assert.equal(parsed[0].bucket_id, 'gemini-weekly')
+  assert.equal(parsed[0].reset_time, '2026-12-30T10:51:49Z')
+  assert.equal(parsed[0].observed_at, '2026-12-23T16:00:00Z')
+  assert.equal(parsed[2].bucket_id, '3p-weekly')
+  assert.equal(parsed[2].remaining_fraction, 1)
+  assert.equal(parsed[2].reset_time, undefined)
+
+  assert.deepEqual(parseOfficialQuotaJson('{"status":"ERROR"}', observedMs), [])
+  assert.deepEqual(parseOfficialQuotaJson('not-json', observedMs), [])
+})
+
+test('Orca Worker 防串号保护：仅当 CLI 活跃账号与绑定邮箱一致时上报 official_quotas', async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'orca-official-quota-'))
+  try {
+    const cliRoot = path.join(tmp, 'antigravity-cli')
+    const cliBrain = path.join(cliRoot, 'brain')
+    const cliLogDir = path.join(cliRoot, 'log')
+    fs.mkdirSync(cliBrain, { recursive: true })
+    fs.mkdirSync(cliLogDir, { recursive: true })
+    const logPath = path.join(cliLogDir, 'cli-20261223_160000.log')
+
+    const ingestedPayloads: Array<Record<string, unknown>> = []
+    const transport = async (req: { method: string; url: string; body?: string }) => {
+      if (req.url.endsWith('/api/carpool/join')) {
+        return {
+          status: 201,
+          body: JSON.stringify({
+            carpool: { id: 1, name: '家庭组', strict_account_match: true },
+            member: { id: 1, email: 'alice@gmail.com', name: 'Alice', role: 'member' },
+            device_token: 'agy_dev_test_token_123456',
+            reclaimed: false
+          })
+        }
+      }
+      if (req.url.endsWith('/api/agent/config')) {
+        return {
+          status: 200,
+          body: JSON.stringify({
+            carpool_id: 1,
+            carpool_name: '家庭组',
+            member_name: 'Alice',
+            member_email: 'alice@gmail.com',
+            member_role: 'member',
+            bound_accounts: ['alice@gmail.com'],
+            bound_accounts_raw: 'alice@gmail.com',
+            bound_accounts_configured: true,
+            strict_account_match: true,
+            updated_at: '2026-12-23T16:00:00Z'
+          })
+        }
+      }
+      if (req.url.endsWith('/api/ingest')) {
+        ingestedPayloads.push(JSON.parse(req.body || '{}') as Record<string, unknown>)
+        return {
+          status: 200,
+          body: JSON.stringify({
+            ok: true,
+            carpool_name: '家庭组',
+            member_name: 'Alice',
+            member_email: 'alice@gmail.com',
+            usage_inserted: 0,
+            rate_limits_inserted: 0
+          })
+        }
+      }
+      return {
+        status: 200,
+        body: JSON.stringify({
+          window: '7d',
+          pool: 'all',
+          window_start: '2026-12-16T00:00:00Z',
+          window_end: '2026-12-23T16:00:00Z',
+          timezone: 'Asia/Shanghai (UTC+8)',
+          role: 'member',
+          is_owner: false,
+          can_manage_carpool: false,
+          team: {
+            total_cost_usd: 0,
+            pool_cap_usd: 2450,
+            cap_label: '7 天',
+            cap_calibrated: false,
+            usage_pct_of_cap: 0,
+            input_tokens: 0,
+            cache_read_tokens: 0,
+            output_tokens: 0,
+            cache_hit_rate: 0,
+            event_count: 0,
+            enabled_members: 1,
+            pools: {}
+          },
+          members: []
+        })
+      }
+    }
+
+    let currentNow = Date.parse('2026-12-23T16:00:00Z')
+    let runnerCalls = 0
+
+    // 1. CLI 日志为私人小号 -> 绝不拉起或上报 official_quotas
+    fs.writeFileSync(
+      logPath,
+      'I1223 15:59:00.000000 100 auth.go:1] applyAuthResult: email=personal-alt@gmail.com\n',
+      'utf8'
+    )
+
+    const host = mockHost({
+      capabilities: ['storage:own', 'settings:own'],
+      settings: {
+        serverUrl: 'https://quota.example.com',
+        carpoolCode: 'AGY-2345-6789-ABCD',
+        email: 'alice@gmail.com',
+        syncIntervalSec: 15,
+        paused: false,
+        statusBarEnabled: false
+      }
+    })
+
+    const worker = await mountWorker(
+      {
+        default: createWorkerActivation({
+          transport,
+          sourceRoots: [{ kind: 'agy_cli', label: 'AGY CLI', path: cliBrain }],
+          appStoragePath: path.join(tmp, 'missing-app-storage.json'),
+          stateFilePath: path.join(tmp, 'state.json'),
+          tzOffsetMinutes: 0,
+          nowMs: () => currentNow,
+          officialQuotaIntervalMs: 5 * 60 * 1000,
+          officialQuotaRunner: async () => {
+            runnerCalls += 1
+            return SAMPLE_AGY_USAGE
+          },
+          autoStartBackground: false
+        }),
+        deactivate
+      },
+      { host }
+    )
+
+    try {
+      await worker.request('quota.syncNow')
+      assert.equal(runnerCalls, 0)
+      assert.equal(ingestedPayloads.length, 1)
+      assert.equal(ingestedPayloads[0].official_quotas, undefined)
+
+      // 2. 6 分钟后切回绑定邮箱 -> 正常采集并上报 4 条白名单快照
+      currentNow += 6 * 60 * 1000
+      fs.writeFileSync(
+        logPath,
+        'I1223 16:05:00.000000 100 auth.go:1] applyAuthResult: email=alice@gmail.com\n',
+        'utf8'
+      )
+      await worker.request('quota.syncNow')
+      assert.equal(runnerCalls, 1)
+      assert.equal(ingestedPayloads.length, 2)
+      const quotas = ingestedPayloads[1].official_quotas as Array<{ bucket_id: string }>
+      assert.equal(Array.isArray(quotas), true)
+      assert.equal(quotas.length, 4)
+      assert.equal(quotas[0].bucket_id, 'gemini-weekly')
+
+      // 3. 5 分钟节流期内再次同步 -> 不重复拉起 agy 命令
+      currentNow += 60 * 1000
+      await worker.request('quota.syncNow')
+      assert.equal(runnerCalls, 1)
+      assert.equal(ingestedPayloads[2].official_quotas, undefined)
+    } finally {
+      await worker.deactivate()
+    }
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true })
+  }
+})

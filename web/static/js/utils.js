@@ -174,7 +174,7 @@ export function renderMemberCardHTML(m, opts = {}) {
     : '<span class="card-subtitle">本窗口暂无调用记录</span>';
 
   return `
-    <article class="card member-card">
+    <article class="card member-card${m.is_self ? ' member-card-self' : ''}">
       <div class="member-top">
         <div class="member-ident">
           <div class="member-name-row">

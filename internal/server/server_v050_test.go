@@ -1,0 +1,308 @@
+package server
+
+import (
+	"encoding/json"
+	"math"
+	"net/http"
+	"net/http/httptest"
+	"path/filepath"
+	"testing"
+	"time"
+
+	"github.com/agy-quota/agy-quota/internal/pricing"
+	"github.com/agy-quota/agy-quota/internal/scanner"
+	"github.com/agy-quota/agy-quota/internal/storage"
+)
+
+func TestPureCarpoolCodeIdentityPickerAndCrossCarpoolIDOR(t *testing.T) {
+	store, err := storage.OpenServerStore(filepath.Join(t.TempDir(), "identity.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	boot, err := store.EnsureBootstrap("agy_own_test_identity_owner_key")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cpB, codeB, err := store.CreateCarpool("二号家庭组", 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = codeB
+
+	srv := New(store)
+	fixedNow := time.Date(2026, 12, 23, 16, 0, 0, 0, time.UTC)
+	srv.nowFunc = func() time.Time { return fixedNow }
+	ts := httptest.NewServer(srv)
+	defer ts.Close()
+
+	// 准备车队 A 两位成员与车队 B 一位成员
+	mA1, tokA1, _, err := store.JoinCarpoolByEmail(boot.DefaultCarpool.ID, "alice@gmail.com", "爱丽丝", "agent")
+	if err != nil {
+		t.Fatal(err)
+	}
+	mA2, _, _, err := store.JoinCarpoolByEmail(boot.DefaultCarpool.ID, "bob@gmail.com", "鲍勃", "agent")
+	if err != nil {
+		t.Fatal(err)
+	}
+	mB1, _, _, err := store.JoinCarpoolByEmail(cpB.ID, "charlie@gmail.com", "查理", "agent")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// 上报一点消耗以便测试校准
+	_ = mustJSONReq(t, http.MethodPost, ts.URL+"/api/ingest", tokA1, map[string]any{
+		"usage": []scanner.UsageRecord{
+			{
+				SessionHash:  "1111222233334444",
+				StepIndex:    1,
+				CreatedAt:    fixedNow.Add(-1 * time.Hour).Format(time.RFC3339),
+				Model:        "gemini-4-carbon-high",
+				OutputTokens: 1_000_000, // $20
+			},
+		},
+	})
+
+	// 1. 纯拼车码进入车队主页 -> 直接查看全队，且返回可选成员列表
+	enterResp := mustJSONReq(t, http.MethodPost, ts.URL+"/api/carpool/enter", "", map[string]any{
+		"code": boot.DefaultCarpoolCode,
+	})
+	if enterResp.StatusCode != http.StatusOK {
+		t.Fatalf("enter want 200, got %d", enterResp.StatusCode)
+	}
+	var sessCookie *http.Cookie
+	for _, c := range enterResp.Cookies() {
+		if c.Name == sessionCookieName {
+			sessCookie = c
+		}
+	}
+	if sessCookie == nil || !sessCookie.HttpOnly || sessCookie.SameSite != http.SameSiteLaxMode {
+		t.Fatalf("expected HttpOnly SameSite=Lax cookie, got %+v", sessCookie)
+	}
+
+	dashViewer := fetchDashboardWithCookie(t, ts.URL+"/api/dashboard?window=7d&pool=all", sessCookie)
+	if dashViewer.Role != storage.SessionTypeViewer || dashViewer.CurrentMember != nil {
+		t.Fatalf("expected viewer mode before selecting identity: role=%s member=%+v", dashViewer.Role, dashViewer.CurrentMember)
+	}
+	if len(dashViewer.CarpoolMembers) != 2 {
+		t.Fatalf("expected 2 carpool member options in topbar dropdown, got %d", len(dashViewer.CarpoolMembers))
+	}
+
+	// 2. 跨车队 IDOR 攻击：尝试选车队 B 的成员 ID -> 必须返回 403
+	idorResp := mustCookieReq(t, http.MethodPost, ts.URL+"/api/carpool/select-identity", sessCookie, ts.URL, "agy-quota", map[string]any{
+		"member_id": mB1.ID,
+	})
+	if idorResp.StatusCode != http.StatusForbidden {
+		t.Fatalf("cross-carpool select-identity want 403, got %d", idorResp.StatusCode)
+	}
+
+	// 3. 缺 CSRF 头的切换身份请求 -> 返回 403
+	csrfResp := mustCookieReq(t, http.MethodPost, ts.URL+"/api/carpool/select-identity", sessCookie, ts.URL, "", map[string]any{
+		"member_id": mA2.ID,
+	})
+	if csrfResp.StatusCode != http.StatusForbidden {
+		t.Fatalf("missing CSRF header on select-identity want 403, got %d", csrfResp.StatusCode)
+	}
+
+	// 4. 正常点选自己邮箱（Bob）-> 持久绑定到当前会话，可改自己昵称和发起校准，但绝不能调用站长接口
+	selBob := mustCookieReq(t, http.MethodPost, ts.URL+"/api/carpool/select-identity", sessCookie, ts.URL, "agy-quota", map[string]any{
+		"member_id": mA2.ID,
+	})
+	if selBob.StatusCode != http.StatusOK {
+		t.Fatalf("select bob want 200, got %d", selBob.StatusCode)
+	}
+	dashBob := fetchDashboardWithCookie(t, ts.URL+"/api/dashboard?window=7d&pool=all", sessCookie)
+	if dashBob.CurrentMember == nil || dashBob.CurrentMember.ID != mA2.ID || dashBob.CanManageCarpool {
+		t.Fatalf("unexpected dashboard after selecting bob: member=%+v canManage=%v", dashBob.CurrentMember, dashBob.CanManageCarpool)
+	}
+	// 改自己备注成功
+	renameBob := mustCookieReq(t, http.MethodPut, ts.URL+"/api/member/profile", sessCookie, ts.URL, "agy-quota", map[string]any{
+		"name": "小鲍",
+	})
+	if renameBob.StatusCode != http.StatusOK {
+		t.Fatalf("bob rename self want 200, got %d", renameBob.StatusCode)
+	}
+	// 发起校准成功
+	calBob := mustCookieReq(t, http.MethodPost, ts.URL+"/api/calibrations", sessCookie, ts.URL, "agy-quota", map[string]any{
+		"pool":        pricing.PoolGemini,
+		"window_type": "5h",
+		"note":        "测试校准",
+		"adopt":       false,
+	})
+	if calBob.StatusCode != http.StatusOK {
+		t.Fatalf("bob calibrate want 200, got %d", calBob.StatusCode)
+	}
+	// 越权调用站长接口一律 403（即使选择的是首位 captain 也不行）
+	selAlice := mustCookieReq(t, http.MethodPost, ts.URL+"/api/carpool/select-identity", sessCookie, ts.URL, "agy-quota", map[string]any{
+		"member_id": mA1.ID,
+	})
+	if selAlice.StatusCode != http.StatusOK {
+		t.Fatalf("select alice want 200, got %d", selAlice.StatusCode)
+	}
+	if r := mustCookieReq(t, http.MethodPost, ts.URL+"/api/carpool/lock", sessCookie, ts.URL, "agy-quota", map[string]any{"locked": true}); r.StatusCode != http.StatusForbidden {
+		t.Fatalf("selected captain must not lock carpool (want 403), got %d", r.StatusCode)
+	}
+	if r := mustCookieReq(t, http.MethodPut, ts.URL+"/api/admin/pools/gemini", sessCookie, ts.URL, "agy-quota", map[string]any{"cap_5h_usd": 100, "cap_7d_usd": 500}); r.StatusCode != http.StatusForbidden {
+		t.Fatalf("selected captain must not edit pools (want 403), got %d", r.StatusCode)
+	}
+
+	// 5. 切回「仅查看全队」（member_id=0）-> 清除身份，不可再调用修改备注
+	clearResp := mustCookieReq(t, http.MethodPost, ts.URL+"/api/carpool/select-identity", sessCookie, ts.URL, "agy-quota", map[string]any{
+		"member_id": 0,
+	})
+	if clearResp.StatusCode != http.StatusOK {
+		t.Fatalf("clear identity want 200, got %d", clearResp.StatusCode)
+	}
+	if r := mustCookieReq(t, http.MethodPut, ts.URL+"/api/member/profile", sessCookie, ts.URL, "agy-quota", map[string]any{"name": "非法修改"}); r.StatusCode != http.StatusForbidden {
+		t.Fatalf("cleared viewer must not update profile (want 403), got %d", r.StatusCode)
+	}
+}
+
+func TestOfficialQuotaSnapshotsWindowAlignmentAndImpliedPool(t *testing.T) {
+	store, err := storage.OpenServerStore(filepath.Join(t.TempDir(), "official.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	boot, err := store.EnsureBootstrap("agy_own_official_test_key")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// 验证新库默认官方参考额度：Gemini 5h=$600 / 7d=$2400，Claude & GPT 5h=$25 / 7d=$50
+	psMap, err := store.ListPoolSettings(boot.DefaultCarpool.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if psMap[pricing.PoolGemini].Cap5hUSD != 600 || psMap[pricing.PoolGemini].Cap7dUSD != 2400 {
+		t.Fatalf("unexpected default gemini reference caps: %+v", psMap[pricing.PoolGemini])
+	}
+	if psMap[pricing.PoolClaudeGPT].Cap5hUSD != 25 || psMap[pricing.PoolClaudeGPT].Cap7dUSD != 50 {
+		t.Fatalf("unexpected default claude reference caps: %+v", psMap[pricing.PoolClaudeGPT])
+	}
+
+	srv := New(store)
+	fixedNow := time.Date(2026, 12, 24, 12, 0, 0, 0, time.UTC)
+	srv.nowFunc = func() time.Time { return fixedNow }
+	ts := httptest.NewServer(srv)
+	defer ts.Close()
+
+	_, tok, _, err := store.JoinCarpoolByEmail(boot.DefaultCarpool.ID, "alice@gmail.com", "Alice", "agent")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 官方 Gemini 周池重置时间 = 2026-12-30T10:00:00Z -> 官方周窗口 = [2026-12-23T10:00:00Z, 2026-12-30T10:00:00Z]
+	gemReset := time.Date(2026, 12, 30, 10, 0, 0, 0, time.UTC)
+	// 放一条窗口外（2026-12-22T09:00:00Z，虽在近 7 天内但早于官方周窗口起点！）和一条窗口内（2026-12-23T15:00:00Z）的记录
+	ingResp := mustJSONReq(t, http.MethodPost, ts.URL+"/api/ingest", tok, map[string]any{
+		"agent_version": "0.5.0",
+		"agent_os":      "windows/amd64",
+		"usage": []scanner.UsageRecord{
+			{
+				SessionHash:  "outside-official-win",
+				StepIndex:    1,
+				CreatedAt:    time.Date(2026, 12, 22, 9, 0, 0, 0, time.UTC).Format(time.RFC3339),
+				Model:        "gemini-4-carbon-high",
+				OutputTokens: 5_000_000, // $100 (不应计入对齐后的官方周期！)
+			},
+			{
+				SessionHash:  "inside-official-win",
+				StepIndex:    1,
+				CreatedAt:    time.Date(2026, 12, 23, 15, 0, 0, 0, time.UTC).Format(time.RFC3339),
+				Model:        "gemini-4-carbon-high",
+				OutputTokens: 12_000_000, // $240 (在官方周期内)
+			},
+		},
+		"official_quotas": []storage.OfficialQuotaSnapshot{
+			{
+				BucketID:          "gemini-weekly",
+				RemainingFraction: 0.90, // 已用 10%，反推满池 = $240 / 0.10 = $2400
+				ResetTime:         gemReset.Format(time.RFC3339),
+				ObservedAt:        fixedNow.Add(-5 * time.Minute).Format(time.RFC3339),
+			},
+			{
+				BucketID:          "3p-weekly",
+				RemainingFraction: 1.0, // 未消耗，无 reset_time
+				ObservedAt:        fixedNow.Add(-5 * time.Minute).Format(time.RFC3339),
+			},
+			{
+				BucketID:          "gemini-5h",
+				RemainingFraction: 0.995, // 仅消耗 0.5% (<1%) -> 不得乱除反推 implied_pool_usd
+				ResetTime:         fixedNow.Add(3 * time.Hour).Format(time.RFC3339),
+				ObservedAt:        fixedNow.Add(-5 * time.Minute).Format(time.RFC3339),
+			},
+			{
+				BucketID:          "invalid-bucket",
+				RemainingFraction: 0.5,
+				ObservedAt:        fixedNow.Format(time.RFC3339),
+			},
+		},
+	})
+	if ingResp.StatusCode != http.StatusOK {
+		t.Fatalf("ingest with official_quotas want 200, got %d", ingResp.StatusCode)
+	}
+	var ingBody struct {
+		OfficialQuotasUpdated int `json:"official_quotas_updated"`
+	}
+	_ = json.NewDecoder(ingResp.Body).Decode(&ingBody)
+	if ingBody.OfficialQuotasUpdated != 3 {
+		t.Fatalf("expected 3 valid official_quotas updated, got %d", ingBody.OfficialQuotasUpdated)
+	}
+
+	// 防离线旧包倒灌：发送 observed_at 更早的旧快照（remaining=0.50）应被忽略
+	staleIng := mustJSONReq(t, http.MethodPost, ts.URL+"/api/ingest", tok, map[string]any{
+		"official_quotas": []storage.OfficialQuotaSnapshot{
+			{
+				BucketID:          "gemini-weekly",
+				RemainingFraction: 0.50,
+				ResetTime:         gemReset.Format(time.RFC3339),
+				ObservedAt:        fixedNow.Add(-30 * time.Minute).Format(time.RFC3339),
+			},
+		},
+	})
+	if staleIng.StatusCode != http.StatusOK {
+		t.Fatalf("stale ingest want 200, got %d", staleIng.StatusCode)
+	}
+	var staleBody struct {
+		OfficialQuotasUpdated int `json:"official_quotas_updated"`
+	}
+	_ = json.NewDecoder(staleIng.Body).Decode(&staleBody)
+	if staleBody.OfficialQuotasUpdated != 0 {
+		t.Fatalf("older observed_at snapshot must be ignored, got updated=%d", staleBody.OfficialQuotasUpdated)
+	}
+
+	// 1. 验证 7d 看板：Gemini 精确对齐官方周期（仅计入 $240，排除 $100），remaining=90%，implied=$2400；Claude remaining=100% 无 reset_time
+	dash7d := fetchDashboard(t, ts.URL+"/api/dashboard?window=7d&pool=all", tok)
+	gem7 := dash7d.Team.Pools[pricing.PoolGemini]
+	if !gem7.OfficialAvailable || gem7.QuotaSource != "official_agy_usage" {
+		t.Fatalf("expected gemini 7d official_available=true, got %+v", gem7)
+	}
+	if math.Abs(gem7.CostUSD-240.0) > 1e-4 {
+		t.Fatalf("expected official-aligned gemini cost $240 (excluding pre-reset $100), got %v", gem7.CostUSD)
+	}
+	if gem7.OfficialRemainingPct == nil || math.Abs(*gem7.OfficialRemainingPct-90.0) > 1e-4 {
+		t.Fatalf("expected gemini official_remaining_pct=90, got %v", gem7.OfficialRemainingPct)
+	}
+	if gem7.ImpliedPoolUSD == nil || math.Abs(*gem7.ImpliedPoolUSD-2400.0) > 1e-2 {
+		t.Fatalf("expected gemini implied_pool_usd=2400, got %v", gem7.ImpliedPoolUSD)
+	}
+
+	cld7 := dash7d.Team.Pools[pricing.PoolClaudeGPT]
+	if !cld7.OfficialAvailable || cld7.OfficialRemainingPct == nil || *cld7.OfficialRemainingPct != 100.0 || cld7.OfficialResetAt != "" {
+		t.Fatalf("expected claude 7d remaining=100%% without reset_time, got %+v", cld7)
+	}
+	if cld7.ImpliedPoolUSD != nil {
+		t.Fatalf("expected nil implied_pool_usd when remaining=100%%, got %v", *cld7.ImpliedPoolUSD)
+	}
+
+	// 2. 验证 5h 看板：Gemini 已用仅 0.5% (<1%) -> 不得计算 implied_pool_usd（避免极小分母放大误差）
+	dash5h := fetchDashboard(t, ts.URL+"/api/dashboard?window=5h&pool=gemini", tok)
+	gem5 := dash5h.Team.Pools[pricing.PoolGemini]
+	if !gem5.OfficialAvailable || gem5.OfficialRemainingPct == nil || math.Abs(*gem5.OfficialRemainingPct-99.5) > 1e-4 {
+		t.Fatalf("expected gemini 5h remaining=99.5%%, got %+v", gem5)
+	}
+	if gem5.ImpliedPoolUSD != nil {
+		t.Fatalf("expected nil implied_pool_usd when used < 1%%, got %v", *gem5.ImpliedPoolUSD)
+	}
+}

@@ -56,19 +56,37 @@ type MemberCard struct {
 	Models             []ModelBreakdown `json:"models"`
 }
 
-// PoolSummary 描述单个配额池的窗口消耗与容量基准。
+// PoolSummary 描述单个配额池的窗口消耗、官方实时快照与参考/反推容量基准。
 type PoolSummary struct {
-	Pool            string  `json:"pool"`
-	Label           string  `json:"label"`
-	CostUSD         float64 `json:"cost_usd"`
-	CapUSD          float64 `json:"cap_usd"`
-	CapCalibrated   bool    `json:"cap_calibrated"`
-	UsagePctOfCap   float64 `json:"usage_pct_of_cap"`
-	EventCount      int     `json:"event_count"`
-	Cap5hUSD        float64 `json:"cap_5h_usd"`
-	Cap7dUSD        float64 `json:"cap_7d_usd"`
-	Cap5hCalibrated bool    `json:"cap_5h_calibrated"`
-	Cap7dCalibrated bool    `json:"cap_7d_calibrated"`
+	Pool                 string   `json:"pool"`
+	Label                string   `json:"label"`
+	CostUSD              float64  `json:"cost_usd"`
+	CapUSD               float64  `json:"cap_usd"`
+	ReferenceCapUSD      float64  `json:"reference_cap_usd"`
+	CapCalibrated        bool     `json:"cap_calibrated"`
+	UsagePctOfCap        float64  `json:"usage_pct_of_cap"`
+	EventCount           int      `json:"event_count"`
+	Cap5hUSD             float64  `json:"cap_5h_usd"`
+	Cap7dUSD             float64  `json:"cap_7d_usd"`
+	Cap5hCalibrated      bool     `json:"cap_5h_calibrated"`
+	Cap7dCalibrated      bool     `json:"cap_7d_calibrated"`
+	OfficialAvailable    bool     `json:"official_available"`
+	OfficialRemainingPct *float64 `json:"official_remaining_pct,omitempty"`
+	OfficialUsedPct      *float64 `json:"official_used_pct,omitempty"`
+	OfficialResetAt      string   `json:"official_reset_at,omitempty"`
+	OfficialObservedAt   string   `json:"official_observed_at,omitempty"`
+	ImpliedPoolUSD       *float64 `json:"implied_pool_usd,omitempty"`
+	QuotaSource          string   `json:"quota_source"`
+	WindowStart          string   `json:"window_start,omitempty"`
+	WindowEnd            string   `json:"window_end,omitempty"`
+}
+
+// CarpoolMemberOption 描述顶栏“我的身份”下拉菜单中的可选成员项。
+type CarpoolMemberOption struct {
+	ID    int64  `json:"id"`
+	Name  string `json:"name"`
+	Email string `json:"email"`
+	Role  string `json:"role"`
 }
 
 // TrendBucket 描述趋势图单个时间桶（按小时或按自然日）。
@@ -80,20 +98,27 @@ type TrendBucket struct {
 	ByMember        map[string]float64 `json:"by_member"`
 }
 
-// TeamSummary 汇总全队 20x 总池子指标。
+// TeamSummary 汇总全队 20x 总池子指标（单池筛选时透出该池官方字段，全部合并视图中双池各自独立展示）。
 type TeamSummary struct {
-	TotalCostUSD    float64                `json:"total_cost_usd"`
-	PoolCapUSD      float64                `json:"pool_cap_usd"`
-	CapLabel        string                 `json:"cap_label"`
-	CapCalibrated   bool                   `json:"cap_calibrated"`
-	UsagePctOfCap   float64                `json:"usage_pct_of_cap"`
-	InputTokens     int64                  `json:"input_tokens"`
-	CacheReadTokens int64                  `json:"cache_read_tokens"`
-	OutputTokens    int64                  `json:"output_tokens"`
-	CacheHitRate    float64                `json:"cache_hit_rate"`
-	EventCount      int                    `json:"event_count"`
-	EnabledMembers  int                    `json:"enabled_members"`
-	Pools           map[string]PoolSummary `json:"pools"`
+	TotalCostUSD         float64                `json:"total_cost_usd"`
+	PoolCapUSD           float64                `json:"pool_cap_usd"`
+	CapLabel             string                 `json:"cap_label"`
+	CapCalibrated        bool                   `json:"cap_calibrated"`
+	UsagePctOfCap        float64                `json:"usage_pct_of_cap"`
+	OfficialAvailable    bool                   `json:"official_available"`
+	OfficialRemainingPct *float64               `json:"official_remaining_pct,omitempty"`
+	OfficialUsedPct      *float64               `json:"official_used_pct,omitempty"`
+	OfficialResetAt      string                 `json:"official_reset_at,omitempty"`
+	OfficialObservedAt   string                 `json:"official_observed_at,omitempty"`
+	ImpliedPoolUSD       *float64               `json:"implied_pool_usd,omitempty"`
+	QuotaSource          string                 `json:"quota_source"`
+	InputTokens          int64                  `json:"input_tokens"`
+	CacheReadTokens      int64                  `json:"cache_read_tokens"`
+	OutputTokens         int64                  `json:"output_tokens"`
+	CacheHitRate         float64                `json:"cache_hit_rate"`
+	EventCount           int                    `json:"event_count"`
+	EnabledMembers       int                    `json:"enabled_members"`
+	Pools                map[string]PoolSummary `json:"pools"`
 }
 
 // DashboardAccountFilter 描述展示在看板上的家庭组账号过滤策略（按各成员本人邮箱过滤 + 严格模式开关）。
@@ -114,6 +139,7 @@ type DashboardResponse struct {
 	CanManageCarpool   bool                           `json:"can_manage_carpool"`
 	Carpool            *storage.Carpool               `json:"carpool"`
 	CurrentMember      *storage.Member                `json:"current_member,omitempty"`
+	CarpoolMembers     []CarpoolMemberOption          `json:"carpool_members"`
 	AccountFilter      DashboardAccountFilter         `json:"account_filter"`
 	Team               TeamSummary                    `json:"team"`
 	Members            []MemberCard                   `json:"members"`
@@ -188,7 +214,92 @@ func (s *Server) handleDashboard(w http.ResponseWriter, r *http.Request, auth *A
 		writeError(w, http.StatusInternalServerError, "加载池容量配置失败")
 		return
 	}
-	events, err := s.store.QueryUsageEventsSince(targetCarpoolID, startUTC, endUTC)
+	officialSnapshots, err := s.store.ListOfficialQuotaSnapshots(targetCarpoolID)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "加载官方配额快照失败")
+		return
+	}
+
+	// 计算每个配额池的实际统计窗口与官方快照状态（有新鲜官方快照且 reset_time 有效时直接对齐官方周期）。
+	type poolEffectiveWindow struct {
+		start            time.Time
+		end              time.Time
+		officialAvail    bool
+		remainingFrac    float64
+		usedFrac         float64
+		officialResetAt  string
+		officialObserved string
+		aligned          bool
+	}
+	poolWindows := make(map[string]poolEffectiveWindow, 2)
+	queryStart := startUTC
+	queryEnd := endUTC
+
+	for _, pKey := range []string{pricing.PoolGemini, pricing.PoolClaudeGPT} {
+		pw := poolEffectiveWindow{
+			start: startUTC,
+			end:   endUTC,
+		}
+		if bucketID, winDur, ok := resolveOfficialBucketForPool(pKey, window); ok {
+			if snap, exists := officialSnapshots[bucketID]; exists {
+				if obsTime, parseErr := parseDashboardRFC3339(snap.ObservedAt); parseErr == nil {
+					obsUTC := obsTime.UTC()
+					age := nowUTC.Sub(obsUTC)
+					if age <= 24*time.Hour && age >= -10*time.Minute {
+						rf := snap.RemainingFraction
+						if rf < 0 {
+							rf = 0
+						} else if rf > 1 {
+							rf = 1
+						}
+						if snap.ResetTime != "" {
+							if resetTime, rErr := parseDashboardRFC3339(snap.ResetTime); rErr == nil {
+								resetUTC := resetTime.UTC()
+								if resetUTC.After(nowUTC) {
+									pw.officialAvail = true
+									pw.remainingFrac = rf
+									pw.usedFrac = 1.0 - rf
+									pw.officialResetAt = resetUTC.Format(time.RFC3339)
+									pw.officialObserved = obsUTC.Format(time.RFC3339)
+									pw.start = resetUTC.Add(-winDur)
+									pw.end = resetUTC
+									pw.aligned = true
+								}
+							}
+						} else if rf >= 1.0-1e-9 {
+							// 尚未消耗（remaining_fraction == 1 且无 reset_time）：官方剩余 100%，窗口回退常规 7d/5h。
+							pw.officialAvail = true
+							pw.remainingFrac = 1.0
+							pw.usedFrac = 0.0
+							pw.officialObserved = obsUTC.Format(time.RFC3339)
+						}
+					}
+				}
+			}
+		}
+		poolWindows[pKey] = pw
+		if pw.start.Before(queryStart) {
+			queryStart = pw.start
+		}
+		if pw.end.After(queryEnd) {
+			queryEnd = pw.end
+		}
+	}
+
+	// 单池筛选时将响应的窗口起止与趋势图范围对齐到该池官方周期。
+	displayStartUTC := startUTC
+	displayEndUTC := endUTC
+	if poolFilter == pricing.PoolGemini || poolFilter == pricing.PoolClaudeGPT {
+		if pw, ok := poolWindows[poolFilter]; ok && pw.aligned {
+			displayStartUTC = pw.start
+			displayEndUTC = nowUTC
+			if pw.end.Before(displayEndUTC) {
+				displayEndUTC = pw.end
+			}
+		}
+	}
+
+	events, err := s.store.QueryUsageEventsSince(targetCarpoolID, queryStart, queryEnd)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "查询用量记录失败")
 		return
@@ -198,6 +309,7 @@ func (s *Server) handleDashboard(w http.ResponseWriter, r *http.Request, auth *A
 	var totalWeight float64
 	enabledCount := 0
 	memberByID := make(map[int64]storage.Member, len(members))
+	carpoolMemberOpts := make([]CarpoolMemberOption, 0, len(members))
 	for _, m := range members {
 		memberByID[m.ID] = m
 		if m.Enabled {
@@ -207,6 +319,12 @@ func (s *Server) handleDashboard(w http.ResponseWriter, r *http.Request, auth *A
 			}
 			totalWeight += wgt
 			enabledCount++
+			carpoolMemberOpts = append(carpoolMemberOpts, CarpoolMemberOption{
+				ID:    m.ID,
+				Name:  m.Name,
+				Email: m.Email,
+				Role:  m.Role,
+			})
 		}
 	}
 	if totalWeight <= 0 {
@@ -217,16 +335,32 @@ func (s *Server) handleDashboard(w http.ResponseWriter, r *http.Request, auth *A
 	for _, pKey := range []string{pricing.PoolGemini, pricing.PoolClaudeGPT} {
 		ps := poolSettings[pKey]
 		capVal, calibrated := resolvePoolCapForWindow(ps, window)
-		poolSummaries[pKey] = PoolSummary{
+		pw := poolWindows[pKey]
+		summary := PoolSummary{
 			Pool:            pKey,
 			Label:           pricing.PoolDisplayName(pKey),
 			CapUSD:          round2(capVal),
+			ReferenceCapUSD: round2(capVal),
 			CapCalibrated:   calibrated,
 			Cap5hUSD:        ps.Cap5hUSD,
 			Cap7dUSD:        ps.Cap7dUSD,
 			Cap5hCalibrated: ps.Cap5hCalibrated,
 			Cap7dCalibrated: ps.Cap7dCalibrated,
+			QuotaSource:     "static_reference",
+			WindowStart:     pw.start.UTC().Format(time.RFC3339),
+			WindowEnd:       pw.end.UTC().Format(time.RFC3339),
 		}
+		if pw.officialAvail {
+			remPct := round2(pw.remainingFrac * 100.0)
+			usedPct := round2(pw.usedFrac * 100.0)
+			summary.OfficialAvailable = true
+			summary.OfficialRemainingPct = &remPct
+			summary.OfficialUsedPct = &usedPct
+			summary.OfficialResetAt = pw.officialResetAt
+			summary.OfficialObservedAt = pw.officialObserved
+			summary.QuotaSource = "official_agy_usage"
+		}
+		poolSummaries[pKey] = summary
 	}
 
 	type memberAcc struct {
@@ -246,7 +380,7 @@ func (s *Server) handleDashboard(w http.ResponseWriter, r *http.Request, auth *A
 
 	teamModelStats := make(map[string]*ModelBreakdown)
 	unconfiguredSet := make(map[string]struct{})
-	trendBuckets := s.initTrendBuckets(window, startUTC, endUTC)
+	trendBuckets := s.initTrendBuckets(window, displayStartUTC, displayEndUTC)
 	trendByKey := make(map[string]*TrendBucket, len(trendBuckets))
 	for i := range trendBuckets {
 		trendByKey[trendBuckets[i].Label] = &trendBuckets[i]
@@ -258,6 +392,15 @@ func (s *Server) handleDashboard(w http.ResponseWriter, r *http.Request, auth *A
 
 	for _, ev := range events {
 		rp := catalog.Resolve(ev.Model)
+		evTime, parseErr := parseDashboardRFC3339(ev.CreatedAt)
+		if parseErr == nil {
+			if pw, ok := poolWindows[rp.Pool]; ok {
+				if evTime.Before(pw.start) || evTime.After(pw.end) {
+					continue
+				}
+			}
+		}
+
 		cost := pricing.CalcCostUSD(ev.InputTokens, ev.CacheReadTokens, ev.OutputTokens, rp)
 
 		if ps, ok := poolSummaries[rp.Pool]; ok {
@@ -313,8 +456,8 @@ func (s *Server) handleDashboard(w http.ResponseWriter, r *http.Request, auth *A
 		tms.OutputTokens += ev.OutputTokens
 		tms.EventCount++
 
-		if t, parseErr := time.Parse(time.RFC3339, ev.CreatedAt); parseErr == nil {
-			key := s.trendKeyForTime(window, t)
+		if parseErr == nil {
+			key := s.trendKeyForTime(window, evTime)
 			if tb, exists := trendByKey[key]; exists {
 				tb.TotalCostUSD += cost
 				if rp.Pool == pricing.PoolClaudeGPT {
@@ -330,25 +473,63 @@ func (s *Server) handleDashboard(w http.ResponseWriter, r *http.Request, auth *A
 	}
 
 	for k, ps := range poolSummaries {
-		ps.CostUSD = round4(ps.CostUSD)
+		rawPoolCost := ps.CostUSD
+		ps.CostUSD = round4(rawPoolCost)
 		if ps.CapUSD > 0 {
 			ps.UsagePctOfCap = round2(ps.CostUSD / ps.CapUSD * 100.0)
+		}
+		if pw, ok := poolWindows[k]; ok && pw.officialAvail {
+			// 官方已消耗 >= 1% 且本周期全车已上报等效金额 > 0 时，反推满池实时计算额度。
+			if pw.usedFrac >= 0.01 && rawPoolCost > 0 {
+				implied := round2(rawPoolCost / pw.usedFrac)
+				ps.ImpliedPoolUSD = &implied
+			}
 		}
 		poolSummaries[k] = ps
 	}
 
 	var selectedCapUSD float64
 	var selectedCalibrated bool
+	var teamOfficialAvail bool
+	var teamOfficialRemPct *float64
+	var teamOfficialUsedPct *float64
+	var teamOfficialResetAt string
+	var teamOfficialObservedAt string
+	var teamImpliedPoolUSD *float64
+	teamQuotaSource := "static_reference"
+
 	switch poolFilter {
 	case pricing.PoolGemini:
-		selectedCapUSD = poolSummaries[pricing.PoolGemini].CapUSD
-		selectedCalibrated = poolSummaries[pricing.PoolGemini].CapCalibrated
+		g := poolSummaries[pricing.PoolGemini]
+		selectedCapUSD = g.CapUSD
+		selectedCalibrated = g.CapCalibrated
+		teamOfficialAvail = g.OfficialAvailable
+		teamOfficialRemPct = g.OfficialRemainingPct
+		teamOfficialUsedPct = g.OfficialUsedPct
+		teamOfficialResetAt = g.OfficialResetAt
+		teamOfficialObservedAt = g.OfficialObservedAt
+		teamImpliedPoolUSD = g.ImpliedPoolUSD
+		teamQuotaSource = g.QuotaSource
 	case pricing.PoolClaudeGPT:
-		selectedCapUSD = poolSummaries[pricing.PoolClaudeGPT].CapUSD
-		selectedCalibrated = poolSummaries[pricing.PoolClaudeGPT].CapCalibrated
+		c := poolSummaries[pricing.PoolClaudeGPT]
+		selectedCapUSD = c.CapUSD
+		selectedCalibrated = c.CapCalibrated
+		teamOfficialAvail = c.OfficialAvailable
+		teamOfficialRemPct = c.OfficialRemainingPct
+		teamOfficialUsedPct = c.OfficialUsedPct
+		teamOfficialResetAt = c.OfficialResetAt
+		teamOfficialObservedAt = c.OfficialObservedAt
+		teamImpliedPoolUSD = c.ImpliedPoolUSD
+		teamQuotaSource = c.QuotaSource
 	default:
-		selectedCapUSD = poolSummaries[pricing.PoolGemini].CapUSD + poolSummaries[pricing.PoolClaudeGPT].CapUSD
-		selectedCalibrated = poolSummaries[pricing.PoolGemini].CapCalibrated && poolSummaries[pricing.PoolClaudeGPT].CapCalibrated
+		g := poolSummaries[pricing.PoolGemini]
+		c := poolSummaries[pricing.PoolClaudeGPT]
+		selectedCapUSD = g.CapUSD + c.CapUSD
+		selectedCalibrated = g.CapCalibrated && c.CapCalibrated
+		teamOfficialAvail = g.OfficialAvailable || c.OfficialAvailable
+		if teamOfficialAvail {
+			teamQuotaSource = "official_agy_usage"
+		}
 	}
 
 	var teamCapPct float64
@@ -392,9 +573,8 @@ func (s *Server) handleDashboard(w http.ResponseWriter, r *http.Request, auth *A
 		emailMask := ""
 		if m.Email != "" {
 			emailMask = scanner.MaskEmail(m.Email)
-			if auth.CanManageCarpool || isSelf {
-				visibleEmail = m.Email
-			}
+			// 同车队已通过拼车码鉴权的成员可查看队友邮箱以在顶栏点选自己身份；未登录 /api/carpool/peek 仍严格脱敏。
+			visibleEmail = m.Email
 		}
 
 		cards = append(cards, MemberCard{
@@ -457,31 +637,39 @@ func (s *Server) handleDashboard(w http.ResponseWriter, r *http.Request, auth *A
 	writeJSON(w, http.StatusOK, DashboardResponse{
 		Window:           window,
 		Pool:             poolFilter,
-		WindowStart:      startUTC.UTC().Format(time.RFC3339),
-		WindowEnd:        endUTC.UTC().Format(time.RFC3339),
+		WindowStart:      displayStartUTC.UTC().Format(time.RFC3339),
+		WindowEnd:        displayEndUTC.UTC().Format(time.RFC3339),
 		Timezone:         "Asia/Shanghai (UTC+8)",
 		Role:             auth.Role,
 		IsOwner:          auth.IsOwner,
 		CanManageCarpool: auth.CanManageCarpool,
 		Carpool:          sanitizeCarpoolForRole(targetCarpool, auth.CanManageCarpool),
 		CurrentMember:    auth.Member,
+		CarpoolMembers:   carpoolMemberOpts,
 		AccountFilter: DashboardAccountFilter{
 			StrictAccountMatch: accSettings.StrictAccountMatch,
 			UpdatedAt:          accSettings.UpdatedAt,
 		},
 		Team: TeamSummary{
-			TotalCostUSD:    round4(teamCost),
-			PoolCapUSD:      round2(selectedCapUSD),
-			CapLabel:        capLabel,
-			CapCalibrated:   selectedCalibrated,
-			UsagePctOfCap:   teamCapPct,
-			InputTokens:     teamIn,
-			CacheReadTokens: teamCache,
-			OutputTokens:    teamOut,
-			CacheHitRate:    calcCacheHitRate(teamIn, teamCache),
-			EventCount:      teamEvents,
-			EnabledMembers:  enabledCount,
-			Pools:           poolSummaries,
+			TotalCostUSD:         round4(teamCost),
+			PoolCapUSD:           round2(selectedCapUSD),
+			CapLabel:             capLabel,
+			CapCalibrated:        selectedCalibrated,
+			UsagePctOfCap:        teamCapPct,
+			OfficialAvailable:    teamOfficialAvail,
+			OfficialRemainingPct: teamOfficialRemPct,
+			OfficialUsedPct:      teamOfficialUsedPct,
+			OfficialResetAt:      teamOfficialResetAt,
+			OfficialObservedAt:   teamOfficialObservedAt,
+			ImpliedPoolUSD:       teamImpliedPoolUSD,
+			QuotaSource:          teamQuotaSource,
+			InputTokens:          teamIn,
+			CacheReadTokens:      teamCache,
+			OutputTokens:         teamOut,
+			CacheHitRate:         calcCacheHitRate(teamIn, teamCache),
+			EventCount:           teamEvents,
+			EnabledMembers:       enabledCount,
+			Pools:                poolSummaries,
 		},
 		Members:            cards,
 		Models:             sortModelBreakdown(teamModelStats),
@@ -491,6 +679,33 @@ func (s *Server) handleDashboard(w http.ResponseWriter, r *http.Request, auth *A
 		RecentCalibrations: recentCals,
 		PoolSettings:       poolSettings,
 	})
+}
+
+func resolveOfficialBucketForPool(pool, window string) (string, time.Duration, bool) {
+	switch pool {
+	case pricing.PoolGemini:
+		switch window {
+		case "7d":
+			return "gemini-weekly", 7 * 24 * time.Hour, true
+		case "5h":
+			return "gemini-5h", 5 * time.Hour, true
+		}
+	case pricing.PoolClaudeGPT:
+		switch window {
+		case "7d":
+			return "3p-weekly", 7 * 24 * time.Hour, true
+		case "5h":
+			return "3p-5h", 5 * time.Hour, true
+		}
+	}
+	return "", 0, false
+}
+
+func parseDashboardRFC3339(raw string) (time.Time, error) {
+	if t, err := time.Parse(time.RFC3339Nano, raw); err == nil {
+		return t, nil
+	}
+	return time.Parse(time.RFC3339, raw)
 }
 
 func (s *Server) resolveWindowRange(window string, nowUTC time.Time) (startUTC, endUTC time.Time, capLabel string) {

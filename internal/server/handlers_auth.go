@@ -244,6 +244,79 @@ func (s *Server) handleCarpoolBindSelf(w http.ResponseWriter, r *http.Request, a
 	})
 }
 
+// handleSelectIdentity 允许通过拼车码进入车队主页的浏览器，在顶栏下拉点选或清除自己的成员身份。
+// 严格校验目标 member_id 归属当前会话的 carpool_id，严防跨车队 IDOR 越权，且受 CSRF 与速率限制保护。
+func (s *Server) handleSelectIdentity(w http.ResponseWriter, r *http.Request, auth *AuthContext) {
+	ip := s.clientIP(r)
+	now := s.nowFunc()
+	if ok, retry := s.limiter.Check(ip, now); !ok {
+		writeRateLimited(w, retry)
+		return
+	}
+	if auth.IsOwner {
+		writeError(w, http.StatusBadRequest, "站长会话无需选择成员身份")
+		return
+	}
+	if !auth.ViaCookie || auth.SessionToken == "" {
+		writeError(w, http.StatusBadRequest, "仅网页浏览器会话支持切换展示身份")
+		return
+	}
+
+	var req struct {
+		MemberID int64 `json:"member_id"`
+	}
+	if status, msg := decodeJSONWithLimit(w, r, maxJSONBodyBytes, &req); status != 0 {
+		writeError(w, status, msg)
+		return
+	}
+	if req.MemberID < 0 {
+		writeError(w, http.StatusBadRequest, "成员 ID 无效")
+		return
+	}
+
+	if req.MemberID == 0 {
+		if err := s.store.UpdateSessionIdentity(auth.SessionToken, auth.CarpoolID, 0); err != nil {
+			writeError(w, http.StatusInternalServerError, "清空当前身份失败")
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"ok":     true,
+			"role":   storage.SessionTypeViewer,
+			"member": nil,
+		})
+		return
+	}
+
+	member, err := s.store.GetMemberByIDInCarpool(auth.CarpoolID, req.MemberID)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "查询成员失败")
+		return
+	}
+	if member == nil {
+		if blocked, retry := s.limiter.RecordFailure(ip, now); blocked {
+			writeRateLimited(w, retry)
+			return
+		}
+		writeError(w, http.StatusForbidden, "目标成员不存在或不属于当前车队")
+		return
+	}
+	if !member.Enabled {
+		writeError(w, http.StatusForbidden, "该成员已被禁用，无法选择")
+		return
+	}
+
+	if err := s.store.UpdateSessionIdentity(auth.SessionToken, auth.CarpoolID, member.ID); err != nil {
+		writeError(w, http.StatusInternalServerError, "保存当前身份失败")
+		return
+	}
+	s.limiter.Clear(ip)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":     true,
+		"role":   member.Role,
+		"member": member,
+	})
+}
+
 func (s *Server) handleMemberUpdateProfile(w http.ResponseWriter, r *http.Request, auth *AuthContext) {
 	if auth.Member == nil {
 		writeError(w, http.StatusBadRequest, "当前会话未绑定成员身份")
@@ -403,7 +476,7 @@ func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
 		Path:     "/",
 		MaxAge:   -1,
 		HttpOnly: true,
-		SameSite: http.SameSiteStrictMode,
+		SameSite: http.SameSiteLaxMode,
 		Secure:   s.isHTTPS(r),
 	})
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
@@ -429,6 +502,21 @@ func (s *Server) handleMe(w http.ResponseWriter, r *http.Request) {
 		"can_manage_carpool": auth.CanManageCarpool,
 		"member":             auth.Member,
 		"carpool":            sanitizeCarpoolForRole(auth.Carpool, auth.CanManageCarpool),
+	}
+	if members, listErr := s.store.ListMembersByCarpool(auth.CarpoolID); listErr == nil {
+		options := make([]map[string]any, 0, len(members))
+		for _, m := range members {
+			if !m.Enabled {
+				continue
+			}
+			options = append(options, map[string]any{
+				"id":    m.ID,
+				"name":  m.Name,
+				"email": m.Email,
+				"role":  m.Role,
+			})
+		}
+		resp["carpool_members"] = options
 	}
 	if auth.IsOwner {
 		if carpools, listErr := s.store.ListCarpools(); listErr == nil {

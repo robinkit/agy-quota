@@ -33,6 +33,11 @@ type Options struct {
 	LogLocation    *time.Location
 	Logger         *log.Logger
 
+	// 可选官方共享池采集注入（用于测试或定制频率）
+	OfficialQuotaRunner   scanner.OfficialQuotaRunner
+	OfficialQuotaInterval time.Duration
+	NowFunc               func() time.Time
+
 	// 可选 CLI 覆盖项（热加载配置文件时保持这些显式命令行参数优先生效）
 	OverrideServerURL   string
 	OverrideCarpoolCode string
@@ -50,21 +55,25 @@ type Agent struct {
 	store           *storage.AgentStore
 	defaultRoots    []scanner.SourceRoot
 	accountResolver *scanner.AccountResolver
-	httpClient      *http.Client
-	logger          *log.Logger
-	overrides       cliOverrides
+	httpClient            *http.Client
+	logger                *log.Logger
+	overrides             cliOverrides
+	officialQuotaRunner   scanner.OfficialQuotaRunner
+	officialQuotaInterval time.Duration
+	nowFunc               func() time.Time
 
-	mu               sync.RWMutex
-	cfg              *config.AgentConfig
-	state            *config.AgentState
-	cfgModTime       time.Time
-	cfgContentHash   string
-	legacyNoticeSent bool
-	sourceStatuses   []scanner.SourceStatus
-	lastScanAt       string
-	lastSyncAt       string
-	lastSyncError    string
-	remoteConnected  bool
+	mu                    sync.RWMutex
+	cfg                   *config.AgentConfig
+	state                 *config.AgentState
+	cfgModTime            time.Time
+	cfgContentHash        string
+	legacyNoticeSent      bool
+	sourceStatuses        []scanner.SourceStatus
+	lastScanAt            string
+	lastSyncAt            string
+	lastSyncError         string
+	remoteConnected       bool
+	lastOfficialAttemptAt time.Time
 }
 
 type cliOverrides struct {
@@ -144,6 +153,15 @@ func New(cfg *config.AgentConfig, store *storage.AgentStore, opts Options) *Agen
 		st = &config.AgentState{}
 	}
 
+	officialInterval := opts.OfficialQuotaInterval
+	if officialInterval <= 0 {
+		officialInterval = 5 * time.Minute
+	}
+	nowFunc := opts.NowFunc
+	if nowFunc == nil {
+		nowFunc = func() time.Time { return time.Now().UTC() }
+	}
+
 	a := &Agent{
 		cfgPath:      strings.TrimSpace(opts.ConfigPath),
 		statePath:    strings.TrimSpace(opts.StatePath),
@@ -153,8 +171,11 @@ func New(cfg *config.AgentConfig, store *storage.AgentStore, opts Options) *Agen
 			Location:       opts.LogLocation,
 			AppStoragePath: opts.AppStoragePath,
 		}),
-		httpClient: &http.Client{Timeout: 15 * time.Second},
-		logger:     logger,
+		httpClient:            &http.Client{Timeout: 15 * time.Second},
+		logger:                logger,
+		officialQuotaRunner:   opts.OfficialQuotaRunner,
+		officialQuotaInterval: officialInterval,
+		nowFunc:               nowFunc,
 		overrides: cliOverrides{
 			serverURL:   strings.TrimSpace(opts.OverrideServerURL),
 			carpoolCode: strings.TrimSpace(opts.OverrideCarpoolCode),
@@ -793,6 +814,9 @@ func (a *Agent) SyncOnce() error {
 		return nil
 	}
 
+	// 3. 低频只读采集官方共享池配额（每 5 分钟及首次同步时，严格校验本机 AGY CLI 账号与绑定邮箱一致防串号）。
+	officialQuotas := a.collectOfficialQuotasIfDue(extraDirs, boundAccounts)
+
 	sentAny := false
 	for {
 		usageRows, err := a.store.GetPendingUsage(200)
@@ -856,6 +880,12 @@ func (a *Agent) SyncOnce() error {
 			if latestStats, sErr := a.store.GetSyncStats(); sErr == nil {
 				hbMeta.FilteredCount = latestStats.AccountFilteredUsage
 			}
+		}
+
+		if !sentAny && len(officialQuotas) > 0 {
+			hbMeta.OfficialQuotas = officialQuotas
+		} else {
+			hbMeta.OfficialQuotas = nil
 		}
 
 		memberName, err := a.postIngest(serverURL, token, usagePayload, rlPayload, hbMeta)
@@ -1010,11 +1040,48 @@ func InspectStatus(res config.ResolveConfigResult, cfg *config.AgentConfig, st *
 	}
 }
 
+// collectOfficialQuotasIfDue 按 5 分钟节流以只读方式执行 `agy usage --json`，
+// 并强制校验本机活跃 AGY CLI 账号邮箱与用户绑定邮箱严格一致后才返回快照（防串号污染拼车共享池）。
+func (a *Agent) collectOfficialQuotasIfDue(extraDirs []string, boundAccounts []string) []scanner.OfficialQuotaRecord {
+	if len(boundAccounts) == 0 {
+		return nil
+	}
+	nowUTC := a.nowFunc().UTC()
+
+	a.mu.Lock()
+	if !a.lastOfficialAttemptAt.IsZero() && nowUTC.Sub(a.lastOfficialAttemptAt) < a.officialQuotaInterval {
+		a.mu.Unlock()
+		return nil
+	}
+	a.lastOfficialAttemptAt = nowUTC
+	a.mu.Unlock()
+
+	// 执行前快检：若已明确识别到 CLI 登录的是其他账号，直接跳过不拉起进程。
+	preCLI := a.accountResolver.CLIAccountEmail()
+	if preCLI != "" && !scanner.MatchesBoundAccounts(preCLI, boundAccounts, true) {
+		return nil
+	}
+
+	records := scanner.CollectOfficialQuotas(a.officialQuotaRunner, nowUTC)
+	if len(records) == 0 {
+		return nil
+	}
+
+	// 执行后刷新 CLI 认证日志（`agy usage --json` 本身会写入当次认证账号），严格要求检测到的 CLI 账号与绑定邮箱一致。
+	a.accountResolver.Refresh(a.defaultRoots, extraDirs)
+	postCLI := a.accountResolver.CLIAccountEmail()
+	if postCLI == "" || !scanner.MatchesBoundAccounts(postCLI, boundAccounts, true) {
+		return nil
+	}
+	return records
+}
+
 type ingestHeartbeatMeta struct {
 	DetectedAccountMatch *bool
 	MatchedAccountMask   string
 	FilteredCount        int
 	Paused               bool
+	OfficialQuotas       []scanner.OfficialQuotaRecord
 }
 
 func (a *Agent) postIngest(
@@ -1030,6 +1097,9 @@ func (a *Agent) postIngest(
 		"rate_limits":    limits,
 		"filtered_count": meta.FilteredCount,
 		"paused":         meta.Paused,
+	}
+	if len(meta.OfficialQuotas) > 0 {
+		payload["official_quotas"] = meta.OfficialQuotas
 	}
 	if meta.DetectedAccountMatch != nil {
 		payload["detected_account_match"] = *meta.DetectedAccountMatch

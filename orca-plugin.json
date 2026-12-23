@@ -1,0 +1,103 @@
+{
+  "manifestVersion": 2,
+  "id": "agy-quota",
+  "name": "AGY Quota",
+  "version": "0.5.0",
+  "description": "AGY 20x 拼车配额统计与后台自动上报插件：3 参数极简上车、常驻只读脱敏扫描本地 AGY/Orca 日志、自动同步官方共享池配额、右侧栏全队配额看板。",
+  "license": "MIT",
+  "repository": "https://github.com/robinkit/agy-quota",
+  "engines": {
+    "orca": ">=1.4.248"
+  },
+  "execution": "trusted-worker",
+  "pluginApi": 1,
+  "main": "plugins/orca/src/worker.ts",
+  "contributes": {
+    "panels": [
+      {
+        "id": "agy-quota",
+        "title": "AGY Quota",
+        "icon": "gauge",
+        "entry": "plugins/orca/src/panel.ts",
+        "ui": "html"
+      }
+    ],
+    "commands": [
+      {
+        "id": "agy-quota.open",
+        "title": "AGY Quota: 打开拼车配额看板"
+      },
+      {
+        "id": "agy-quota.syncNow",
+        "title": "AGY Quota: 立即扫描并同步配额"
+      }
+    ],
+    "statusBarItems": [
+      {
+        "id": "agy-quota-status",
+        "text": "AGY Quota",
+        "icon": "gauge",
+        "tone": "neutral",
+        "tooltip": "AGY Quota：点击刷新并查看拼车配额看板",
+        "command": "agy-quota.open"
+      }
+    ],
+    "settings": [
+      {
+        "key": "serverUrl",
+        "title": "拼车服务端地址",
+        "description": "填写 agy-quota 服务端域名或完整 URL（仅填域名如 quota.example.com 会自动补全 https:// 并移除末尾斜杠）。",
+        "type": "string",
+        "default": "",
+        "placeholder": "quota.example.com"
+      },
+      {
+        "key": "carpoolCode",
+        "title": "拼车码",
+        "description": "车队拼车码（如 AGY-XXXX-XXXX-XXXX，自动去空格并转大写；仅用于向服务端换取独立设备 Token）。",
+        "type": "string",
+        "default": "",
+        "placeholder": "AGY-XXXX-XXXX-XXXX"
+      },
+      {
+        "key": "email",
+        "title": "我的 Google 邮箱",
+        "description": "必填，统一转小写并去空格；同时用于车队成员身份、多设备自动合并与本机 AGY 日志过滤白名单。",
+        "type": "string",
+        "default": "",
+        "placeholder": "alice@gmail.com"
+      },
+      {
+        "key": "syncIntervalSec",
+        "title": "后台同步间隔 (秒)",
+        "description": "后台静默扫描本地日志并批量上报的轮询周期（10–300 秒）。",
+        "type": "integer",
+        "default": 15,
+        "minimum": 10,
+        "maximum": 300
+      },
+      {
+        "key": "paused",
+        "title": "暂停上报",
+        "description": "开启后暂停上传本机用量记录，仅向服务端发送已暂停状态心跳。",
+        "type": "boolean",
+        "default": false
+      },
+      {
+        "key": "statusBarEnabled",
+        "title": "底部状态栏显示我的 7 天占比",
+        "description": "默认关闭以防打扰；开启后在 Orca 底部状态栏显示当前成员的 7 天配额进度。",
+        "type": "boolean",
+        "default": false
+      }
+    ]
+  },
+  "capabilities": [
+    {
+      "kind": "storage:own"
+    },
+    {
+      "kind": "settings:own"
+    }
+  ]
+}

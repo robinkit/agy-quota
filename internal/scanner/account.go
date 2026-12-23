@@ -408,6 +408,17 @@ func (r *AccountResolver) CurrentAccount() DetectedAccountInfo {
 	return r.currentAccount
 }
 
+// CLIAccountEmail 返回从 AGY CLI 日志时间线识别到的最新活跃 CLI 登录邮箱（用于防串号保护）。
+// 若未在 antigravity-cli 日志中识别到有效账号，返回空字符串。
+func (r *AccountResolver) CLIAccountEmail() string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if len(r.cliTimeline) == 0 {
+		return ""
+	}
+	return r.cliTimeline[len(r.cliTimeline)-1].Email
+}
+
 // DesktopEmail 返回从桌面端 app_storage.json 读取的明文登录邮箱。
 func (r *AccountResolver) DesktopEmail() string {
 	r.mu.Lock()

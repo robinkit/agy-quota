@@ -13,10 +13,10 @@ func TestNormalizeServerURLAndFields(t *testing.T) {
 		in   string
 		want string
 	}{
-		{"quota.ucuu.de", "https://quota.ucuu.de"},
-		{"  quota.ucuu.de/  ", "https://quota.ucuu.de"},
-		{"https://quota.ucuu.de///", "https://quota.ucuu.de"},
-		{"HTTPS://Quota.Ucuu.De/", "https://Quota.Ucuu.De"},
+		{"quota.example.com", "https://quota.example.com"},
+		{"  quota.example.com/  ", "https://quota.example.com"},
+		{"https://quota.example.com///", "https://quota.example.com"},
+		{"HTTPS://Quota.Example.Com/", "https://Quota.Example.Com"},
 		{"localhost:8096", "http://localhost:8096"},
 		{"localhost:8096/", "http://localhost:8096"},
 		{"127.0.0.1:8096/", "http://127.0.0.1:8096"},
@@ -31,12 +31,12 @@ func TestNormalizeServerURLAndFields(t *testing.T) {
 	}
 
 	cfg := &AgentConfig{
-		ServerURL:   " quota.ucuu.de/ ",
+		ServerURL:   " quota.example.com/ ",
 		CarpoolCode: " agy abcd efgh 2345 ",
 		Email:       "  Alice@Gmail.COM ",
 	}
 	cfg.Normalize()
-	if cfg.ServerURL != "https://quota.ucuu.de" {
+	if cfg.ServerURL != "https://quota.example.com" {
 		t.Fatalf("normalized ServerURL got %q", cfg.ServerURL)
 	}
 	if cfg.CarpoolCode != "AGY-ABCD-EFGH-2345" {
@@ -211,7 +211,7 @@ func TestAgentStateMatchesBindingAndNoPlaintextCode(t *testing.T) {
 	statePath := filepath.Join(t.TempDir(), "state.json")
 	code := "AGY-2345-6789-ABCD"
 	st := &AgentState{
-		ServerURL:       "quota.ucuu.de/",
+		ServerURL:       "quota.example.com/",
 		CarpoolCodeHash: HashCarpoolCode(code),
 		Email:           "Alice@Gmail.com",
 		DeviceToken:     "agy_dev_abcdef1234567890",
@@ -231,16 +231,16 @@ func TestAgentStateMatchesBindingAndNoPlaintextCode(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !reloaded.MatchesBinding("https://quota.ucuu.de", "agy 2345 6789 abcd", "alice@gmail.com") {
+	if !reloaded.MatchesBinding("https://quota.example.com", "agy 2345 6789 abcd", "alice@gmail.com") {
 		t.Fatalf("expected MatchesBinding=true for normalized equivalent values")
 	}
-	if reloaded.MatchesBinding("https://quota.ucuu.de", code, "bob@gmail.com") {
+	if reloaded.MatchesBinding("https://quota.example.com", code, "bob@gmail.com") {
 		t.Fatalf("expected MatchesBinding=false when email changes")
 	}
 	if reloaded.MatchesBinding("https://other.example.com", code, "alice@gmail.com") {
 		t.Fatalf("expected MatchesBinding=false when server_url changes")
 	}
-	if reloaded.MatchesBinding("https://quota.ucuu.de", "AGY-ZZZZ-YYYY-XXXX", "alice@gmail.com") {
+	if reloaded.MatchesBinding("https://quota.example.com", "AGY-ZZZZ-YYYY-XXXX", "alice@gmail.com") {
 		t.Fatalf("expected MatchesBinding=false when carpool_code changes")
 	}
 }
