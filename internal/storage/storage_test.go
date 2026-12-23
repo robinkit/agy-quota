@@ -109,8 +109,8 @@ func TestServerAccountSettingsAndAgentReevaluation(t *testing.T) {
 		t.Fatalf("unexpected default settings: %+v err=%v", def, err)
 	}
 
-	saved, err := srvStore.SaveAccountFilterSettings(" Ultra@Gmail.com, admin@koraalab.com ", true)
-	if err != nil || len(saved.BoundAccounts) != 2 || saved.BoundAccountsRaw != "ultra@gmail.com,admin@koraalab.com" {
+	saved, err := srvStore.SaveAccountFilterSettings(" Ultra@Gmail.com, admin@example.com ", true)
+	if err != nil || len(saved.BoundAccounts) != 2 || saved.BoundAccountsRaw != "ultra@gmail.com,admin@example.com" {
 		t.Fatalf("unexpected saved settings: %+v err=%v", saved, err)
 	}
 

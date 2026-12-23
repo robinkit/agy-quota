@@ -31,7 +31,18 @@
 
 ## 30 秒快速上手
 
-### 1. 从源码编译（零前端构建依赖）
+### 1. 下载预编译二进制（推荐）或从源码编译
+
+直接前往 [GitHub Releases](https://github.com/robinkit/agy-quota/releases/latest) 下载对应平台的单文件二进制（提供 Windows `amd64`、macOS `arm64`/`amd64`、Linux `amd64`/`arm64`）：
+
+- 下载地址：`https://github.com/robinkit/agy-quota/releases/latest`
+- **macOS 首次运行提示**：由于发布二进制未做 Apple 公证签名，下载后首次运行前需先赋予执行权限并解除系统隔离属性（以 Apple Silicon `darwin-arm64` 为例，Intel 机型替换为 `darwin-amd64`）：
+
+```bash
+chmod +x ./agy-quota-darwin-arm64 && xattr -d com.apple.quarantine ./agy-quota-darwin-arm64
+```
+
+如需从源码编译（零前端构建依赖）：
 
 ```bash
 go build -o agy-quota ./cmd/agy-quota

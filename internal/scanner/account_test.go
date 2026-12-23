@@ -24,7 +24,7 @@ func TestAccountTimelineMultiAccountSwitchInSameSession(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// 上午 09:00 登录 alice@gmail.com，下午 14:30 切换为 ultra@koraalab.com
+	// 上午 09:00 登录 alice@gmail.com，下午 14:30 切换为 ultra@example.com
 	logMorning := strings.Join([]string{
 		"I1222 09:00:01.123456      12 server_oauth.go:385] applyAuthResult: email=Alice@Gmail.com, authMethod=consumer, quotaProject=",
 		"I1222 09:00:01.124000      12 server_oauth.go:403] OAuth: authenticated successfully as Alice@Gmail.com",
@@ -34,8 +34,8 @@ func TestAccountTimelineMultiAccountSwitchInSameSession(t *testing.T) {
 	}
 
 	logAfternoon := strings.Join([]string{
-		"I1222 14:30:05.500000      34 server_oauth.go:385] applyAuthResult: email=ultra@koraalab.com, authMethod=consumer, quotaProject=",
-		"I1222 14:30:05.501000      34 server_oauth.go:403] OAuth: authenticated successfully as ultra@koraalab.com",
+		"I1222 14:30:05.500000      34 server_oauth.go:385] applyAuthResult: email=ultra@example.com, authMethod=consumer, quotaProject=",
+		"I1222 14:30:05.501000      34 server_oauth.go:403] OAuth: authenticated successfully as ultra@example.com",
 	}, "\n") + "\n"
 	if err := os.WriteFile(filepath.Join(sess1LogDir, "acp-server-20261222_143000-2002.log"), []byte(logAfternoon), 0o644); err != nil {
 		t.Fatal(err)
@@ -88,10 +88,10 @@ func TestAccountTimelineMultiAccountSwitchInSameSession(t *testing.T) {
 		t.Fatalf("sess-alpha 10:30 want alice@gmail.com, got %q", got)
 	}
 
-	// 下午 15:00 -> 精确切换为 ultra@koraalab.com
+	// 下午 15:00 -> 精确切换为 ultra@example.com
 	tAfternoon := time.Date(2026, 12, 22, 15, 0, 0, 0, loc)
-	if got := resolver.ResolveAccount("orca_sessions", transcript1, tAfternoon); got != "ultra@koraalab.com" {
-		t.Fatalf("sess-alpha 15:00 want ultra@koraalab.com, got %q", got)
+	if got := resolver.ResolveAccount("orca_sessions", transcript1, tAfternoon); got != "ultra@example.com" {
+		t.Fatalf("sess-alpha 15:00 want ultra@example.com, got %q", got)
 	}
 
 	// sess-beta 10:30 -> 独立归属 bob@gmail.com
@@ -105,10 +105,10 @@ func TestAccountTimelineMultiAccountSwitchInSameSession(t *testing.T) {
 		t.Fatalf("orphan 08:00 want empty email, got %q", got)
 	}
 
-	// 当前最新账号应识别为 14:30 登录的 ultra@koraalab.com
+	// 当前最新账号应识别为 14:30 登录的 ultra@example.com
 	cur := resolver.CurrentAccount()
-	if cur.Email != "ultra@koraalab.com" {
-		t.Fatalf("CurrentAccount want ultra@koraalab.com, got %+v", cur)
+	if cur.Email != "ultra@example.com" {
+		t.Fatalf("CurrentAccount want ultra@example.com, got %+v", cur)
 	}
 }
 
@@ -164,21 +164,21 @@ func TestDesktopAppStorageReadAndFallback(t *testing.T) {
 	}
 
 	// 4. 运行期模拟桌面端切换新账号，Refresh 应实时感知
-	if err := os.WriteFile(appStorage, []byte(`{"agy.onboarding.lastLoginUsername":"switched@koraalab.com"}`), 0o644); err != nil {
+	if err := os.WriteFile(appStorage, []byte(`{"agy.onboarding.lastLoginUsername":"switched@example.com"}`), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	t2 := time.Date(2026, 12, 22, 16, 0, 0, 0, loc)
 	_ = os.Chtimes(appStorage, t2, t2)
 	resolver.Refresh(roots, nil)
 
-	if cur := resolver.CurrentAccount(); cur.Email != "switched@koraalab.com" || cur.Source != "desktop_app_storage" {
+	if cur := resolver.CurrentAccount(); cur.Email != "switched@example.com" || cur.Source != "desktop_app_storage" {
 		t.Fatalf("runtime desktop switch not detected: %+v", cur)
 	}
 }
 
 func TestMatchesBoundAccountsAndMasking(t *testing.T) {
-	bound := ParseBoundAccounts(" Ultra@Gmail.com , admin@koraalab.com, ultra@gmail.com ")
-	if len(bound) != 2 || bound[0] != "ultra@gmail.com" || bound[1] != "admin@koraalab.com" {
+	bound := ParseBoundAccounts(" Ultra@Gmail.com , admin@example.com, ultra@gmail.com ")
+	if len(bound) != 2 || bound[0] != "ultra@gmail.com" || bound[1] != "admin@example.com" {
 		t.Fatalf("unexpected parsed bound accounts: %+v", bound)
 	}
 
@@ -188,7 +188,7 @@ func TestMatchesBoundAccountsAndMasking(t *testing.T) {
 	}
 
 	// 严格模式：匹配邮箱放行，其他邮箱拒绝，空邮箱（未识别孤儿）拒绝
-	if !MatchesBoundAccounts("ADMIN@KORAALAB.COM", bound, true) {
+	if !MatchesBoundAccounts("ADMIN@EXAMPLE.COM", bound, true) {
 		t.Fatalf("case-insensitive bound email should match")
 	}
 	if MatchesBoundAccounts("personal@gmail.com", bound, true) {
@@ -207,7 +207,7 @@ func TestMatchesBoundAccountsAndMasking(t *testing.T) {
 	}
 
 	// 脱敏检查
-	if got := MaskEmail("admin@koraalab.com"); got != "ad***@koraalab.com" {
+	if got := MaskEmail("admin@example.com"); got != "ad***@example.com" {
 		t.Fatalf("unexpected mask: %q", got)
 	}
 }

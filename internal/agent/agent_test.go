@@ -163,7 +163,7 @@ func TestAgentAccountFilterSyncPrivacyAndReevaluation(t *testing.T) {
 	}
 	authLogContent := strings.Join([]string{
 		"I" + fmtGlog(tPersonalLogin) + "      10 server_oauth.go:385] applyAuthResult: email=secret_personal@gmail.com, authMethod=consumer, quotaProject=",
-		"I" + fmtGlog(tTeamLogin) + "      10 server_oauth.go:385] applyAuthResult: email=team_ultra@koraalab.com, authMethod=consumer, quotaProject=",
+		"I" + fmtGlog(tTeamLogin) + "      10 server_oauth.go:385] applyAuthResult: email=team_ultra@example.com, authMethod=consumer, quotaProject=",
 	}, "\n") + "\n"
 	authLogName := "acp-server-" + nowLocal.Format("20060102_150405") + "-9999.log"
 	if err := os.WriteFile(filepath.Join(logDir, authLogName), []byte(authLogContent), 0o644); err != nil {
@@ -212,8 +212,8 @@ func TestAgentAccountFilterSyncPrivacyAndReevaluation(t *testing.T) {
 		t.Fatalf("ScanOnce want 3 usage records, got %+v err=%v", sum, err)
 	}
 
-	// 服务端配置仅统计 team_ultra@koraalab.com（严格模式）
-	if _, err := srvStore.SaveAccountFilterSettings("team_ultra@koraalab.com", true); err != nil {
+	// 服务端配置仅统计 team_ultra@example.com（严格模式）
+	if _, err := srvStore.SaveAccountFilterSettings("team_ultra@example.com", true); err != nil {
 		t.Fatal(err)
 	}
 
@@ -280,7 +280,7 @@ func TestAgentAccountFilterSyncPrivacyAndReevaluation(t *testing.T) {
 	}
 
 	// 5. 服务端切换为宽松模式（strict=false），再次 SyncOnce：孤儿 step 1 应被放行上传，但 secret_personal step 2 仍被严格拦截！
-	if _, err := srvStore.SaveAccountFilterSettings("team_ultra@koraalab.com", false); err != nil {
+	if _, err := srvStore.SaveAccountFilterSettings("team_ultra@example.com", false); err != nil {
 		t.Fatal(err)
 	}
 	if err := ag.SyncOnce(); err != nil {

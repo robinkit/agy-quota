@@ -154,7 +154,7 @@ func FormatBoundAccounts(accounts []string) string {
 	return strings.Join(clean, ",")
 }
 
-// MaskEmail 将邮箱脱敏为如 ad***@koraalab.com 格式，避免在非必要场景暴露完整邮箱。
+// MaskEmail 将邮箱脱敏为如 ad***@example.com 格式，避免在非必要场景暴露完整邮箱。
 func MaskEmail(email string) string {
 	e := NormalizeEmail(email)
 	if e == "" {
