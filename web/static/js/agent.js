@@ -483,7 +483,7 @@ function renderTeamSection(res) {
     sub.textContent = '当前为纯本地模式';
     box.innerHTML = `
       <div class="card empty-state">
-        尚未上车。在上方填写服务端地址、拼车码与昵称并点击「一键上车」，即可在此同屏查看全队 4 人配额对比与 25% 均摊进度。
+        尚未上车。在上方填写服务端地址、拼车码与昵称并点击「一键上车」，即可在此同屏查看全队配额对比与动态均摊进度。
       </div>
     `;
     return;

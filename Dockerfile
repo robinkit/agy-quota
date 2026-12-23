@@ -6,7 +6,7 @@ COPY go.mod go.sum ./
 RUN go mod download
 
 COPY . .
-ARG VERSION=0.3.0
+ARG VERSION=0.3.1
 ARG COMMIT=docker
 RUN CGO_ENABLED=0 GOOS=linux go build -trimpath \
     -ldflags="-s -w -X github.com/agy-quota/agy-quota/internal/version.Version=${VERSION} -X github.com/agy-quota/agy-quota/internal/version.Commit=${COMMIT}" \

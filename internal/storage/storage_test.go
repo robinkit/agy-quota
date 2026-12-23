@@ -68,8 +68,11 @@ func TestServerStoreBootstrapZeroPlaintextAndMultiCarpoolIsolation(t *testing.T)
 	if boot.DefaultCarpool == nil || boot.DefaultCarpoolCode == "" {
 		t.Fatalf("expected default carpool and code, got %+v", boot)
 	}
-	if boot.DefaultCarpool.MaxSeats != 4 {
-		t.Fatalf("default carpool max_seats want 4, got %d", boot.DefaultCarpool.MaxSeats)
+	if boot.DefaultCarpool.MaxSeats != 0 {
+		t.Fatalf("default carpool max_seats want 0 (unlimited), got %d", boot.DefaultCarpool.MaxSeats)
+	}
+	if boot.DefaultCarpool.IsFull || boot.DefaultCarpool.RemainingSeats != -1 || boot.DefaultCarpool.EffectiveLocked {
+		t.Fatalf("default carpool should be unlimited and unlocked: %+v", boot.DefaultCarpool)
 	}
 
 	// 二次启动不应重新生成站长口令或重复建车队。
@@ -90,7 +93,7 @@ func TestServerStoreBootstrapZeroPlaintextAndMultiCarpoolIsolation(t *testing.T)
 		t.Fatalf("VerifyOwnerKey must reject invalid owner key")
 	}
 
-	// 4 人拼车占座测试 + 同名防抢占 + 第 5 人拒绝
+	// 不限人数拼车上车测试 + 同名防抢占 + 兼容旧库 max_seats=4 仍可 5 人、6 人顺利上车 + 手动锁车拦截
 	cpA := boot.DefaultCarpool
 	m1, tok1, err := store.JoinCarpool(cpA.ID, "老王")
 	if err != nil || m1.Role != RoleCaptain || !strings.HasPrefix(tok1, "agy_dev_") {
@@ -104,15 +107,37 @@ func TestServerStoreBootstrapZeroPlaintextAndMultiCarpoolIsolation(t *testing.T)
 		t.Fatalf("original device token must remain valid after duplicate join attempt")
 	}
 
-	for _, name := range []string{"Alice", "Bob", "Charlie"} {
+	// 模拟旧数据库遗留 max_seats=4 的车队，验证 5 人、6 人依旧可以无缝上车不触发满员自动锁车
+	if _, err := store.db.Exec(`UPDATE carpools SET max_seats=4 WHERE id=?`, cpA.ID); err != nil {
+		t.Fatalf("simulate legacy max_seats=4 failed: %v", err)
+	}
+	for _, name := range []string{"Alice", "Bob", "Charlie", "David", "Eve"} {
 		m, tok, jErr := store.JoinCarpool(cpA.ID, name)
 		if jErr != nil || m.Role != RoleMember || !strings.HasPrefix(tok, "agy_dev_") {
-			t.Fatalf("join %s failed: m=%+v err=%v", name, m, jErr)
+			t.Fatalf("join %s failed (unlimited seats expected): m=%+v err=%v", name, m, jErr)
 		}
 	}
-	// 第 5 人尝试上车应被满员自动锁车拒绝
-	if _, _, err := store.JoinCarpool(cpA.ID, "David"); !errors.Is(err, ErrCarpoolLockedOrFull) {
-		t.Fatalf("5th join want ErrCarpoolLockedOrFull, got %v", err)
+	refreshedA, err := store.GetCarpoolByID(cpA.ID)
+	if err != nil || refreshedA.UsedSeats != 6 || refreshedA.IsFull || refreshedA.RemainingSeats != -1 || refreshedA.EffectiveLocked {
+		t.Fatalf("legacy max_seats=4 carpool with 6 members should remain unlimited and unlocked: %+v err=%v", refreshedA, err)
+	}
+
+	// 仅当车主/站长显式手动锁车（locked=true）后，才拒绝第 7 人加入
+	if _, err := store.SetCarpoolLocked(cpA.ID, true); err != nil {
+		t.Fatalf("SetCarpoolLocked(true) failed: %v", err)
+	}
+	if _, _, err := store.JoinCarpool(cpA.ID, "Frank"); !errors.Is(err, ErrCarpoolLockedOrFull) {
+		t.Fatalf("join while manually locked want ErrCarpoolLockedOrFull, got %v", err)
+	}
+	// 手动解锁后第 7 人可重新顺利加入，且管理员后台新增第 8 人也不受人数上限阻拦
+	if _, err := store.SetCarpoolLocked(cpA.ID, false); err != nil {
+		t.Fatalf("SetCarpoolLocked(false) failed: %v", err)
+	}
+	if _, _, err := store.JoinCarpool(cpA.ID, "Frank"); err != nil {
+		t.Fatalf("join after manual unlock failed: %v", err)
+	}
+	if _, _, err := store.CreateMemberInCarpool(cpA.ID, "Grace", RoleMember, 1.0); err != nil {
+		t.Fatalf("CreateMemberInCarpool beyond legacy max_seats=4 failed: %v", err)
 	}
 
 	// 确认 SQLite 数据库文件中绝不存在任何明文凭据（站长口令、拼车码、设备 Token）。
@@ -127,10 +152,10 @@ func TestServerStoreBootstrapZeroPlaintextAndMultiCarpoolIsolation(t *testing.T)
 		}
 	}
 
-	// 创建车队 B 验证多车数据隔离
-	cpB, codeB, err := store.CreateCarpool("二号车队", 4)
-	if err != nil || cpB == nil || codeB == "" {
-		t.Fatalf("CreateCarpool B failed: %v", err)
+	// 创建车队 B 验证多车数据隔离（默认不限人数 max_seats=0）
+	cpB, codeB, err := store.CreateCarpool("二号车队", 0)
+	if err != nil || cpB == nil || codeB == "" || cpB.MaxSeats != 0 {
+		t.Fatalf("CreateCarpool B failed: cp=%+v err=%v", cpB, err)
 	}
 	mB1, _, err := store.JoinCarpool(cpB.ID, "老王") // 车队 B 可重名，互不冲突
 	if err != nil || mB1.Role != RoleCaptain {

@@ -20,8 +20,8 @@ var (
 	ErrNotFound = errors.New("目标记录不存在")
 	// ErrNicknameTaken 表示同车队内昵称已被占用，禁止覆盖已有成员设备 Token。
 	ErrNicknameTaken = errors.New("该昵称在车队中已被占用，如需换设备重绑请联系车主重置该成员设备 Token，或直接以队友身份只读进入看板")
-	// ErrCarpoolLockedOrFull 表示车队已满员或被手动锁车，拒绝新占座。
-	ErrCarpoolLockedOrFull = errors.New("该车队已满员并自动锁车，暂不接受新占座；已上车队友可直接以只读身份进入看板")
+	// ErrCarpoolLockedOrFull 表示车队已被车主或站长手动锁车，拒绝新成员加入。
+	ErrCarpoolLockedOrFull = errors.New("该车队已由车主手动锁车，暂不接受新成员加入；已上车队友可直接以只读身份进入看板")
 )
 
 const (
@@ -223,7 +223,7 @@ CREATE TABLE IF NOT EXISTS carpools (
 	name TEXT NOT NULL,
 	code_hash TEXT NOT NULL UNIQUE,
 	code_hint TEXT NOT NULL,
-	max_seats INTEGER NOT NULL DEFAULT 4,
+	max_seats INTEGER NOT NULL DEFAULT 0,
 	locked INTEGER NOT NULL DEFAULT 0,
 	bound_accounts TEXT NOT NULL DEFAULT '',
 	strict_account_match INTEGER NOT NULL DEFAULT 1,
@@ -363,7 +363,7 @@ func ensureTableColumn(db *sql.DB, table, column, colDef string) error {
 	return err
 }
 
-// EnsureBootstrap 初始化站长口令哈希（AGY_QUOTA_OWNER_KEY 或自动生成高熵口令）与默认 4 人车队。
+// EnsureBootstrap 初始化站长口令哈希（AGY_QUOTA_OWNER_KEY 或自动生成高熵口令）与默认拼车车队（不限人数）。
 func (s *ServerStore) EnsureBootstrap(envOwnerKey string) (*BootstrapResult, error) {
 	now := time.Now().UTC().Format(time.RFC3339)
 	res := &BootstrapResult{}
@@ -397,13 +397,13 @@ func (s *ServerStore) EnsureBootstrap(envOwnerKey string) (*BootstrapResult, err
 		}
 	}
 
-	// 2. 若尚无任何车队，自动创建默认 4 人拼车车队并生成高熵拼车码。
+	// 2. 若尚无任何车队，自动创建默认拼车车队（max_seats=0 表示不限人数）并生成高熵拼车码。
 	var cpCount int
 	if err := s.db.QueryRow(`SELECT COUNT(1) FROM carpools`).Scan(&cpCount); err != nil {
 		return nil, err
 	}
 	if cpCount == 0 {
-		cp, plainCode, err := s.CreateCarpool("默认拼车车队", 4)
+		cp, plainCode, err := s.CreateCarpool("默认拼车车队", 0)
 		if err != nil {
 			return nil, err
 		}
@@ -440,11 +440,8 @@ func (s *ServerStore) CreateCarpool(name string, maxSeats int) (*Carpool, string
 	if len([]rune(name)) > 40 {
 		return nil, "", errors.New("车队名称不能超过 40 个字符")
 	}
-	if maxSeats <= 0 {
-		maxSeats = 4
-	}
-	if maxSeats > 20 {
-		return nil, "", errors.New("单车最多支持 20 个座位")
+	if maxSeats < 0 {
+		maxSeats = 0
 	}
 
 	plainCode, codeHash, codeHint, err := GenerateCarpoolCode()
@@ -513,13 +510,9 @@ func (s *ServerStore) hydrateCarpool(cp *Carpool) error {
 		return err
 	}
 	cp.UsedSeats = used
-	rem := cp.MaxSeats - used
-	if rem < 0 {
-		rem = 0
-	}
-	cp.RemainingSeats = rem
-	cp.IsFull = used >= cp.MaxSeats
-	cp.EffectiveLocked = cp.Locked || cp.IsFull
+	cp.RemainingSeats = -1
+	cp.IsFull = false
+	cp.EffectiveLocked = cp.Locked
 	cp.BoundAccounts = scanner.ParseBoundAccounts(cp.BoundAccountsRaw)
 	cp.BoundAccountsRaw = scanner.FormatBoundAccounts(cp.BoundAccounts)
 	cp.BoundAccountsConfigured = len(cp.BoundAccounts) > 0
@@ -718,7 +711,7 @@ func (s *ServerStore) SaveCarpoolAccountFilter(carpoolID int64, boundAccountsRaw
 	}, nil
 }
 
-// UpdateCarpoolMeta 更新车队名称或座位数上限。
+// UpdateCarpoolMeta 更新车队名称或座位数配置（0 表示不限人数）。
 func (s *ServerStore) UpdateCarpoolMeta(carpoolID int64, name string, maxSeats int) (*Carpool, error) {
 	existing, err := s.GetCarpoolByID(carpoolID)
 	if err != nil {
@@ -734,11 +727,8 @@ func (s *ServerStore) UpdateCarpoolMeta(carpoolID int64, name string, maxSeats i
 	if len([]rune(name)) > 40 {
 		return nil, errors.New("车队名称不能超过 40 个字符")
 	}
-	if maxSeats <= 0 {
-		maxSeats = existing.MaxSeats
-	}
-	if maxSeats > 20 {
-		return nil, errors.New("单车最多支持 20 个座位")
+	if maxSeats < 0 {
+		maxSeats = 0
 	}
 	now := time.Now().UTC().Format(time.RFC3339)
 	if _, err := s.db.Exec(`UPDATE carpools SET name=?, max_seats=?, updated_at=? WHERE id=?`, name, maxSeats, now, carpoolID); err != nil {
@@ -862,7 +852,7 @@ func (s *ServerStore) scanSingleMember(query string, args ...any) (*Member, erro
 	return &m, nil
 }
 
-// JoinCarpool 在事务内校验防抢号（同名 409）与防超员/锁车（403），为新队友分配座位与独立 device_token。
+// JoinCarpool 在事务内校验防抢号（同名 409）与手动锁车（403），为新队友分配独立 device_token（不限人数）。
 // 首位上车的成员自动成为车主（captain），其余为乘客（member）。
 func (s *ServerStore) JoinCarpool(carpoolID int64, name string) (*Member, string, error) {
 	name = strings.TrimSpace(name)
@@ -889,8 +879,8 @@ func (s *ServerStore) JoinCarpool(carpoolID int64, name string) (*Member, string
 		}
 	}()
 
-	var maxSeats, locked int
-	if err = tx.QueryRow(`SELECT max_seats, locked FROM carpools WHERE id=?`, carpoolID).Scan(&maxSeats, &locked); err != nil {
+	var locked int
+	if err = tx.QueryRow(`SELECT locked FROM carpools WHERE id=?`, carpoolID).Scan(&locked); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil, "", ErrNotFound
 		}
@@ -907,12 +897,8 @@ func (s *ServerStore) JoinCarpool(carpoolID int64, name string) (*Member, string
 		return nil, "", err
 	}
 
-	// 2. 校验手动锁车与满员自动锁车。
-	var enabledSeats int
-	if err = tx.QueryRow(`SELECT COUNT(1) FROM members WHERE carpool_id=? AND enabled=1`, carpoolID).Scan(&enabledSeats); err != nil {
-		return nil, "", err
-	}
-	if locked == 1 || enabledSeats >= maxSeats {
+	// 2. 仅校验手动锁车（取消人数上限与满员自动锁车，保留手动锁车安全兜底）。
+	if locked == 1 {
 		err = ErrCarpoolLockedOrFull
 		return nil, "", err
 	}
@@ -978,8 +964,8 @@ func (s *ServerStore) CreateMemberInCarpool(carpoolID int64, name, role string, 
 		}
 	}()
 
-	var maxSeats int
-	if err = tx.QueryRow(`SELECT max_seats FROM carpools WHERE id=?`, carpoolID).Scan(&maxSeats); err != nil {
+	var existingID int64
+	if err = tx.QueryRow(`SELECT id FROM carpools WHERE id=?`, carpoolID).Scan(&existingID); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil, "", ErrNotFound
 		}
@@ -991,14 +977,6 @@ func (s *ServerStore) CreateMemberInCarpool(carpoolID int64, name, role string, 
 	}
 	if dupCount > 0 {
 		err = ErrNicknameTaken
-		return nil, "", err
-	}
-	var enabledSeats int
-	if err = tx.QueryRow(`SELECT COUNT(1) FROM members WHERE carpool_id=? AND enabled=1`, carpoolID).Scan(&enabledSeats); err != nil {
-		return nil, "", err
-	}
-	if enabledSeats >= maxSeats {
-		err = fmt.Errorf("当前车队已满 %d 个座位，请先移出成员或调整座位数上限", maxSeats)
 		return nil, "", err
 	}
 

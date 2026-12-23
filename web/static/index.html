@@ -15,7 +15,7 @@
         <div class="brand-mark">AQ</div>
         <div>
           <div class="brand-title">AGY 拼车额度监控</div>
-          <div class="brand-sub">Ultra 20x 四人透明记账 · 输入拼车码一键上车</div>
+          <div class="brand-sub">Ultra 20x 自由拼车透明记账 · 输入拼车码一键上车</div>
         </div>
       </div>
 
@@ -35,25 +35,25 @@
         <div class="peek-head">
           <div>
             <div class="peek-name" id="peek-carpool-name">默认拼车车队</div>
-            <div class="card-subtitle" id="peek-seat-summary">已占 0 / 4 座</div>
+            <div class="card-subtitle" id="peek-seat-summary">当前 0 人在车 · 不限人数</div>
           </div>
           <span id="peek-lock-badge" class="badge badge-ok">可上车</span>
         </div>
 
         <div id="peek-seats-list" class="seat-pills"></div>
 
-        <!-- 情况 A：仍有空位且未锁车，可输入昵称首次上车占座 -->
+        <!-- 情况 A：未手动锁车，可输入昵称首次上车（不限人数） -->
         <form id="join-form" class="peek-join-box">
           <div class="field" style="margin-bottom:10px">
-            <label for="join-nickname">首次上车 · 输入我的昵称（占 1 个座位）</label>
+            <label for="join-nickname">首次上车 · 输入我的昵称（不限人数，随时加入）</label>
             <input id="join-nickname" class="input" type="text" maxlength="32" placeholder="如：老王 / Alice" autocomplete="off" required />
           </div>
           <button id="join-submit" class="btn btn-primary btn-block" type="submit">加入车队并进入</button>
         </form>
 
-        <!-- 满员或已锁车说明 -->
+        <!-- 手动锁车说明 -->
         <div id="peek-locked-note" class="banner banner-warn hidden" style="margin:10px 0 0;">
-          <span>当前车队已满员或已锁车，暂不接受新占座；已上车队友请点击下方只读进入看板。</span>
+          <span>车主已手动锁车，暂不接受新成员加入；已上车队友请点击下方只读进入看板。</span>
         </div>
 
         <!-- 情况 B：已上车队友换设备/手机只读进入看板 -->
@@ -94,7 +94,7 @@
               <span class="brand-title" id="topbar-carpool-name">AGY 拼车额度监控</span>
               <span class="badge badge-gemini" id="topbar-role-badge">成员</span>
             </div>
-            <div class="brand-sub" id="topbar-user-info">Ultra 20x · 4 人拼车透明账本</div>
+            <div class="brand-sub" id="topbar-user-info">Ultra 20x · 自由拼车透明账本</div>
           </div>
         </div>
         <div class="topbar-actions">
@@ -112,7 +112,7 @@
       <section id="welcome-token-banner" class="card welcome-token-card hidden">
         <div class="welcome-token-head">
           <div>
-            <strong id="welcome-token-title">上车成功！已为你分配 1 个座位</strong>
+            <strong id="welcome-token-title">上车成功！欢迎加入车队</strong>
             <div class="card-subtitle">复制下方设备 Token 粘贴到本机采集器，或直接在本机采集器「高级」入口粘贴即可同步上报（仅展示一次）。</div>
           </div>
           <div style="display:flex;gap:8px;flex-wrap:wrap">
@@ -129,7 +129,7 @@
           <span class="badge badge-warn">必做引导 · 尚未绑定拼车账号</span>
           <h2 class="unbound-hero-title">尚未绑定拼车 Google 邮箱</h2>
           <p class="unbound-hero-desc">
-            请绑定 4 人共用的 Google One Ultra 账号邮箱，所有队友的客户端将自动仅统计该账号用量并跳过个人账号，彻底杜绝私人号误算。
+            请绑定车队共用的 Google One Ultra 账号邮箱，所有队友的客户端将自动仅统计该账号用量并跳过个人账号，彻底杜绝私人号误算。
           </p>
         </div>
 
@@ -181,9 +181,9 @@
       <!-- 顶部 20x 总池与双池概览卡片 -->
       <section class="summary-grid" id="summary-grid"></section>
 
-      <!-- 4 位成员配额进度卡片 -->
+      <!-- 成员配额进度卡片 -->
       <div class="section-head">
-        <h2 class="section-title">成员配额进度（每人 5x 均摊对比）</h2>
+        <h2 class="section-title">成员配额进度（按在车人数动态均摊）</h2>
         <span class="card-subtitle" id="window-range-label"></span>
       </div>
       <section class="members-grid" id="members-grid"></section>
@@ -331,20 +331,15 @@
             <form id="create-carpool-form" class="card" style="box-shadow:none;background:var(--surface-subtle);margin-bottom:14px;">
               <div class="card-header" style="margin-bottom:10px">
                 <h4 style="margin:0;font-size:15px">站长专属 · 创建新车队</h4>
-                <span class="badge badge-gemini">多车完全隔离</span>
+                <span class="badge badge-gemini">不限人数 · 多车完全隔离</span>
               </div>
-              <div class="form-grid-2">
-                <div class="field" style="margin-bottom:0">
-                  <label for="new-carpool-name">新车队名称</label>
+              <div class="field" style="margin-bottom:0">
+                <label for="new-carpool-name">新车队名称</label>
+                <div class="input-row">
                   <input id="new-carpool-name" class="input" type="text" maxlength="40" placeholder="如：二号车队 / 工作室车队" required />
+                  <button class="btn btn-primary" type="submit">创建并生成拼车码</button>
                 </div>
-                <div class="field" style="margin-bottom:0">
-                  <label for="new-carpool-seats">最大座位数（默认 4 人）</label>
-                  <div class="input-row">
-                    <input id="new-carpool-seats" class="input" type="number" min="1" max="20" value="4" required />
-                    <button class="btn btn-primary" type="submit">创建并生成拼车码</button>
-                  </div>
-                </div>
+                <div class="hint">不限人数自由拼车，按在车人数动态均摊；车主可按需手动锁车。</div>
               </div>
             </form>
 
@@ -354,7 +349,7 @@
                   <tr>
                     <th>车队名称</th>
                     <th>拼车码尾号</th>
-                    <th>座位</th>
+                    <th>在车人数</th>
                     <th>邮箱绑定</th>
                     <th>状态</th>
                     <th class="text-right">操作</th>
@@ -495,7 +490,7 @@
 
         <!-- Tab 5: 池子容量设置 -->
         <div id="tab-pools" class="hidden">
-          <p class="card-subtitle" style="margin:0 0 12px">可在此手动设定当前车队两个 20x 配额池的 5 小时短窗与 7 天周容量基准（等值美元），成员的 5x 个人上限按权重自动折算。</p>
+          <p class="card-subtitle" style="margin:0 0 12px">可在此手动设定当前车队两个 20x 配额池的 5 小时短窗与 7 天周容量基准（等值美元），成员个人上限按在车权重自动动态折算。</p>
           <div class="form-grid-2">
             <form id="pool-form-gemini" class="card" style="box-shadow:none;background:var(--surface-subtle);">
               <h4 style="margin:0 0 12px">Gemini 池（20x 总容量）</h4>

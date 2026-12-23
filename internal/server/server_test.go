@@ -17,7 +17,7 @@ import (
 	"github.com/agy-quota/agy-quota/internal/storage"
 )
 
-func TestCarpoolBoardingFourSeatsLockAndReadOnlyEnter(t *testing.T) {
+func TestCarpoolBoardingUnlimitedSeatsManualLockAndReadOnlyEnter(t *testing.T) {
 	store, err := storage.OpenServerStore(filepath.Join(t.TempDir(), "srv.db"))
 	if err != nil {
 		t.Fatal(err)
@@ -49,12 +49,14 @@ func TestCarpoolBoardingFourSeatsLockAndReadOnlyEnter(t *testing.T) {
 			MaxSeats       int                  `json:"max_seats"`
 			UsedSeats      int                  `json:"used_seats"`
 			RemainingSeats int                  `json:"remaining_seats"`
+			SeatsRemaining int                  `json:"seats_remaining"`
+			IsFull         bool                 `json:"is_full"`
 			CanJoin        bool                 `json:"can_join"`
 			Seats          []storage.PublicSeat `json:"seats"`
 		} `json:"carpool"`
 	}
 	_ = json.NewDecoder(peekResp.Body).Decode(&peekBody)
-	if peekBody.Carpool.MaxSeats != 4 || peekBody.Carpool.RemainingSeats != 4 || !peekBody.Carpool.CanJoin {
+	if peekBody.Carpool.MaxSeats != 0 || peekBody.Carpool.RemainingSeats != -1 || peekBody.Carpool.SeatsRemaining != -1 || peekBody.Carpool.IsFull || !peekBody.Carpool.CanJoin {
 		t.Fatalf("unexpected peek body: %+v", peekBody.Carpool)
 	}
 
@@ -99,10 +101,10 @@ func TestCarpoolBoardingFourSeatsLockAndReadOnlyEnter(t *testing.T) {
 		t.Fatalf("original device token must stay valid after 409 attempt, got %d", checkCfg.StatusCode)
 	}
 
-	// 4. 再加入 3 名队友凑齐 4 人
+	// 4. 再加入 4 名队友共 5 人（突破旧 4 人上限，全部顺利上车）
 	memberTokens := map[string]string{"车主老王": j1Body.DeviceToken}
 	memberIDs := map[string]int64{"车主老王": j1Body.Member.ID}
-	for _, name := range []string{"张三", "李四", "王五"} {
+	for _, name := range []string{"张三", "李四", "王五", "赵六"} {
 		resp := mustJSONReq(t, http.MethodPost, ts.URL+"/api/carpool/join", "", map[string]any{
 			"code":   code,
 			"name":   name,
@@ -120,17 +122,70 @@ func TestCarpoolBoardingFourSeatsLockAndReadOnlyEnter(t *testing.T) {
 		memberIDs[name] = out.Member.ID
 	}
 
-	// 5. 满 4 人自动锁车 -> 第 5 人尝试占座一律 403 Forbidden
-	fifthResp := mustJSONReq(t, http.MethodPost, ts.URL+"/api/carpool/join", "", map[string]any{
-		"code":   code,
-		"name":   "第五人",
-		"client": "agent",
-	})
-	if fifthResp.StatusCode != http.StatusForbidden {
-		t.Fatalf("5th person join on full carpool want 403, got %d", fifthResp.StatusCode)
+	// 5. 5 人在车时 peek 仍显示 is_full=false, can_join=true, remaining_seats=-1；第 6 人同样顺利上车
+	peek5 := mustJSONReq(t, http.MethodPost, ts.URL+"/api/carpool/peek", "", map[string]any{"code": code})
+	var p5Body struct {
+		Carpool struct {
+			UsedSeats      int  `json:"used_seats"`
+			RemainingSeats int  `json:"remaining_seats"`
+			IsFull         bool `json:"is_full"`
+			CanJoin        bool `json:"can_join"`
+		} `json:"carpool"`
+	}
+	_ = json.NewDecoder(peek5.Body).Decode(&p5Body)
+	if p5Body.Carpool.UsedSeats != 5 || p5Body.Carpool.RemainingSeats != -1 || p5Body.Carpool.IsFull || !p5Body.Carpool.CanJoin {
+		t.Fatalf("5-member carpool should remain unlimited & joinable: %+v", p5Body.Carpool)
 	}
 
-	// 6. 满员状态下，老队友换手机只读进入看板 -> 200 OK，不占新座
+	// 验证 5 人动态平分占比均为 20.0%
+	dash5 := fetchDashboardWithCookie(t, ts.URL+"/api/dashboard?window=7d&pool=all", captainCookie)
+	if len(dash5.Members) != 5 {
+		t.Fatalf("5-member dashboard want 5 members, got %d", len(dash5.Members))
+	}
+	for _, mc := range dash5.Members {
+		if math.Abs(mc.SharePct-20.0) > 1e-6 {
+			t.Fatalf("5-member carpool: member %s share_pct want 20.0, got %v", mc.Name, mc.SharePct)
+		}
+	}
+
+	// 第 6 人继续顺利上车
+	sixthResp := mustJSONReq(t, http.MethodPost, ts.URL+"/api/carpool/join", "", map[string]any{
+		"code":   code,
+		"name":   "第六人",
+		"client": "agent",
+	})
+	if sixthResp.StatusCode != http.StatusCreated {
+		t.Fatalf("6th person join on unlimited carpool want 201, got %d", sixthResp.StatusCode)
+	}
+
+	// 车主显式手动锁车 -> 第 7 人尝试加入返回 403 Forbidden，peek 返回 can_join=false 且 is_full=false
+	lockResp := mustCookieReq(t, http.MethodPost, ts.URL+"/api/carpool/lock", captainCookie, ts.URL, "agy-quota", map[string]any{"locked": true})
+	if lockResp.StatusCode != http.StatusOK {
+		t.Fatalf("captain manual lock want 200, got %d", lockResp.StatusCode)
+	}
+	peekLocked := mustJSONReq(t, http.MethodPost, ts.URL+"/api/carpool/peek", "", map[string]any{"code": code})
+	var pLockedBody struct {
+		Carpool struct {
+			UsedSeats int  `json:"used_seats"`
+			Locked    bool `json:"locked"`
+			IsFull    bool `json:"is_full"`
+			CanJoin   bool `json:"can_join"`
+		} `json:"carpool"`
+	}
+	_ = json.NewDecoder(peekLocked.Body).Decode(&pLockedBody)
+	if pLockedBody.Carpool.UsedSeats != 6 || !pLockedBody.Carpool.Locked || pLockedBody.Carpool.IsFull || pLockedBody.Carpool.CanJoin {
+		t.Fatalf("manually locked carpool peek mismatch: %+v", pLockedBody.Carpool)
+	}
+	seventhResp := mustJSONReq(t, http.MethodPost, ts.URL+"/api/carpool/join", "", map[string]any{
+		"code":   code,
+		"name":   "第七人",
+		"client": "agent",
+	})
+	if seventhResp.StatusCode != http.StatusForbidden {
+		t.Fatalf("7th person join on manually locked carpool want 403, got %d", seventhResp.StatusCode)
+	}
+
+	// 6. 手动锁车状态下，老队友换手机只读进入看板 -> 200 OK，不占新名额
 	enterResp := mustJSONReq(t, http.MethodPost, ts.URL+"/api/carpool/enter", "", map[string]any{"code": code})
 	if enterResp.StatusCode != http.StatusOK {
 		t.Fatalf("readonly enter want 200, got %d", enterResp.StatusCode)
@@ -189,17 +244,17 @@ func TestCarpoolBoardingFourSeatsLockAndReadOnlyEnter(t *testing.T) {
 		t.Fatalf("ingest 李四 failed: %d", ingestLi.StatusCode)
 	}
 
-	// 只读队友可正常拉取看板且看到 4 名成员（无第 5 座）
+	// 只读队友可正常拉取看板且看到 6 名成员（动态均摊每人 16.67%）
 	dashViewer := fetchDashboardWithCookie(t, ts.URL+"/api/dashboard?window=7d&pool=all", viewerCookie)
-	if len(dashViewer.Members) != 4 {
-		t.Fatalf("viewer dashboard want 4 members, got %d", len(dashViewer.Members))
+	if len(dashViewer.Members) != 6 {
+		t.Fatalf("viewer dashboard want 6 members, got %d", len(dashViewer.Members))
 	}
 	if math.Abs(dashViewer.Team.TotalCostUSD-40.0) > 1e-6 {
 		t.Fatalf("7d total cost want $40, got %v", dashViewer.Team.TotalCostUSD)
 	}
 	for _, mc := range dashViewer.Members {
-		if math.Abs(mc.SharePct-25.0) > 1e-6 {
-			t.Fatalf("member %s share_pct want 25.0, got %v", mc.Name, mc.SharePct)
+		if math.Abs(mc.SharePct-16.67) > 1e-6 {
+			t.Fatalf("6-member carpool: member %s share_pct want 16.67, got %v", mc.Name, mc.SharePct)
 		}
 	}
 
@@ -311,8 +366,7 @@ func TestMultiCarpoolStrictIsolation(t *testing.T) {
 	}
 
 	createB := mustCookieReq(t, http.MethodPost, ts.URL+"/api/owner/carpools", ownerCookie, ts.URL, "agy-quota", map[string]any{
-		"name":      "B 车队",
-		"max_seats": 4,
+		"name": "B 车队",
 	})
 	if createB.StatusCode != http.StatusCreated {
 		t.Fatalf("owner create carpool B want 201, got %d", createB.StatusCode)

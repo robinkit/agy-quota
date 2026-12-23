@@ -32,7 +32,7 @@ type updateAdminSettingsRequest struct {
 	BoundAccounts      any    `json:"bound_accounts"`
 	StrictAccountMatch *bool  `json:"strict_account_match"`
 	Name               string `json:"name,omitempty"`
-	MaxSeats           int    `json:"max_seats,omitempty"`
+	MaxSeats           *int   `json:"max_seats,omitempty"`
 	Locked             *bool  `json:"locked,omitempty"`
 }
 
@@ -43,8 +43,14 @@ func (s *Server) handleAdminUpdateSettings(w http.ResponseWriter, r *http.Reques
 		return
 	}
 
-	if strings.TrimSpace(req.Name) != "" || req.MaxSeats > 0 {
-		if _, err := s.store.UpdateCarpoolMeta(auth.CarpoolID, req.Name, req.MaxSeats); err != nil {
+	if strings.TrimSpace(req.Name) != "" || req.MaxSeats != nil {
+		maxSeats := 0
+		if req.MaxSeats != nil {
+			maxSeats = *req.MaxSeats
+		} else if auth.Carpool != nil {
+			maxSeats = auth.Carpool.MaxSeats
+		}
+		if _, err := s.store.UpdateCarpoolMeta(auth.CarpoolID, req.Name, maxSeats); err != nil {
 			writeError(w, http.StatusBadRequest, err.Error())
 			return
 		}

@@ -95,7 +95,7 @@ func runServe(args []string) {
 			if boot.DefaultCarpool != nil {
 				cpName = boot.DefaultCarpool.Name
 			}
-			fmt.Printf("  默认 4 人车队「%s」拼车码（仅此一次打印，发给同车队友即可上车）:\n\n    %s\n\n", cpName, boot.DefaultCarpoolCode)
+			fmt.Printf("  默认拼车车队「%s」拼车码（不限人数，仅此一次打印，发给同车队友即可上车）:\n\n    %s\n\n", cpName, boot.DefaultCarpoolCode)
 		}
 		fmt.Println("  提示：首位用拼车码上车的成员自动成为车主；站长可凭站长口令创建新车队或管理所有车队。")
 		fmt.Println("==================================================================")

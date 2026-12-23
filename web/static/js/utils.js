@@ -117,7 +117,7 @@ export function renderHeartbeatBadge(status, lastAt) {
 
 export function renderQuotaStatusBadge(status, pct) {
   if (status === 'over') {
-    return `<span class="badge badge-danger num">已超 5x (${fmtPct(pct)})</span>`;
+    return `<span class="badge badge-danger num">已超均摊 (${fmtPct(pct)})</span>`;
   }
   if (status === 'warn') {
     return `<span class="badge badge-warn num">接近上限 (${fmtPct(pct)})</span>`;
@@ -180,7 +180,7 @@ export function renderMemberCardHTML(m) {
             ${renderAccountMatchBadge(m)}
           </div>
           <div class="card-subtitle" style="margin-top:4px">
-            均摊基准 ${fmtPct(m.share_pct)}（5x 参考）${m.agent_os ? ' · ' + escapeHTML(m.agent_os) : ''}${Number(m.filtered_count || 0) > 0 ? ` · 已跳过 ${Number(m.filtered_count)} 笔非拼车调用` : ''}
+            均摊基准 ${fmtPct(m.share_pct)}${m.agent_os ? ' · ' + escapeHTML(m.agent_os) : ''}${Number(m.filtered_count || 0) > 0 ? ` · 已跳过 ${Number(m.filtered_count)} 笔非拼车调用` : ''}
           </div>
         </div>
         <div class="member-cost-box">
@@ -191,7 +191,7 @@ export function renderMemberCardHTML(m) {
 
       <div class="progress-wrap" style="margin-top:2px">
         <div class="progress-meta">
-          <span>距离 5x 上限进度</span>
+          <span>距离个人均摊上限进度</span>
           ${renderQuotaStatusBadge(m.quota_status, m.quota_usage_pct)}
         </div>
         <div class="progress-track">

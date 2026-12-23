@@ -93,7 +93,7 @@ function showDashboardView() {
     : state.member
       ? `当前成员：${state.member.name}（${roleLabel(state.role)}）`
       : '队友只读视角（不占座）';
-  document.getElementById('topbar-user-info').textContent = `${who} · Ultra 20x 四人拼车账本`;
+  document.getElementById('topbar-user-info').textContent = `${who} · Ultra 20x 自由拼车账本`;
 
   renderOwnerCarpoolSwitcher();
   renderWelcomeTokenBanner();
@@ -108,7 +108,7 @@ function renderOwnerCarpoolSwitcher() {
   sel.classList.remove('hidden');
   sel.innerHTML = state.carpools.map((cp) => `
     <option value="${cp.id}" ${state.carpool && cp.id === state.carpool.id ? 'selected' : ''}>
-      ${escapeHTML(cp.name)}（${cp.used_seats}/${cp.max_seats}座）
+      ${escapeHTML(cp.name)}（当前 ${cp.used_seats} 人）
     </option>
   `).join('');
 }
@@ -409,7 +409,7 @@ function bindEvents() {
       });
       state.carpool = res.carpool;
       renderCarpoolMgmtTab();
-      showToast(res.carpool.locked ? '已手动锁车，暂停新成员占座' : '已解除手动锁车');
+      showToast(res.carpool.locked ? '已手动锁车，暂停新成员加入' : '已解除手动锁车，恢复自由上车');
       if (state.isOwner) await loadOwnerCarpools();
       await loadDashboard();
     } catch (err) {
@@ -431,15 +431,14 @@ function bindEvents() {
     }
   });
 
-  // 站长创建新车队
+  // 站长创建新车队（默认不限人数）
   document.getElementById('create-carpool-form').addEventListener('submit', async (e) => {
     e.preventDefault();
     try {
       const name = document.getElementById('new-carpool-name').value.trim();
-      const maxSeats = Number(document.getElementById('new-carpool-seats').value || 4);
       const res = await apiFetch('/api/owner/carpools', {
         method: 'POST',
-        body: JSON.stringify({ name, max_seats: maxSeats }),
+        body: JSON.stringify({ name, max_seats: 0 }),
       });
       document.getElementById('new-carpool-name').value = '';
       revealOneTimeToken(`新车队「${res.carpool.name}」的拼车码（仅展示一次，请发给队友）`, res.carpool_code);
@@ -539,18 +538,15 @@ function renderPeekResult(cp) {
 
   document.getElementById('peek-carpool-name').textContent = cp.name;
   document.getElementById('peek-seat-summary').textContent =
-    `已占 ${cp.used_seats} / ${cp.max_seats} 座 · 剩余 ${cp.remaining_seats} 个空位（${cp.code_hint}）`;
+    `当前 ${cp.used_seats} 人在车 · 不限人数（${cp.code_hint}）`;
 
   const lockBadge = document.getElementById('peek-lock-badge');
   if (cp.can_join) {
     lockBadge.className = 'badge badge-ok';
-    lockBadge.textContent = `还有 ${cp.remaining_seats} 个空位`;
-  } else if (cp.is_full) {
-    lockBadge.className = 'badge badge-warn';
-    lockBadge.textContent = '已满员锁车';
+    lockBadge.textContent = '可自由上车';
   } else {
     lockBadge.className = 'badge badge-warn';
-    lockBadge.textContent = '已手动锁车';
+    lockBadge.textContent = '车主已手动锁车';
   }
 
   const seatsBox = document.getElementById('peek-seats-list');
@@ -738,14 +734,14 @@ function renderDashboard(data) {
     </article>
   `;
 
-  const maxSeats = data.carpool?.max_seats || 4;
+  const lockSuffix = data.carpool?.locked ? ' · 车主已手动锁车' : ' · 不限人数';
   document.getElementById('window-range-label').textContent =
-    `${fmtTimeShort(data.window_start)} 至 ${fmtTimeShort(data.window_end)} · 已上车 ${team.enabled_members} / ${maxSeats} 人`;
+    `${fmtTimeShort(data.window_start)} 至 ${fmtTimeShort(data.window_end)} · 当前 ${team.enabled_members} 人在车${lockSuffix}`;
 
   // 成员卡片
   const membersGrid = document.getElementById('members-grid');
   if (!members || members.length === 0) {
-    membersGrid.innerHTML = '<div class="card empty-state" style="grid-column:1/-1">车队尚无成员上车，将拼车码发给队友即可一键占座。</div>';
+    membersGrid.innerHTML = '<div class="card empty-state" style="grid-column:1/-1">车队尚无成员上车，将拼车码发给队友即可一键加入。</div>';
   } else {
     membersGrid.innerHTML = members.map(renderMemberCardHTML).join('');
   }
@@ -921,18 +917,14 @@ function renderCarpoolMgmtTab() {
   if (!cp) return;
   document.getElementById('mgmt-carpool-name').textContent = cp.name;
   document.getElementById('mgmt-carpool-meta').textContent =
-    `拼车码尾号：${cp.code_hint} · 已占 ${cp.used_seats} / ${cp.max_seats} 座`;
+    `拼车码尾号：${cp.code_hint} · 当前 ${cp.used_seats} 人在车 · 不限人数`;
 
   const lockBadge = document.getElementById('mgmt-carpool-lock-badge');
   const toggleBtn = document.getElementById('btn-toggle-lock');
   if (cp.locked) {
     lockBadge.className = 'badge badge-warn';
-    lockBadge.textContent = '已手动锁车';
+    lockBadge.textContent = '车主已手动锁车';
     toggleBtn.textContent = '解除手动锁车';
-  } else if (cp.is_full) {
-    lockBadge.className = 'badge badge-warn';
-    lockBadge.textContent = '满员自动锁车';
-    toggleBtn.textContent = '手动锁车';
   } else {
     lockBadge.className = 'badge badge-ok';
     lockBadge.textContent = '开放上车中';
@@ -952,9 +944,7 @@ async function loadOwnerCarpools() {
       const isActive = state.carpool && cp.id === state.carpool.id;
       const statusBadge = cp.locked
         ? '<span class="badge badge-warn">手动锁车</span>'
-        : cp.is_full
-          ? '<span class="badge badge-warn">满员锁车</span>'
-          : '<span class="badge badge-ok">可上车</span>';
+        : '<span class="badge badge-ok">开放上车</span>';
       const emailBadge = cp.bound_accounts_configured
         ? '<span class="badge badge-ok">已绑定</span>'
         : '<span class="badge badge-warn">未绑定</span>';
@@ -962,7 +952,7 @@ async function loadOwnerCarpools() {
         <tr>
           <td><strong>${escapeHTML(cp.name)}</strong> ${isActive ? '<span class="badge badge-gemini">当前</span>' : ''}</td>
           <td><code>${escapeHTML(cp.code_hint)}</code></td>
-          <td class="num">${cp.used_seats} / ${cp.max_seats}</td>
+          <td class="num">${cp.used_seats} 人</td>
           <td>${emailBadge}</td>
           <td>${statusBadge}</td>
           <td class="text-right" style="white-space:nowrap">
@@ -1071,7 +1061,7 @@ async function loadAdminMembers() {
           const r = await apiFetch(`/api/admin/members/${m.id}/reset-token`, { method: 'POST', body: '{}' });
           revealOneTimeToken(`「${r.member.name}」的新设备 Token（仅展示一次，旧 Token 已失效）`, r.device_token || r.token);
         } else if (btn.dataset.act === 'delete-member') {
-          if (!confirm(`确认将成员「${m.name}」移出车队？其座位将释放。`)) return;
+          if (!confirm(`确认将成员「${m.name}」移出车队？`)) return;
           await apiFetch(`/api/admin/members/${m.id}`, { method: 'DELETE' });
           showToast(`已移出成员 ${m.name}`);
         }

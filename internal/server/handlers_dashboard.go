@@ -193,7 +193,7 @@ func (s *Server) handleDashboard(w http.ResponseWriter, r *http.Request, auth *A
 		return
 	}
 
-	// 计算启用成员总权重（默认 4 人均摊各 25% / 5x）。
+	// 计算启用成员总权重（按当前在车所有启用成员动态均摊，如 2 人各 50%、4 人各 25%、5 人各 20%）。
 	var totalWeight float64
 	enabledCount := 0
 	memberByID := make(map[int64]storage.Member, len(members))

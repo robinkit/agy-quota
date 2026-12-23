@@ -71,9 +71,10 @@ func (s *Server) handleCarpoolPeek(w http.ResponseWriter, r *http.Request) {
 			"max_seats":       cp.MaxSeats,
 			"used_seats":      cp.UsedSeats,
 			"remaining_seats": cp.RemainingSeats,
+			"seats_remaining": cp.RemainingSeats,
 			"locked":          cp.Locked,
-			"is_full":         cp.IsFull,
-			"can_join":        !cp.EffectiveLocked,
+			"is_full":         false,
+			"can_join":        !cp.Locked,
 			"seats":           seats,
 		},
 	})
