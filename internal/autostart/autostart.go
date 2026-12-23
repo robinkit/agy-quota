@@ -13,15 +13,11 @@ type Options struct {
 	ExecutablePath string
 	ConfigPath     string
 	DBPath         string
-	ListenAddr     string
 }
 
-// BuildAgentArgs 生成开机自启执行的 agent 子命令参数。
+// BuildAgentArgs 生成开机自启执行的 agent 子命令参数（纯后台模式，无本地监听端口）。
 func BuildAgentArgs(opts Options) []string {
 	args := []string{"agent"}
-	if opts.ListenAddr != "" {
-		args = append(args, "--listen", opts.ListenAddr)
-	}
 	if opts.ConfigPath != "" {
 		args = append(args, "--config", opts.ConfigPath)
 	}

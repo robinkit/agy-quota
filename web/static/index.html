@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>AGY 拼车额度监控</title>
   <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%232563eb'/%3E%3Ctext x='16' y='21' text-anchor='middle' font-family='sans-serif' font-weight='700' font-size='14' fill='white'%3EAQ%3C/text%3E%3C/svg%3E" />
-  <link rel="stylesheet" href="/static/css/style.css?v=0.4.1" />
+  <link rel="stylesheet" href="/static/css/style.css?v=0.5.0" />
 </head>
 <body>
   <!-- 首屏加载兜底：脚本尚未执行或加载失败时避免双 hidden 白屏 -->
@@ -99,7 +99,7 @@
           <span class="badge badge-warn">第一步 · 绑定你的家庭组 Google 邮箱</span>
           <h2 class="unbound-hero-title">输入你的 Google 邮箱，一键认领身份</h2>
           <p class="unbound-hero-desc">
-            每位家庭组成员使用各自独立的 Google 邮箱：绑定后，本机客户端只需填相同拼车码和你的邮箱，即可自动仅统计该邮箱的 AGY 用量，并把多台电脑的数据自动合并到你的名下（老成员填同一个邮箱直接回到自己的视角，不会重复建人）。
+            每位家庭组成员使用各自独立的 Google 邮箱：绑定后，在配置文件 <code>agy-quota.json</code> 填入 3 个参数（域名、拼车码、你的邮箱）即可后台自动同步该邮箱的 AGY 用量，并把多台电脑的数据自动合并到你的名下（老成员填同一个邮箱直接回到自己的视角，不会重复建人）。
           </p>
         </div>
 
@@ -132,7 +132,7 @@
           <strong id="identity-member-name">-</strong>
           <span id="identity-member-email" class="account-email-code">-</span>
           <span id="identity-device-badge" class="badge badge-neutral">1 台设备</span>
-          <span class="identity-sync-tip">本机客户端填相同拼车码和你的邮箱即可同步（支持多台电脑自动合并）</span>
+          <span class="identity-sync-tip">在配置文件 agy-quota.json 填入 3 个参数（域名、拼车码、邮箱）即可后台自动同步（支持多台电脑自动合并）</span>
         </div>
         <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">
           <button id="btn-edit-self-profile" class="btn btn-sm" type="button">修改昵称备注</button>
@@ -523,6 +523,6 @@
     </div>
   </div>
 
-  <script type="module" src="/static/js/server.js?v=0.4.1"></script>
+  <script type="module" src="/static/js/server.js?v=0.5.0"></script>
 </body>
 </html>

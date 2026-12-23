@@ -3,62 +3,80 @@ package agent
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
-	"io/fs"
-	"math"
+	"log"
 	"net/http"
-	"net/url"
+	"os"
 	"runtime"
-	"sort"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/agy-quota/agy-quota/internal/config"
-	"github.com/agy-quota/agy-quota/internal/pricing"
 	"github.com/agy-quota/agy-quota/internal/scanner"
 	"github.com/agy-quota/agy-quota/internal/storage"
 	"github.com/agy-quota/agy-quota/internal/version"
-	"github.com/agy-quota/agy-quota/web"
 )
 
-// Options 用于自定义采集器运行参数。
+// Options 用于自定义纯后台采集器运行参数。
 type Options struct {
 	ConfigPath     string
+	StatePath      string
 	DBPath         string
 	DefaultRoots   []scanner.SourceRoot
 	AppStoragePath string
 	LogLocation    *time.Location
+	Logger         *log.Logger
+
+	// 可选 CLI 覆盖项（热加载配置文件时保持这些显式命令行参数优先生效）
+	OverrideServerURL   string
+	OverrideCarpoolCode string
+	OverrideEmail       string
+	OverrideToken       string
+	OverridePaused      bool
+	OverrideExtraDirs   []string
 }
 
-// Agent 封装只读增量扫描、本地 SQLite 缓存、远端断点续传上报与本机 Web 界面。
+// Agent 封装只读增量扫描、本地 SQLite 缓存、独立凭据状态管理与远端断点续传上报。
+// v0.5.0 起彻底移除本机 HTTP 服务，零端口占用，纯后台静默运行。
 type Agent struct {
 	cfgPath         string
+	statePath       string
 	store           *storage.AgentStore
 	defaultRoots    []scanner.SourceRoot
 	accountResolver *scanner.AccountResolver
 	httpClient      *http.Client
-	catalog         *pricing.Catalog
-	loc             *time.Location
-	mux             *http.ServeMux
-	staticFS        http.FileSystem
+	logger          *log.Logger
+	overrides       cliOverrides
 
-	mu                    sync.RWMutex
-	cfg                   *config.AgentConfig
-	sourceStatuses        []scanner.SourceStatus
-	lastScanAt            string
-	lastSyncAt            string
-	lastSyncError         string
-	remoteConnected       bool
-	remoteMemberName      string
-	remoteMemberEmail     string
-	remoteCarpoolName     string
-	remoteBoundConfigured bool
+	mu               sync.RWMutex
+	cfg              *config.AgentConfig
+	state            *config.AgentState
+	cfgModTime       time.Time
+	cfgContentHash   string
+	legacyNoticeSent bool
+	sourceStatuses   []scanner.SourceStatus
+	lastScanAt       string
+	lastSyncAt       string
+	lastSyncError    string
+	remoteConnected  bool
 }
 
-// JoinResult 表示采集器通过拼车码 + 邮箱一键上车后的结果（不含拼车码明文）。
+type cliOverrides struct {
+	serverURL   string
+	carpoolCode string
+	email       string
+	token       string
+	paused      bool
+	extraDirs   []string
+}
+
+// JoinResult 表示采集器通过拼车码 + 邮箱自动上车后的结果（不含拼车码明文）。
 type JoinResult struct {
 	CarpoolName       string `json:"carpool_name"`
 	MemberName        string `json:"member_name"`
@@ -68,32 +86,67 @@ type JoinResult struct {
 	Reclaimed         bool   `json:"reclaimed"`
 }
 
-const (
-	agentStrictCSPHeader      = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; font-src 'self'; object-src 'none'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'"
-	agentNoCacheControlHeader = "no-store, no-cache, must-revalidate"
-)
-
-func setAgentNoCacheHeaders(w http.ResponseWriter) {
-	h := w.Header()
-	h.Set("Cache-Control", agentNoCacheControlHeader)
-	h.Set("Pragma", "no-cache")
-	h.Set("Expires", "0")
+// ScanSummary 返回单次扫描的统计结果。
+type ScanSummary struct {
+	FilesDiscovered int `json:"files_discovered"`
+	FilesUpdated    int `json:"files_updated"`
+	UsageAdded      int `json:"usage_added"`
+	RateLimitsAdded int `json:"rate_limits_added"`
+	UsageIncluded   int `json:"usage_included"`
+	UsageFiltered   int `json:"usage_filtered"`
 }
 
-// New 创建采集器实例。
+// StatusReport 汇总只读诊断状态（供 `agy-quota status` CLI 展示）。
+type StatusReport struct {
+	ConfigPath         string
+	ConfigExists       bool
+	ConfigSource       string
+	StatePath          string
+	DBPath             string
+	Mode               string // three_param | legacy_token | local_only | template_unfilled
+	ServerURL          string
+	CarpoolCodeMasked  string
+	ConfigEmail        string
+	TokenMasked        string
+	Paused             bool
+	BindingStatus      string // bound | needs_rebind | unbound | legacy_token
+	CarpoolName        string
+	MemberName         string
+	BoundAt            string
+	DetectedEmail      string
+	DetectedSource     string
+	EffectiveBound     []string
+	EffectiveStrict    bool
+	AccountMatchStatus string // matched | mismatched | unknown | unfiltered
+	SyncStats          storage.LocalSyncStats
+	Sources            []scanner.SourceStatus
+}
+
+// New 创建纯后台采集器实例（不绑定、不监听任何本地网络端口）。
 func New(cfg *config.AgentConfig, store *storage.AgentStore, opts Options) *Agent {
-	loc, err := time.LoadLocation("Asia/Shanghai")
-	if err != nil {
-		loc = time.FixedZone("CST", 8*3600)
+	if cfg == nil {
+		cfg = config.DefaultAgentConfig()
 	}
+	cfg.Normalize()
+
 	roots := opts.DefaultRoots
 	if roots == nil {
 		roots = scanner.DefaultSourceRoots()
 	}
-	sub, _ := fs.Sub(web.StaticFiles, "static")
+	logger := opts.Logger
+	if logger == nil {
+		logger = log.Default()
+	}
+
+	st, err := config.LoadAgentState(opts.StatePath)
+	if err != nil {
+		logger.Printf("[警告] 读取内部状态文件失败（%s）: %v，将在下次同步时自动重建", opts.StatePath, err)
+		st = &config.AgentState{}
+	}
 
 	a := &Agent{
-		cfgPath:      opts.ConfigPath,
+		cfgPath:      strings.TrimSpace(opts.ConfigPath),
+		statePath:    strings.TrimSpace(opts.StatePath),
 		store:        store,
 		defaultRoots: roots,
 		accountResolver: scanner.NewAccountResolver(scanner.AccountResolverOptions{
@@ -101,35 +154,87 @@ func New(cfg *config.AgentConfig, store *storage.AgentStore, opts Options) *Agen
 			AppStoragePath: opts.AppStoragePath,
 		}),
 		httpClient: &http.Client{Timeout: 15 * time.Second},
-		catalog:    pricing.NewCatalog(pricing.DefaultPrices()),
-		loc:        loc,
-		mux:               http.NewServeMux(),
-		staticFS:          http.FS(sub),
-		cfg:               cfg,
-		remoteCarpoolName: cfg.CarpoolName,
-		remoteMemberName:  cfg.MemberName,
-		remoteMemberEmail: cfg.MemberEmail,
+		logger:     logger,
+		overrides: cliOverrides{
+			serverURL:   strings.TrimSpace(opts.OverrideServerURL),
+			carpoolCode: strings.TrimSpace(opts.OverrideCarpoolCode),
+			email:       strings.TrimSpace(opts.OverrideEmail),
+			token:       strings.TrimSpace(opts.OverrideToken),
+			paused:      opts.OverridePaused,
+			extraDirs:   append([]string(nil), opts.OverrideExtraDirs...),
+		},
+		cfg:   cfg,
+		state: st,
 	}
-	a.registerRoutes()
+
+	a.applyOverridesLocked(a.cfg)
+	a.snapshotConfigFileMeta()
+	if a.cfg.IsLegacyTokenMode() {
+		a.legacyNoticeSent = true
+		a.logf("检测到旧版 config.json（含 token），已平滑兼容运行；建议简化为 3 参数配置（server_url / carpool_code / email）。")
+	}
 	return a
 }
 
-// ServeHTTP 实现 http.Handler 接口并附加严格安全响应头。
-func (a *Agent) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	h := w.Header()
-	h.Set("Content-Security-Policy", agentStrictCSPHeader)
-	h.Set("X-Content-Type-Options", "nosniff")
-	h.Set("X-Frame-Options", "DENY")
-	h.Set("Referrer-Policy", "no-referrer")
-	a.mux.ServeHTTP(w, r)
+func (a *Agent) logf(format string, args ...any) {
+	if a.logger != nil {
+		a.logger.Printf(format, args...)
+	}
 }
 
-// StartBackground 启动后台定时扫描与批量上报协程。
+func (a *Agent) applyOverridesLocked(cfg *config.AgentConfig) {
+	if a.overrides.serverURL != "" {
+		cfg.ServerURL = a.overrides.serverURL
+	}
+	if a.overrides.carpoolCode != "" {
+		cfg.CarpoolCode = a.overrides.carpoolCode
+	}
+	if a.overrides.email != "" {
+		cfg.Email = a.overrides.email
+	}
+	if a.overrides.token != "" {
+		cfg.Token = a.overrides.token
+	}
+	if a.overrides.paused {
+		cfg.Paused = true
+	}
+	if len(a.overrides.extraDirs) > 0 {
+		cfg.ExtraDirs = append(cfg.ExtraDirs, a.overrides.extraDirs...)
+	}
+	cfg.Normalize()
+}
+
+func (a *Agent) snapshotConfigFileMeta() {
+	if a.cfgPath == "" {
+		return
+	}
+	info, err := os.Stat(a.cfgPath)
+	if err != nil {
+		return
+	}
+	raw, err := os.ReadFile(a.cfgPath)
+	if err != nil {
+		return
+	}
+	sum := sha256.Sum256(raw)
+	a.mu.Lock()
+	a.cfgModTime = info.ModTime()
+	a.cfgContentHash = hex.EncodeToString(sum[:])
+	a.mu.Unlock()
+}
+
+// StartBackground 启动后台定时扫描与批量上报循环（纯后台协程，不开启任何 HTTP 监听）。
 func (a *Agent) StartBackground(ctx context.Context) {
-	// 启动时先拉一次远端绑定规则（若已连接），再做首次扫描与同步，避免未同步规则前误标状态。
+	// 启动时先核对配置并自动完成绑定，再做首次扫描与同步。
+	_, _ = a.ReloadConfigIfChanged()
+	if err := a.EnsureBound(); err != nil {
+		a.logf("首次自动绑定暂未成功（将在后续周期自动重试）: %v", err)
+	}
 	_ = a.pullRemoteConfigIfConfigured()
 	_, _ = a.ScanOnce()
-	_ = a.SyncOnce()
+	if err := a.SyncOnce(); err != nil {
+		a.logf("首次同步暂未成功（将在后续周期自动重试）: %v", err)
+	}
 
 	a.mu.RLock()
 	scanSec := a.cfg.ScanIntervalSec
@@ -155,211 +260,136 @@ func (a *Agent) StartBackground(ctx context.Context) {
 			case <-scanTicker.C:
 				_, _ = a.ScanOnce()
 			case <-syncTicker.C:
-				_ = a.SyncOnce()
+				if err := a.SyncOnce(); err != nil {
+					a.logf("同步暂未成功: %v", err)
+				}
 			}
 		}
 	}()
 }
 
-// ScanSummary 返回单次扫描的统计结果。
-type ScanSummary struct {
-	FilesDiscovered int `json:"files_discovered"`
-	FilesUpdated    int `json:"files_updated"`
-	UsageAdded      int `json:"usage_added"`
-	RateLimitsAdded int `json:"rate_limits_added"`
-	UsageIncluded   int `json:"usage_included"`
-	UsageFiltered   int `json:"usage_filtered"`
-}
-
-// ScanOnce 只读增量扫描所有默认与自定义目录下的 transcript.jsonl，并完成账号归属识别与本地过滤。
-func (a *Agent) ScanOnce() (ScanSummary, error) {
-	return a.scanInternal(false)
-}
-
-// RescanAll 清空本机偏移量与认证日志缓存，按最新账号绑定规则对全部历史日志重新归属与评估过滤状态。
-func (a *Agent) RescanAll() (ScanSummary, error) {
-	a.accountResolver.ClearCache()
-	if err := a.store.ResetAllScanOffsets(); err != nil {
-		return ScanSummary{}, err
+// ReloadConfigIfChanged 检测用户配置文件变更（mtime 与内容摘要），变更时自动热加载并重评本地过滤队列。
+func (a *Agent) ReloadConfigIfChanged() (bool, error) {
+	if a.cfgPath == "" {
+		return false, nil
 	}
-	sum, err := a.scanInternal(true)
+	info, err := os.Stat(a.cfgPath)
 	if err != nil {
-		return sum, err
+		if errors.Is(err, os.ErrNotExist) {
+			return false, nil
+		}
+		return false, err
 	}
+	raw, err := os.ReadFile(a.cfgPath)
+	if err != nil {
+		return false, err
+	}
+	sum := sha256.Sum256(raw)
+	contentHash := hex.EncodeToString(sum[:])
+
 	a.mu.RLock()
-	boundAccounts, strict, _ := a.cfg.EffectiveAccountFilter()
+	sameMeta := contentHash == a.cfgContentHash && info.ModTime().Equal(a.cfgModTime)
+	sameContent := contentHash == a.cfgContentHash
 	a.mu.RUnlock()
-	_, _, _ = a.store.ReevaluateAccountFilter(boundAccounts, strict)
-	return sum, nil
-}
+	if sameMeta || sameContent {
+		if !sameMeta {
+			a.mu.Lock()
+			a.cfgModTime = info.ModTime()
+			a.mu.Unlock()
+		}
+		return false, nil
+	}
 
-func (a *Agent) scanInternal(backfillAccount bool) (ScanSummary, error) {
-	a.mu.RLock()
-	extraDirs := append([]string(nil), a.cfg.ExtraDirs...)
-	paused := a.cfg.Paused
-	boundAccounts, strict, _ := a.cfg.EffectiveAccountFilter()
-	a.mu.RUnlock()
-
-	a.accountResolver.Refresh(a.defaultRoots, extraDirs)
-
-	files, statuses := scanner.DiscoverTranscripts(a.defaultRoots, extraDirs)
-	summary := ScanSummary{FilesDiscovered: len(files)}
-
-	for _, f := range files {
-		fo, err := a.store.GetFileOffset(f.Path)
-		if err != nil {
-			continue
-		}
-		// 文件大小未变化且未截断，直接跳过以降低 I/O。
-		if !backfillAccount && f.Size == fo.Offset {
-			continue
-		}
-		startOffset := fo.Offset
-		lastModel := fo.LastModel
-		if backfillAccount {
-			startOffset = 0
-			lastModel = ""
-		}
-		res, err := scanner.ScanFileIncremental(f.Path, startOffset, lastModel)
-		if err != nil {
-			continue
-		}
-		summary.FilesUpdated++
-
-		for i := range res.UsageRecords {
-			email := a.accountResolver.ResolveAccountForTimeString(f.SourceKind, f.Path, res.UsageRecords[i].CreatedAt)
-			res.UsageRecords[i].AccountEmail = email
-			if scanner.MatchesBoundAccounts(email, boundAccounts, strict) {
-				summary.UsageIncluded++
-			} else {
-				summary.UsageFiltered++
-			}
-		}
-		for i := range res.RateLimits {
-			email := a.accountResolver.ResolveAccountForTimeString(f.SourceKind, f.Path, res.RateLimits[i].CreatedAt)
-			res.RateLimits[i].AccountEmail = email
-		}
-
-		uAdded, lAdded, err := a.store.SaveScannedRecordsWithFilter(
-			res.UsageRecords, res.RateLimits, paused, boundAccounts, strict, backfillAccount,
-		)
-		if err != nil {
-			continue
-		}
-		summary.UsageAdded += uAdded
-		summary.RateLimitsAdded += lAdded
-		_ = a.store.SaveFileOffset(f.Path, res.NewOffset, res.LastModel)
+	newCfg := config.DefaultAgentConfig()
+	if err := json.Unmarshal(raw, newCfg); err != nil {
+		a.logf("[警告] 配置文件 %s 解析失败（可能正在编辑保存），暂沿用旧配置: %v", a.cfgPath, err)
+		return false, err
 	}
 
 	a.mu.Lock()
-	a.sourceStatuses = statuses
-	a.lastScanAt = time.Now().UTC().Format(time.RFC3339)
+	a.applyOverridesLocked(newCfg)
+	oldBound, oldStrict, _ := a.cfg.EffectiveAccountFilterWithState(a.state)
+	oldServer := a.cfg.ServerURL
+	oldEmail := a.cfg.Email
+	oldCodeHash := config.HashCarpoolCode(a.cfg.CarpoolCode)
+
+	a.cfg = newCfg
+	a.cfgModTime = info.ModTime()
+	a.cfgContentHash = contentHash
+	if newCfg.IsLegacyTokenMode() && !a.legacyNoticeSent {
+		a.legacyNoticeSent = true
+		a.logf("检测到旧版 config.json（含 token），已平滑兼容运行；建议简化为 3 参数配置（server_url / carpool_code / email）。")
+	}
+	newBound, newStrict, _ := a.cfg.EffectiveAccountFilterWithState(a.state)
+	filterChanged := !stringSlicesEqual(oldBound, newBound) || oldStrict != newStrict
+	bindingParamChanged := oldServer != newCfg.ServerURL ||
+		oldEmail != newCfg.Email ||
+		oldCodeHash != config.HashCarpoolCode(newCfg.CarpoolCode)
 	a.mu.Unlock()
-	return summary, nil
+
+	if filterChanged {
+		_, _, _ = a.store.ReevaluateAccountFilter(newBound, newStrict)
+	}
+	if bindingParamChanged {
+		a.logf("检测到配置文件变更（%s），准备按最新配置重新校验绑定状态...", a.cfgPath)
+	}
+	return true, nil
 }
 
-func (a *Agent) pullRemoteConfigIfConfigured() error {
+// EnsureBound 确保当前 3 参数配置已完成服务端上车绑定且 state.json 中的设备凭据与最新配置一致。
+// 若配置中的 server_url / carpool_code / email 任一项与 state.json 不一致，则自动重新调用 /api/carpool/join 换取新凭据，
+// 并自动重评 local.db 过滤队列；全过程绝不修改用户的 3 参数配置文件。
+func (a *Agent) EnsureBound() error {
 	a.mu.RLock()
-	serverURL := strings.TrimRight(a.cfg.ServerURL, "/")
-	token := strings.TrimSpace(a.cfg.Token)
+	cfg := *a.cfg
+	st := *a.state
 	a.mu.RUnlock()
-	if serverURL == "" || token == "" {
+
+	if cfg.IsLegacyTokenMode() {
 		return nil
 	}
-	return a.pullRemoteConfig(serverURL, token)
-}
+	if !cfg.IsThreeParamMode() {
+		return nil
+	}
+	if cfg.IsPlaceholderTemplate() {
+		return fmt.Errorf("配置文件仍为默认占位模板，请先填写实际的 server_url、carpool_code 与 email")
+	}
+	if st.MatchesBinding(cfg.ServerURL, cfg.CarpoolCode, cfg.Email) {
+		return nil
+	}
 
-func (a *Agent) pullRemoteConfig(serverURL, token string) error {
-	req, err := http.NewRequest(http.MethodGet, serverURL+"/api/agent/config", nil)
+	// 立即按最新邮箱收紧本地过滤规则，避免重新绑定完成前误上传旧邮箱记录。
+	_, _, _ = a.store.ReevaluateAccountFilter([]string{cfg.Email}, true)
+
+	prevEmail := st.Email
+	prevServer := st.ServerURL
+	prevCodeHash := st.CarpoolCodeHash
+
+	res, _, err := a.JoinCarpool(cfg.ServerURL, cfg.CarpoolCode, cfg.Email, "")
 	if err != nil {
+		a.mu.Lock()
+		a.remoteConnected = false
+		a.lastSyncError = err.Error()
+		a.mu.Unlock()
 		return err
 	}
-	req.Header.Set("Authorization", "Bearer "+token)
 
-	resp, err := a.httpClient.Do(req)
-	if err != nil {
-		return fmt.Errorf("拉取远端配置失败: %w", err)
-	}
-	defer resp.Body.Close()
-
-	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
-	if resp.StatusCode != http.StatusOK {
-		var errObj struct {
-			Error string `json:"error"`
-		}
-		_ = json.Unmarshal(raw, &errObj)
-		if errObj.Error != "" {
-			return fmt.Errorf("拉取远端配置被拒绝 (%d): %s", resp.StatusCode, errObj.Error)
-		}
-		return fmt.Errorf("拉取远端配置返回状态码 %d", resp.StatusCode)
-	}
-
-	var cfgResp struct {
-		CarpoolName             string   `json:"carpool_name"`
-		BoundAccounts           []string `json:"bound_accounts"`
-		BoundAccountsConfigured bool     `json:"bound_accounts_configured"`
-		StrictAccountMatch      bool     `json:"strict_account_match"`
-		UpdatedAt               string   `json:"updated_at"`
-		MemberName              string   `json:"member_name"`
-		MemberEmail             string   `json:"member_email"`
-	}
-	if err := json.Unmarshal(raw, &cfgResp); err != nil {
-		return fmt.Errorf("解析远端配置失败: %w", err)
-	}
-
-	a.mu.Lock()
-	oldBound, oldStrict, _ := a.cfg.EffectiveAccountFilter()
-	remoteStrict := cfgResp.StrictAccountMatch
-	memberEmail := scanner.NormalizeEmail(cfgResp.MemberEmail)
-	var normalizedRemote []string
-	if memberEmail != "" {
-		normalizedRemote = []string{memberEmail}
-	} else {
-		normalizedRemote = scanner.ParseBoundAccounts(strings.Join(cfgResp.BoundAccounts, ","))
-	}
-	remoteChanged := !stringSlicesEqual(a.cfg.RemoteBoundAccounts, normalizedRemote) ||
-		a.cfg.RemoteStrictAccountMatch == nil ||
-		*a.cfg.RemoteStrictAccountMatch != remoteStrict ||
-		a.cfg.RemoteConfigSyncedAt == "" ||
-		(cfgResp.CarpoolName != "" && a.cfg.CarpoolName != cfgResp.CarpoolName) ||
-		(cfgResp.MemberName != "" && a.cfg.MemberName != cfgResp.MemberName) ||
-		(memberEmail != "" && a.cfg.MemberEmail != memberEmail)
-
-	a.cfg.RemoteBoundAccounts = normalizedRemote
-	a.cfg.RemoteStrictAccountMatch = &remoteStrict
-	a.cfg.RemoteConfigSyncedAt = time.Now().UTC().Format(time.RFC3339)
-	a.remoteBoundConfigured = len(normalizedRemote) > 0 || cfgResp.BoundAccountsConfigured
-	if cfgResp.CarpoolName != "" {
-		a.remoteCarpoolName = cfgResp.CarpoolName
-		a.cfg.CarpoolName = cfgResp.CarpoolName
-	}
-	if cfgResp.MemberName != "" {
-		a.remoteMemberName = cfgResp.MemberName
-		a.cfg.MemberName = cfgResp.MemberName
-	}
-	if memberEmail != "" {
-		a.remoteMemberEmail = memberEmail
-		a.cfg.MemberEmail = memberEmail
-	}
-	newBound, newStrict, _ := a.cfg.EffectiveAccountFilter()
-	effectiveChanged := !stringSlicesEqual(oldBound, newBound) || oldStrict != newStrict
-
-	if remoteChanged && a.cfgPath != "" {
-		_ = config.SaveAgentConfig(a.cfgPath, a.cfg)
-	}
-	a.mu.Unlock()
-
-	if effectiveChanged {
-		_, _, _ = a.store.ReevaluateAccountFilter(newBound, newStrict)
+	switch {
+	case prevEmail != "" && prevEmail != res.MemberEmail:
+		a.logf("已切换到新邮箱 %s 并重新绑定成功（车队：%s）", res.MemberEmail, res.CarpoolName)
+	case prevServer != "" || prevCodeHash != "":
+		a.logf("检测到配置变更，已重新绑定邮箱 %s 并生效（车队：%s）", res.MemberEmail, res.CarpoolName)
+	default:
+		a.logf("已自动绑定邮箱 %s 到车队「%s」（设备凭据已独立存至 state.json）", res.MemberEmail, res.CarpoolName)
 	}
 	return nil
 }
 
-// JoinCarpool 使用拼车码 + 成员 Google 邮箱（+ 可选备注昵称）向远端服务端一键上车，
-// 仅持久化返回的独立 device_token，绝不落盘拼车码明文。
+// JoinCarpool 使用拼车码 + 成员 Google 邮箱向服务端换取独立 device_token，
+// 仅持久化到内部 state.json（权限 0600），绝不修改用户 3 参数配置文件，也不落盘拼车码明文。
 func (a *Agent) JoinCarpool(serverURL, carpoolCode, email, nickname string) (*JoinResult, int, error) {
-	serverURL = strings.TrimRight(strings.TrimSpace(serverURL), "/")
-	carpoolCode = strings.TrimSpace(carpoolCode)
+	serverURL = config.NormalizeServerURL(serverURL)
+	carpoolCode = config.NormalizeCarpoolCode(carpoolCode)
 	email = scanner.NormalizeEmail(email)
 	nickname = strings.TrimSpace(nickname)
 	if serverURL == "" {
@@ -423,55 +453,275 @@ func (a *Agent) JoinCarpool(serverURL, carpoolCode, email, nickname string) (*Jo
 	if boundEmail == "" {
 		boundEmail = email
 	}
+	strictVal := joinResp.Carpool.StrictAccountMatch
+	newState := &config.AgentState{
+		ServerURL:                serverURL,
+		CarpoolCodeHash:          config.HashCarpoolCode(carpoolCode),
+		Email:                    boundEmail,
+		DeviceToken:              strings.TrimSpace(joinResp.DeviceToken),
+		CarpoolName:              joinResp.Carpool.Name,
+		MemberName:               joinResp.Member.Name,
+		RemoteBoundAccounts:      []string{boundEmail},
+		RemoteStrictAccountMatch: &strictVal,
+		BoundAt:                  time.Now().UTC().Format(time.RFC3339),
+	}
 
 	a.mu.Lock()
-	a.cfg.ServerURL = serverURL
-	a.cfg.Token = strings.TrimSpace(joinResp.DeviceToken)
-	a.cfg.CarpoolName = joinResp.Carpool.Name
-	a.cfg.MemberEmail = boundEmail
-	a.cfg.MemberName = joinResp.Member.Name
-	a.cfg.RemoteBoundAccounts = []string{boundEmail}
-	a.cfg.RemoteConfigSyncedAt = ""
-	a.cfg.Normalize()
-	a.remoteCarpoolName = joinResp.Carpool.Name
-	a.remoteMemberEmail = boundEmail
-	a.remoteMemberName = joinResp.Member.Name
-	a.remoteBoundConfigured = boundEmail != ""
+	a.state = newState
 	a.remoteConnected = true
 	a.lastSyncError = ""
-	var saveErr error
-	if a.cfgPath != "" {
-		saveErr = config.SaveAgentConfig(a.cfgPath, a.cfg)
-	}
+	stateCopy := *a.state
+	newBound, newStrict, _ := a.cfg.EffectiveAccountFilterWithState(a.state)
 	a.mu.Unlock()
-	if saveErr != nil {
-		return nil, http.StatusInternalServerError, fmt.Errorf("保存本地设备凭据失败: %w", saveErr)
+
+	if a.statePath != "" {
+		if err := config.SaveAgentState(a.statePath, &stateCopy); err != nil {
+			return nil, http.StatusInternalServerError, fmt.Errorf("保存内部凭据文件 state.json 失败: %w", err)
+		}
 	}
 
-	// 立即拉取车队严格过滤规则并按本人邮箱触发首次扫描同步。
+	// 立即重评本地过滤队列，确保旧邮箱记录绝不进入待上传队列。
+	_, _, _ = a.store.ReevaluateAccountFilter(newBound, newStrict)
+
+	// 顺带拉取一次远端严格过滤配置（写入 state.json，不碰用户配置文件）。
 	_ = a.pullRemoteConfig(serverURL, joinResp.DeviceToken)
-	_, _ = a.ScanOnce()
-	_ = a.SyncOnce()
 
 	return &JoinResult{
 		CarpoolName:       joinResp.Carpool.Name,
 		MemberName:        joinResp.Member.Name,
 		MemberEmail:       boundEmail,
 		MemberRole:        joinResp.Member.Role,
-		DeviceTokenPrefix: maskToken(joinResp.DeviceToken),
+		DeviceTokenPrefix: config.MaskToken(joinResp.DeviceToken),
 		Reclaimed:         joinResp.Reclaimed,
 	}, resp.StatusCode, nil
 }
 
-// SyncOnce 先从服务端同步最新账号绑定规则，再将匹配当前规则的脱敏记录批量幂等上报，绝不上传非目标账号记录或隐私邮箱。
-func (a *Agent) SyncOnce() error {
+// activeCredentials 返回当前有效且与配置匹配的服务端地址与设备凭据。
+// 在 3 参数模式下，仅当 state.json 指纹与当前配置完全一致时才返回凭据，防止配置变更后误用旧 Token。
+func (a *Agent) activeCredentials() (serverURL, token string) {
 	a.mu.RLock()
-	serverURL := strings.TrimRight(a.cfg.ServerURL, "/")
-	token := strings.TrimSpace(a.cfg.Token)
-	paused := a.cfg.Paused
+	defer a.mu.RUnlock()
+
+	if a.cfg.IsLegacyTokenMode() {
+		return strings.TrimRight(a.cfg.ServerURL, "/"), strings.TrimSpace(a.cfg.Token)
+	}
+	if a.cfg.IsThreeParamMode() && a.state != nil && a.state.MatchesBinding(a.cfg.ServerURL, a.cfg.CarpoolCode, a.cfg.Email) {
+		return strings.TrimRight(a.state.ServerURL, "/"), strings.TrimSpace(a.state.DeviceToken)
+	}
+	return "", ""
+}
+
+// ScanOnce 只读增量扫描所有默认与自定义目录下的 transcript.jsonl，并完成账号归属识别与本地过滤。
+func (a *Agent) ScanOnce() (ScanSummary, error) {
+	if changed, _ := a.ReloadConfigIfChanged(); changed {
+		if err := a.EnsureBound(); err != nil {
+			a.logf("配置变更后自动重新绑定暂未成功（将在同步周期重试）: %v", err)
+		}
+	}
+	return a.scanInternal(false)
+}
+
+// RescanAll 清空本机偏移量与认证日志缓存，按最新账号绑定规则对全部历史日志重新归属与评估过滤状态。
+func (a *Agent) RescanAll() (ScanSummary, error) {
+	_, _ = a.ReloadConfigIfChanged()
+	a.accountResolver.ClearCache()
+	if err := a.store.ResetAllScanOffsets(); err != nil {
+		return ScanSummary{}, err
+	}
+	sum, err := a.scanInternal(true)
+	if err != nil {
+		return sum, err
+	}
+	a.mu.RLock()
+	boundAccounts, strict, _ := a.cfg.EffectiveAccountFilterWithState(a.state)
+	a.mu.RUnlock()
+	_, _, _ = a.store.ReevaluateAccountFilter(boundAccounts, strict)
+	return sum, nil
+}
+
+func (a *Agent) scanInternal(backfillAccount bool) (ScanSummary, error) {
+	a.mu.RLock()
 	extraDirs := append([]string(nil), a.cfg.ExtraDirs...)
+	paused := a.cfg.Paused
+	boundAccounts, strict, _ := a.cfg.EffectiveAccountFilterWithState(a.state)
 	a.mu.RUnlock()
 
+	a.accountResolver.Refresh(a.defaultRoots, extraDirs)
+
+	files, statuses := scanner.DiscoverTranscripts(a.defaultRoots, extraDirs)
+	summary := ScanSummary{FilesDiscovered: len(files)}
+
+	for _, f := range files {
+		fo, err := a.store.GetFileOffset(f.Path)
+		if err != nil {
+			continue
+		}
+		if !backfillAccount && f.Size == fo.Offset {
+			continue
+		}
+		startOffset := fo.Offset
+		lastModel := fo.LastModel
+		if backfillAccount {
+			startOffset = 0
+			lastModel = ""
+		}
+		res, err := scanner.ScanFileIncremental(f.Path, startOffset, lastModel)
+		if err != nil {
+			continue
+		}
+		summary.FilesUpdated++
+
+		for i := range res.UsageRecords {
+			email := a.accountResolver.ResolveAccountForTimeString(f.SourceKind, f.Path, res.UsageRecords[i].CreatedAt)
+			res.UsageRecords[i].AccountEmail = email
+			if scanner.MatchesBoundAccounts(email, boundAccounts, strict) {
+				summary.UsageIncluded++
+			} else {
+				summary.UsageFiltered++
+			}
+		}
+		for i := range res.RateLimits {
+			email := a.accountResolver.ResolveAccountForTimeString(f.SourceKind, f.Path, res.RateLimits[i].CreatedAt)
+			res.RateLimits[i].AccountEmail = email
+		}
+
+		uAdded, lAdded, err := a.store.SaveScannedRecordsWithFilter(
+			res.UsageRecords, res.RateLimits, paused, boundAccounts, strict, backfillAccount,
+		)
+		if err != nil {
+			continue
+		}
+		summary.UsageAdded += uAdded
+		summary.RateLimitsAdded += lAdded
+		_ = a.store.SaveFileOffset(f.Path, res.NewOffset, res.LastModel)
+	}
+
+	a.mu.Lock()
+	a.sourceStatuses = statuses
+	a.lastScanAt = time.Now().UTC().Format(time.RFC3339)
+	a.mu.Unlock()
+	return summary, nil
+}
+
+type httpStatusError struct {
+	StatusCode int
+	Message    string
+}
+
+func (e *httpStatusError) Error() string {
+	return e.Message
+}
+
+func (a *Agent) pullRemoteConfigIfConfigured() error {
+	serverURL, token := a.activeCredentials()
+	if serverURL == "" || token == "" {
+		return nil
+	}
+	return a.pullRemoteConfig(serverURL, token)
+}
+
+func (a *Agent) pullRemoteConfig(serverURL, token string) error {
+	req, err := http.NewRequest(http.MethodGet, serverURL+"/api/agent/config", nil)
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Authorization", "Bearer "+token)
+
+	resp, err := a.httpClient.Do(req)
+	if err != nil {
+		return fmt.Errorf("拉取远端配置失败: %w", err)
+	}
+	defer resp.Body.Close()
+
+	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if resp.StatusCode != http.StatusOK {
+		var errObj struct {
+			Error string `json:"error"`
+		}
+		_ = json.Unmarshal(raw, &errObj)
+		msg := fmt.Sprintf("拉取远端配置返回状态码 %d", resp.StatusCode)
+		if errObj.Error != "" {
+			msg = fmt.Sprintf("拉取远端配置被拒绝 (%d): %s", resp.StatusCode, errObj.Error)
+		}
+		return &httpStatusError{StatusCode: resp.StatusCode, Message: msg}
+	}
+
+	var cfgResp struct {
+		CarpoolName             string   `json:"carpool_name"`
+		BoundAccounts           []string `json:"bound_accounts"`
+		BoundAccountsConfigured bool     `json:"bound_accounts_configured"`
+		StrictAccountMatch      bool     `json:"strict_account_match"`
+		UpdatedAt               string   `json:"updated_at"`
+		MemberName              string   `json:"member_name"`
+		MemberEmail             string   `json:"member_email"`
+	}
+	if err := json.Unmarshal(raw, &cfgResp); err != nil {
+		return fmt.Errorf("解析远端配置失败: %w", err)
+	}
+
+	a.mu.Lock()
+	if a.state == nil {
+		a.state = &config.AgentState{}
+	}
+	oldBound, oldStrict, _ := a.cfg.EffectiveAccountFilterWithState(a.state)
+	remoteStrict := cfgResp.StrictAccountMatch
+	memberEmail := scanner.NormalizeEmail(cfgResp.MemberEmail)
+	var normalizedRemote []string
+	if memberEmail != "" {
+		normalizedRemote = []string{memberEmail}
+	} else {
+		normalizedRemote = scanner.ParseBoundAccounts(strings.Join(cfgResp.BoundAccounts, ","))
+	}
+
+	remoteChanged := !stringSlicesEqual(a.state.RemoteBoundAccounts, normalizedRemote) ||
+		a.state.RemoteStrictAccountMatch == nil ||
+		*a.state.RemoteStrictAccountMatch != remoteStrict ||
+		a.state.RemoteConfigSyncedAt == "" ||
+		(cfgResp.CarpoolName != "" && a.state.CarpoolName != cfgResp.CarpoolName) ||
+		(cfgResp.MemberName != "" && a.state.MemberName != cfgResp.MemberName)
+
+	if a.state.ServerURL == "" {
+		a.state.ServerURL = serverURL
+	}
+	if memberEmail != "" && a.state.Email == "" {
+		a.state.Email = memberEmail
+	}
+	a.state.RemoteBoundAccounts = normalizedRemote
+	a.state.RemoteStrictAccountMatch = &remoteStrict
+	a.state.RemoteConfigSyncedAt = time.Now().UTC().Format(time.RFC3339)
+	if cfgResp.CarpoolName != "" {
+		a.state.CarpoolName = cfgResp.CarpoolName
+	}
+	if cfgResp.MemberName != "" {
+		a.state.MemberName = cfgResp.MemberName
+	}
+	newBound, newStrict, _ := a.cfg.EffectiveAccountFilterWithState(a.state)
+	effectiveChanged := !stringSlicesEqual(oldBound, newBound) || oldStrict != newStrict
+
+	var stateToSave *config.AgentState
+	if remoteChanged && a.statePath != "" {
+		cp := *a.state
+		stateToSave = &cp
+	}
+	a.mu.Unlock()
+
+	if stateToSave != nil {
+		_ = config.SaveAgentState(a.statePath, stateToSave)
+	}
+	if effectiveChanged {
+		_, _, _ = a.store.ReevaluateAccountFilter(newBound, newStrict)
+	}
+	return nil
+}
+
+// SyncOnce 检测配置热更新与自动绑定，拉取最新严格过滤规则，再将匹配当前邮箱的脱敏记录幂等上报。
+func (a *Agent) SyncOnce() error {
+	_, _ = a.ReloadConfigIfChanged()
+	if err := a.EnsureBound(); err != nil {
+		return err
+	}
+
+	serverURL, token := a.activeCredentials()
 	if serverURL == "" || token == "" {
 		a.mu.Lock()
 		a.remoteConnected = false
@@ -480,23 +730,34 @@ func (a *Agent) SyncOnce() error {
 		return nil
 	}
 
-	// 1. 每次同步先拉取服务端最新绑定账号与严格模式，确保队列在上传前已按最新规则过滤。
+	// 1. 拉取服务端最新严格过滤开关；若 3 参数模式下收到 401（如管理员重置过凭据），自动尝试重新上车一次。
 	if err := a.pullRemoteConfig(serverURL, token); err != nil {
-		a.mu.Lock()
-		a.remoteConnected = false
-		a.lastSyncError = err.Error()
-		a.mu.Unlock()
-		return err
+		var statusErr *httpStatusError
+		if errors.As(err, &statusErr) && statusErr.StatusCode == http.StatusUnauthorized && a.canAutoRebind() {
+			a.invalidateDeviceToken()
+			if rebindErr := a.EnsureBound(); rebindErr == nil {
+				serverURL, token = a.activeCredentials()
+				err = a.pullRemoteConfig(serverURL, token)
+			}
+		}
+		if err != nil {
+			a.mu.Lock()
+			a.remoteConnected = false
+			a.lastSyncError = err.Error()
+			a.mu.Unlock()
+			return err
+		}
 	}
 
 	// 2. 刷新当前识别到的 AGY 登录账号并生成脱敏心跳状态（绝不上传非目标账号邮箱）。
+	a.mu.RLock()
+	extraDirs := append([]string(nil), a.cfg.ExtraDirs...)
+	boundAccounts, strict, _ := a.cfg.EffectiveAccountFilterWithState(a.state)
+	paused := a.cfg.Paused
+	a.mu.RUnlock()
+
 	a.accountResolver.Refresh(a.defaultRoots, extraDirs)
 	detected := a.accountResolver.CurrentAccount()
-
-	a.mu.RLock()
-	boundAccounts, strict, _ := a.cfg.EffectiveAccountFilter()
-	paused = a.cfg.Paused
-	a.mu.RUnlock()
 
 	syncStats, _ := a.store.GetSyncStats()
 	hbMeta := ingestHeartbeatMeta{
@@ -523,8 +784,8 @@ func (a *Agent) SyncOnce() error {
 		}
 		a.mu.Lock()
 		a.remoteConnected = true
-		if memberName != "" {
-			a.remoteMemberName = memberName
+		if memberName != "" && a.state != nil {
+			a.state.MemberName = memberName
 		}
 		a.lastSyncAt = time.Now().UTC().Format(time.RFC3339)
 		a.lastSyncError = ""
@@ -611,8 +872,8 @@ func (a *Agent) SyncOnce() error {
 
 		a.mu.Lock()
 		a.remoteConnected = true
-		if memberName != "" {
-			a.remoteMemberName = memberName
+		if memberName != "" && a.state != nil {
+			a.state.MemberName = memberName
 		}
 		a.lastSyncAt = time.Now().UTC().Format(time.RFC3339)
 		a.lastSyncError = ""
@@ -624,6 +885,129 @@ func (a *Agent) SyncOnce() error {
 		}
 	}
 	return nil
+}
+
+func (a *Agent) canAutoRebind() bool {
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+	return a.cfg.IsThreeParamMode() && !a.cfg.IsPlaceholderTemplate()
+}
+
+func (a *Agent) invalidateDeviceToken() {
+	a.mu.Lock()
+	if a.state != nil {
+		a.state.DeviceToken = ""
+	}
+	a.mu.Unlock()
+}
+
+// StateSnapshot 返回当前内部运行态的只读副本（供状态诊断与测试核验）。
+func (a *Agent) StateSnapshot() config.AgentState {
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+	if a.state == nil {
+		return config.AgentState{}
+	}
+	return *a.state
+}
+
+// InspectStatus 只读聚合当前配置文件、内部绑定状态、本机识别邮箱与本地数据库统计（供 `agy-quota status` 使用）。
+func InspectStatus(res config.ResolveConfigResult, cfg *config.AgentConfig, st *config.AgentState, store *storage.AgentStore, opts Options) StatusReport {
+	if cfg == nil {
+		cfg = config.DefaultAgentConfig()
+	}
+	cfg.Normalize()
+	if st == nil {
+		st = &config.AgentState{}
+	}
+	st.Normalize()
+
+	roots := opts.DefaultRoots
+	if roots == nil {
+		roots = scanner.DefaultSourceRoots()
+	}
+	resolver := scanner.NewAccountResolver(scanner.AccountResolverOptions{
+		Location:       opts.LogLocation,
+		AppStoragePath: opts.AppStoragePath,
+	})
+	resolver.Refresh(roots, cfg.ExtraDirs)
+	detected := resolver.CurrentAccount()
+	_, sources := scanner.DiscoverTranscripts(roots, cfg.ExtraDirs)
+
+	var syncStats storage.LocalSyncStats
+	if store != nil {
+		syncStats, _ = store.GetSyncStats()
+	}
+
+	boundAccounts, strict, _ := cfg.EffectiveAccountFilterWithState(st)
+	matchStatus := "unfiltered"
+	if len(boundAccounts) > 0 {
+		if detected.Email == "" {
+			matchStatus = "unknown"
+		} else if scanner.MatchesBoundAccounts(detected.Email, boundAccounts, strict) {
+			matchStatus = "matched"
+		} else {
+			matchStatus = "mismatched"
+		}
+	}
+
+	mode := "local_only"
+	bindingStatus := "unbound"
+	tokenMasked := ""
+	switch {
+	case cfg.IsPlaceholderTemplate():
+		mode = "template_unfilled"
+		bindingStatus = "unbound"
+	case cfg.IsThreeParamMode():
+		mode = "three_param"
+		if st.MatchesBinding(cfg.ServerURL, cfg.CarpoolCode, cfg.Email) {
+			bindingStatus = "bound"
+			tokenMasked = config.MaskToken(st.DeviceToken)
+		} else if st.DeviceToken != "" {
+			bindingStatus = "needs_rebind"
+			tokenMasked = config.MaskToken(st.DeviceToken)
+		} else {
+			bindingStatus = "unbound"
+		}
+	case cfg.IsLegacyTokenMode():
+		mode = "legacy_token"
+		bindingStatus = "legacy_token"
+		tokenMasked = config.MaskToken(cfg.Token)
+	}
+
+	carpoolName := st.CarpoolName
+	if carpoolName == "" {
+		carpoolName = cfg.CarpoolName
+	}
+	memberName := st.MemberName
+	if memberName == "" {
+		memberName = cfg.MemberName
+	}
+
+	return StatusReport{
+		ConfigPath:         res.Path,
+		ConfigExists:       res.Exists,
+		ConfigSource:       res.Source,
+		StatePath:          opts.StatePath,
+		DBPath:             opts.DBPath,
+		Mode:               mode,
+		ServerURL:          cfg.ServerURL,
+		CarpoolCodeMasked:  config.MaskCarpoolCode(cfg.CarpoolCode),
+		ConfigEmail:        cfg.Email,
+		TokenMasked:        tokenMasked,
+		Paused:             cfg.Paused,
+		BindingStatus:      bindingStatus,
+		CarpoolName:        carpoolName,
+		MemberName:         memberName,
+		BoundAt:            st.BoundAt,
+		DetectedEmail:      detected.Email,
+		DetectedSource:     detected.Source,
+		EffectiveBound:     boundAccounts,
+		EffectiveStrict:    strict,
+		AccountMatchStatus: matchStatus,
+		SyncStats:          syncStats,
+		Sources:            sources,
+	}
 }
 
 type ingestHeartbeatMeta struct {
@@ -676,10 +1060,11 @@ func (a *Agent) postIngest(
 			Error string `json:"error"`
 		}
 		_ = json.Unmarshal(respBytes, &errObj)
+		msg := fmt.Sprintf("服务端返回异常状态码 %d", resp.StatusCode)
 		if errObj.Error != "" {
-			return "", fmt.Errorf("服务端拒绝 (%d): %s", resp.StatusCode, errObj.Error)
+			msg = fmt.Sprintf("服务端拒绝 (%d): %s", resp.StatusCode, errObj.Error)
 		}
-		return "", fmt.Errorf("服务端返回异常状态码 %d", resp.StatusCode)
+		return "", &httpStatusError{StatusCode: resp.StatusCode, Message: msg}
 	}
 
 	var okObj struct {
@@ -687,510 +1072,6 @@ func (a *Agent) postIngest(
 	}
 	_ = json.Unmarshal(respBytes, &okObj)
 	return okObj.MemberName, nil
-}
-
-func (a *Agent) registerRoutes() {
-	a.mux.HandleFunc("GET /api/local/status", a.handleLocalStatus)
-	a.mux.HandleFunc("GET /api/local/team", a.handleLocalTeam)
-	a.mux.HandleFunc("POST /api/local/join", a.handleLocalJoin)
-	a.mux.HandleFunc("POST /api/local/leave", a.handleLocalLeave)
-	a.mux.HandleFunc("POST /api/local/config", a.handleUpdateConfig)
-	a.mux.HandleFunc("POST /api/local/pause", a.handleTogglePause)
-	a.mux.HandleFunc("POST /api/local/sync", a.handleManualSync)
-	a.mux.HandleFunc("POST /api/local/rescan", a.handleRescan)
-	a.mux.HandleFunc("POST /api/local/calibrate", a.handleLocalCalibrate)
-
-	a.mux.HandleFunc("GET /favicon.ico", func(w http.ResponseWriter, r *http.Request) {
-		w.WriteHeader(http.StatusNoContent)
-	})
-	fileServer := http.StripPrefix("/static/", http.FileServer(a.staticFS))
-	a.mux.HandleFunc("GET /static/", func(w http.ResponseWriter, r *http.Request) {
-		setAgentNoCacheHeaders(w)
-		fileServer.ServeHTTP(w, r)
-	})
-	a.mux.HandleFunc("GET /", func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/" {
-			http.NotFound(w, r)
-			return
-		}
-		data, err := web.StaticFiles.ReadFile("static/agent.html")
-		if err != nil {
-			http.Error(w, "客户端页面缺失", http.StatusInternalServerError)
-			return
-		}
-		setAgentNoCacheHeaders(w)
-		w.Header().Set("Content-Type", "text/html; charset=utf-8")
-		_, _ = w.Write(data)
-	})
-}
-
-type localModelStat struct {
-	Model           string  `json:"model"`
-	Pool            string  `json:"pool"`
-	CostUSD         float64 `json:"cost_usd"`
-	InputTokens     int64   `json:"input_tokens"`
-	CacheReadTokens int64   `json:"cache_read_tokens"`
-	OutputTokens    int64   `json:"output_tokens"`
-	EventCount      int     `json:"event_count"`
-	Unconfigured    bool    `json:"unconfigured"`
-}
-
-func (a *Agent) handleLocalStatus(w http.ResponseWriter, r *http.Request) {
-	window := r.URL.Query().Get("window")
-	switch window {
-	case "5h", "7d", "today", "30d":
-	default:
-		window = "7d"
-	}
-	poolFilter := r.URL.Query().Get("pool")
-	switch poolFilter {
-	case pricing.PoolAll, pricing.PoolGemini, pricing.PoolClaudeGPT:
-	default:
-		poolFilter = pricing.PoolAll
-	}
-	accountScope := r.URL.Query().Get("account_scope")
-	if accountScope != "all" {
-		accountScope = "bound"
-	}
-
-	nowUTC := time.Now().UTC()
-	var startUTC time.Time
-	switch window {
-	case "5h":
-		startUTC = nowUTC.Add(-5 * time.Hour)
-	case "today":
-		ln := nowUTC.In(a.loc)
-		startUTC = time.Date(ln.Year(), ln.Month(), ln.Day(), 0, 0, 0, 0, a.loc).UTC()
-	case "30d":
-		startUTC = nowUTC.Add(-30 * 24 * time.Hour)
-	default:
-		startUTC = nowUTC.Add(-7 * 24 * time.Hour)
-	}
-
-	rows, err := a.store.QueryLocalUsageSince(startUTC, nowUTC)
-	if err != nil {
-		writeAgentError(w, http.StatusInternalServerError, "读取本地缓存失败")
-		return
-	}
-	syncStats, _ := a.store.GetSyncStats()
-
-	a.mu.RLock()
-	extraDirs := append([]string(nil), a.cfg.ExtraDirs...)
-	boundAccounts, effectiveStrict, filterSource := a.cfg.EffectiveAccountFilter()
-	localStrict := true
-	if a.cfg.LocalStrictAccountMatch != nil {
-		localStrict = *a.cfg.LocalStrictAccountMatch
-	}
-	remoteStrict := true
-	if a.cfg.RemoteStrictAccountMatch != nil {
-		remoteStrict = *a.cfg.RemoteStrictAccountMatch
-	}
-	cfgSnapshot := map[string]any{
-		"server_url":                  a.cfg.ServerURL,
-		"has_token":                   a.cfg.Token != "",
-		"token_prefix":                maskToken(a.cfg.Token),
-		"carpool_name":                a.cfg.CarpoolName,
-		"member_email":                a.cfg.MemberEmail,
-		"member_name":                 a.cfg.MemberName,
-		"paused":                      a.cfg.Paused,
-		"extra_dirs":                  a.cfg.ExtraDirs,
-		"listen_addr":                 a.cfg.ListenAddr,
-		"scan_interval_sec":           a.cfg.ScanIntervalSec,
-		"sync_interval_sec":           a.cfg.SyncIntervalSec,
-		"local_bound_accounts":        a.cfg.LocalBoundAccounts,
-		"local_bound_accounts_raw":    scanner.FormatBoundAccounts(a.cfg.LocalBoundAccounts),
-		"local_strict_account_match":  localStrict,
-		"use_local_account_override":  a.cfg.UseLocalAccountOverride,
-		"remote_bound_accounts":       a.cfg.RemoteBoundAccounts,
-		"remote_bound_accounts_raw":   scanner.FormatBoundAccounts(a.cfg.RemoteBoundAccounts),
-		"remote_strict_account_match": remoteStrict,
-		"remote_config_synced_at":     a.cfg.RemoteConfigSyncedAt,
-	}
-	sources := append([]scanner.SourceStatus(nil), a.sourceStatuses...)
-	lastScanAt := a.lastScanAt
-	lastSyncAt := a.lastSyncAt
-	lastSyncError := a.lastSyncError
-	remoteConnected := a.remoteConnected
-	remoteMemberName := a.remoteMemberName
-	remoteMemberEmail := a.remoteMemberEmail
-	remoteCarpoolName := a.remoteCarpoolName
-	remoteBoundConfigured := a.remoteBoundConfigured || len(a.cfg.RemoteBoundAccounts) > 0
-	a.mu.RUnlock()
-
-	a.accountResolver.Refresh(a.defaultRoots, extraDirs)
-	detected := a.accountResolver.CurrentAccount()
-
-	filterActive := len(boundAccounts) > 0
-	currentMatchStatus := "unfiltered"
-	if filterActive {
-		if scanner.MatchesBoundAccounts(detected.Email, boundAccounts, effectiveStrict) {
-			currentMatchStatus = "matched"
-		} else {
-			currentMatchStatus = "mismatched"
-		}
-	}
-
-	var totalCost, geminiCost, claudeCost float64
-	var inTok, cacheTok, outTok int64
-	var eventCount, windowIncludedCount, windowFilteredCount int
-	byModel := make(map[string]*localModelStat)
-
-	for _, row := range rows {
-		if row.AccountFiltered {
-			windowFilteredCount++
-			if accountScope == "bound" {
-				continue
-			}
-		} else {
-			windowIncludedCount++
-		}
-		rp := a.catalog.Resolve(row.Model)
-		cost := pricing.CalcCostUSD(row.InputTokens, row.CacheReadTokens, row.OutputTokens, rp)
-		if rp.Pool == pricing.PoolClaudeGPT {
-			claudeCost += cost
-		} else {
-			geminiCost += cost
-		}
-		if poolFilter != pricing.PoolAll && rp.Pool != poolFilter {
-			continue
-		}
-		totalCost += cost
-		inTok += row.InputTokens
-		cacheTok += row.CacheReadTokens
-		outTok += row.OutputTokens
-		eventCount++
-
-		ms, ok := byModel[row.Model]
-		if !ok {
-			ms = &localModelStat{Model: row.Model, Pool: rp.Pool, Unconfigured: rp.Unconfigured}
-			byModel[row.Model] = ms
-		}
-		ms.CostUSD += cost
-		ms.InputTokens += row.InputTokens
-		ms.CacheReadTokens += row.CacheReadTokens
-		ms.OutputTokens += row.OutputTokens
-		ms.EventCount++
-	}
-
-	models := make([]localModelStat, 0, len(byModel))
-	for _, m := range byModel {
-		cp := *m
-		cp.CostUSD = math.Round(cp.CostUSD*10000) / 10000
-		models = append(models, cp)
-	}
-	sort.Slice(models, func(i, j int) bool {
-		if models[i].CostUSD != models[j].CostUSD {
-			return models[i].CostUSD > models[j].CostUSD
-		}
-		return models[i].Model < models[j].Model
-	})
-
-	cacheHitRate := 0.0
-	if inTok+cacheTok > 0 {
-		cacheHitRate = math.Round(float64(cacheTok)/float64(inTok+cacheTok)*10000) / 100
-	}
-
-	writeAgentJSON(w, http.StatusOK, map[string]any{
-		"version":       version.Version,
-		"os":            runtime.GOOS + "/" + runtime.GOARCH,
-		"window":        window,
-		"pool":          poolFilter,
-		"account_scope": accountScope,
-		"config":        cfgSnapshot,
-		"runtime": map[string]any{
-			"last_scan_at":            lastScanAt,
-			"last_sync_at":            lastSyncAt,
-			"last_sync_error":         lastSyncError,
-			"remote_connected":        remoteConnected,
-			"remote_member_name":      remoteMemberName,
-			"remote_member_email":     remoteMemberEmail,
-			"remote_carpool_name":     remoteCarpoolName,
-			"remote_bound_configured": remoteBoundConfigured,
-		},
-		"account_status": map[string]any{
-			"detected_account":         detected.Email,
-			"detected_account_mask":    detected.Masked,
-			"detected_source":          detected.Source,
-			"filter_active":            filterActive,
-			"filter_source":            filterSource,
-			"effective_bound_accounts": boundAccounts,
-			"effective_bound_raw":      scanner.FormatBoundAccounts(boundAccounts),
-			"effective_strict":         effectiveStrict,
-			"current_match_status":     currentMatchStatus,
-			"included_usage":           syncStats.IncludedUsage,
-			"filtered_usage":           syncStats.AccountFilteredUsage,
-			"window_included_count":    windowIncludedCount,
-			"window_filtered_count":    windowFilteredCount,
-			"account_scope":            accountScope,
-		},
-		"sources":    sources,
-		"sync_stats": syncStats,
-		"local_summary": map[string]any{
-			"total_cost_usd":      math.Round(totalCost*10000) / 10000,
-			"gemini_cost_usd":     math.Round(geminiCost*10000) / 10000,
-			"claude_gpt_cost_usd": math.Round(claudeCost*10000) / 10000,
-			"input_tokens":        inTok,
-			"cache_read_tokens":   cacheTok,
-			"output_tokens":       outTok,
-			"cache_hit_rate":      cacheHitRate,
-			"event_count":         eventCount,
-			"models":              models,
-		},
-	})
-}
-
-func (a *Agent) handleLocalTeam(w http.ResponseWriter, r *http.Request) {
-	a.mu.RLock()
-	serverURL := strings.TrimRight(a.cfg.ServerURL, "/")
-	token := strings.TrimSpace(a.cfg.Token)
-	a.mu.RUnlock()
-
-	if serverURL == "" || token == "" {
-		writeAgentJSON(w, http.StatusOK, map[string]any{
-			"configured": false,
-		})
-		return
-	}
-
-	q := url.Values{}
-	if wParam := r.URL.Query().Get("window"); wParam != "" {
-		q.Set("window", wParam)
-	}
-	if pParam := r.URL.Query().Get("pool"); pParam != "" {
-		q.Set("pool", pParam)
-	}
-
-	req, err := http.NewRequest(http.MethodGet, serverURL+"/api/dashboard?"+q.Encode(), nil)
-	if err != nil {
-		writeAgentError(w, http.StatusBadRequest, "服务端地址格式无效")
-		return
-	}
-	req.Header.Set("Authorization", "Bearer "+token)
-
-	resp, err := a.httpClient.Do(req)
-	if err != nil {
-		writeAgentError(w, http.StatusBadGateway, "无法连接远端服务端: "+err.Error())
-		return
-	}
-	defer resp.Body.Close()
-
-	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
-	if resp.StatusCode != http.StatusOK {
-		w.Header().Set("Content-Type", "application/json; charset=utf-8")
-		w.WriteHeader(resp.StatusCode)
-		_, _ = w.Write(raw)
-		return
-	}
-
-	var parsed any
-	if err := json.Unmarshal(raw, &parsed); err != nil {
-		writeAgentError(w, http.StatusBadGateway, "远端返回数据解析失败")
-		return
-	}
-	writeAgentJSON(w, http.StatusOK, map[string]any{
-		"configured": true,
-		"dashboard":  parsed,
-	})
-}
-
-func (a *Agent) handleLocalJoin(w http.ResponseWriter, r *http.Request) {
-	var req struct {
-		ServerURL   string `json:"server_url"`
-		CarpoolCode string `json:"carpool_code"`
-		Email       string `json:"email"`
-		Name        string `json:"name"`
-	}
-	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 64<<10)).Decode(&req); err != nil {
-		writeAgentError(w, http.StatusBadRequest, "上车参数格式无效")
-		return
-	}
-	res, status, err := a.JoinCarpool(req.ServerURL, req.CarpoolCode, req.Email, req.Name)
-	if err != nil {
-		writeAgentError(w, status, err.Error())
-		return
-	}
-	if status == 0 {
-		status = http.StatusCreated
-	}
-	writeAgentJSON(w, status, map[string]any{
-		"ok":   true,
-		"join": res,
-	})
-}
-
-func (a *Agent) handleLocalLeave(w http.ResponseWriter, r *http.Request) {
-	var req struct {
-		ClearServerURL bool `json:"clear_server_url"`
-	}
-	_ = json.NewDecoder(http.MaxBytesReader(w, r.Body, 64<<10)).Decode(&req)
-
-	a.mu.Lock()
-	if req.ClearServerURL {
-		a.cfg.ServerURL = ""
-	}
-	a.cfg.Token = ""
-	a.cfg.CarpoolName = ""
-	a.cfg.MemberEmail = ""
-	a.cfg.MemberName = ""
-	a.cfg.RemoteBoundAccounts = []string{}
-	a.cfg.RemoteConfigSyncedAt = ""
-	a.cfg.Normalize()
-	a.remoteConnected = false
-	a.remoteCarpoolName = ""
-	a.remoteMemberEmail = ""
-	a.remoteMemberName = ""
-	a.remoteBoundConfigured = false
-	a.lastSyncError = ""
-	newBound, newStrict, _ := a.cfg.EffectiveAccountFilter()
-	var saveErr error
-	if a.cfgPath != "" {
-		saveErr = config.SaveAgentConfig(a.cfgPath, a.cfg)
-	}
-	a.mu.Unlock()
-
-	if saveErr != nil {
-		writeAgentError(w, http.StatusInternalServerError, "保存本地配置失败")
-		return
-	}
-	_, _, _ = a.store.ReevaluateAccountFilter(newBound, newStrict)
-	writeAgentJSON(w, http.StatusOK, map[string]any{"ok": true})
-}
-
-type updateConfigRequest struct {
-	ServerURL               string   `json:"server_url"`
-	Token                   string   `json:"token"`
-	ClearToken              bool     `json:"clear_token"`
-	Paused                  *bool    `json:"paused"`
-	ExtraDirs               []string `json:"extra_dirs"`
-	LocalBoundAccounts      *string  `json:"local_bound_accounts"`
-	LocalStrictAccountMatch *bool    `json:"local_strict_account_match"`
-	UseLocalAccountOverride *bool    `json:"use_local_account_override"`
-}
-
-func (a *Agent) handleUpdateConfig(w http.ResponseWriter, r *http.Request) {
-	var req updateConfigRequest
-	if err := json.NewDecoder(http.MaxBytesReader(nil, r.Body, 1<<20)).Decode(&req); err != nil {
-		writeAgentError(w, http.StatusBadRequest, "配置参数无效")
-		return
-	}
-
-	a.mu.Lock()
-	oldBound, oldStrict, _ := a.cfg.EffectiveAccountFilter()
-	a.cfg.ServerURL = strings.TrimRight(strings.TrimSpace(req.ServerURL), "/")
-	if req.ClearToken {
-		a.cfg.Token = ""
-		a.cfg.CarpoolName = ""
-		a.cfg.MemberEmail = ""
-		a.cfg.MemberName = ""
-		a.cfg.RemoteBoundAccounts = []string{}
-		a.cfg.RemoteConfigSyncedAt = ""
-		a.remoteConnected = false
-		a.remoteCarpoolName = ""
-		a.remoteMemberEmail = ""
-		a.remoteMemberName = ""
-		a.remoteBoundConfigured = false
-	} else if strings.TrimSpace(req.Token) != "" {
-		a.cfg.Token = strings.TrimSpace(req.Token)
-	}
-	if req.Paused != nil {
-		a.cfg.Paused = *req.Paused
-	}
-	if req.ExtraDirs != nil {
-		a.cfg.ExtraDirs = req.ExtraDirs
-	}
-	if req.LocalBoundAccounts != nil {
-		a.cfg.LocalBoundAccounts = scanner.ParseBoundAccounts(*req.LocalBoundAccounts)
-	}
-	if req.LocalStrictAccountMatch != nil {
-		v := *req.LocalStrictAccountMatch
-		a.cfg.LocalStrictAccountMatch = &v
-	}
-	if req.UseLocalAccountOverride != nil {
-		a.cfg.UseLocalAccountOverride = *req.UseLocalAccountOverride
-	}
-	a.cfg.Normalize()
-	newBound, newStrict, _ := a.cfg.EffectiveAccountFilter()
-	filterChanged := !stringSlicesEqual(oldBound, newBound) || oldStrict != newStrict
-
-	var saveErr error
-	if a.cfgPath != "" {
-		saveErr = config.SaveAgentConfig(a.cfgPath, a.cfg)
-	}
-	a.mu.Unlock()
-
-	if saveErr != nil {
-		writeAgentError(w, http.StatusInternalServerError, "保存本地配置失败: "+saveErr.Error())
-		return
-	}
-
-	if filterChanged {
-		_, _, _ = a.store.ReevaluateAccountFilter(newBound, newStrict)
-	}
-	_, _ = a.ScanOnce()
-	syncErr := a.SyncOnce()
-	resp := map[string]any{"ok": true}
-	if syncErr != nil {
-		resp["sync_warning"] = syncErr.Error()
-	}
-	writeAgentJSON(w, http.StatusOK, resp)
-}
-
-func (a *Agent) handleTogglePause(w http.ResponseWriter, r *http.Request) {
-	var req struct {
-		Paused bool `json:"paused"`
-	}
-	if err := json.NewDecoder(http.MaxBytesReader(nil, r.Body, 1<<20)).Decode(&req); err != nil {
-		writeAgentError(w, http.StatusBadRequest, "参数无效")
-		return
-	}
-	a.mu.Lock()
-	a.cfg.Paused = req.Paused
-	if a.cfgPath != "" {
-		_ = config.SaveAgentConfig(a.cfgPath, a.cfg)
-	}
-	a.mu.Unlock()
-
-	// 立即同步一次状态（若暂停则只发空心跳告知服务端“已暂停”）。
-	_ = a.SyncOnce()
-
-	writeAgentJSON(w, http.StatusOK, map[string]any{
-		"ok":     true,
-		"paused": req.Paused,
-	})
-}
-
-func (a *Agent) handleManualSync(w http.ResponseWriter, r *http.Request) {
-	_ = a.pullRemoteConfigIfConfigured()
-	scanSummary, scanErr := a.ScanOnce()
-	syncErr := a.SyncOnce()
-	resp := map[string]any{
-		"ok":           scanErr == nil && syncErr == nil,
-		"scan_summary": scanSummary,
-	}
-	if scanErr != nil {
-		resp["scan_error"] = scanErr.Error()
-	}
-	if syncErr != nil {
-		resp["sync_error"] = syncErr.Error()
-	}
-	writeAgentJSON(w, http.StatusOK, resp)
-}
-
-func (a *Agent) handleRescan(w http.ResponseWriter, r *http.Request) {
-	_ = a.pullRemoteConfigIfConfigured()
-	scanSummary, scanErr := a.RescanAll()
-	syncErr := a.SyncOnce()
-	resp := map[string]any{
-		"ok":           scanErr == nil && syncErr == nil,
-		"scan_summary": scanSummary,
-	}
-	if scanErr != nil {
-		resp["scan_error"] = scanErr.Error()
-	}
-	if syncErr != nil {
-		resp["sync_error"] = syncErr.Error()
-	}
-	writeAgentJSON(w, http.StatusOK, resp)
 }
 
 func stringSlicesEqual(a, b []string) bool {
@@ -1203,62 +1084,4 @@ func stringSlicesEqual(a, b []string) bool {
 		}
 	}
 	return true
-}
-
-func (a *Agent) handleLocalCalibrate(w http.ResponseWriter, r *http.Request) {
-	a.mu.RLock()
-	serverURL := strings.TrimRight(a.cfg.ServerURL, "/")
-	token := strings.TrimSpace(a.cfg.Token)
-	a.mu.RUnlock()
-
-	if serverURL == "" || token == "" {
-		writeAgentError(w, http.StatusBadRequest, "请先绑定远端服务端与专属 Token 再提交全队限流校准")
-		return
-	}
-	body, err := io.ReadAll(io.LimitReader(r.Body, 1<<20))
-	if err != nil {
-		writeAgentError(w, http.StatusBadRequest, "读取请求失败")
-		return
-	}
-
-	req, err := http.NewRequest(http.MethodPost, serverURL+"/api/calibrations", bytes.NewReader(body))
-	if err != nil {
-		writeAgentError(w, http.StatusBadRequest, "服务端地址无效")
-		return
-	}
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Authorization", "Bearer "+token)
-
-	resp, err := a.httpClient.Do(req)
-	if err != nil {
-		writeAgentError(w, http.StatusBadGateway, "连接远端服务端失败: "+err.Error())
-		return
-	}
-	defer resp.Body.Close()
-
-	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
-	w.Header().Set("Content-Type", "application/json; charset=utf-8")
-	w.WriteHeader(resp.StatusCode)
-	_, _ = w.Write(raw)
-}
-
-func maskToken(tok string) string {
-	t := strings.TrimSpace(tok)
-	if t == "" {
-		return ""
-	}
-	if len(t) <= 12 {
-		return t + "..."
-	}
-	return t[:12] + "..."
-}
-
-func writeAgentJSON(w http.ResponseWriter, status int, payload any) {
-	w.Header().Set("Content-Type", "application/json; charset=utf-8")
-	w.WriteHeader(status)
-	_ = json.NewEncoder(w).Encode(payload)
-}
-
-func writeAgentError(w http.ResponseWriter, status int, msg string) {
-	writeAgentJSON(w, status, map[string]any{"error": msg})
 }
