@@ -21,8 +21,17 @@ const (
 	maxIngestBodyBytes  = 1 << 20  // 采集器上报接口上限 1 MiB
 	maxIngestBatchItems = 500      // 单批上报记录上限 500 条
 
-	strictCSPHeader = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; font-src 'self'; object-src 'none'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'"
+	strictCSPHeader      = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; font-src 'self'; object-src 'none'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'"
+	noCacheControlHeader = "no-store, no-cache, must-revalidate"
 )
+
+// setNoCacheHeaders 禁止 CDN（如 Cloudflare）与浏览器缓存前端页面及静态脚本/样式，避免升级后前后端资源版本错配。
+func setNoCacheHeaders(w http.ResponseWriter) {
+	h := w.Header()
+	h.Set("Cache-Control", noCacheControlHeader)
+	h.Set("Pragma", "no-cache")
+	h.Set("Expires", "0")
+}
 
 // securityHeadersMiddleware 为所有响应统一注入防 XSS / 点击劫持 / MIME 嗅探安全头。
 func securityHeadersMiddleware(next http.Handler) http.Handler {

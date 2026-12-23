@@ -68,7 +68,17 @@ type JoinResult struct {
 	Reclaimed         bool   `json:"reclaimed"`
 }
 
-const agentStrictCSPHeader = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; font-src 'self'; object-src 'none'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'"
+const (
+	agentStrictCSPHeader      = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; font-src 'self'; object-src 'none'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'"
+	agentNoCacheControlHeader = "no-store, no-cache, must-revalidate"
+)
+
+func setAgentNoCacheHeaders(w http.ResponseWriter) {
+	h := w.Header()
+	h.Set("Cache-Control", agentNoCacheControlHeader)
+	h.Set("Pragma", "no-cache")
+	h.Set("Expires", "0")
+}
 
 // New 创建采集器实例。
 func New(cfg *config.AgentConfig, store *storage.AgentStore, opts Options) *Agent {
@@ -694,7 +704,10 @@ func (a *Agent) registerRoutes() {
 		w.WriteHeader(http.StatusNoContent)
 	})
 	fileServer := http.StripPrefix("/static/", http.FileServer(a.staticFS))
-	a.mux.Handle("GET /static/", fileServer)
+	a.mux.HandleFunc("GET /static/", func(w http.ResponseWriter, r *http.Request) {
+		setAgentNoCacheHeaders(w)
+		fileServer.ServeHTTP(w, r)
+	})
 	a.mux.HandleFunc("GET /", func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/" {
 			http.NotFound(w, r)
@@ -705,6 +718,7 @@ func (a *Agent) registerRoutes() {
 			http.Error(w, "客户端页面缺失", http.StatusInternalServerError)
 			return
 		}
+		setAgentNoCacheHeaders(w)
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
 		_, _ = w.Write(data)
 	})

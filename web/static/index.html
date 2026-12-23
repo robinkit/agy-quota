@@ -5,9 +5,28 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>AGY 拼车额度监控</title>
   <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%232563eb'/%3E%3Ctext x='16' y='21' text-anchor='middle' font-family='sans-serif' font-weight='700' font-size='14' fill='white'%3EAQ%3C/text%3E%3C/svg%3E" />
-  <link rel="stylesheet" href="/static/css/style.css" />
+  <link rel="stylesheet" href="/static/css/style.css?v=0.4.1" />
 </head>
 <body>
+  <!-- 首屏加载兜底：脚本尚未执行或加载失败时避免双 hidden 白屏 -->
+  <div id="boot-view" class="login-shell" role="status" aria-live="polite">
+    <section class="card login-card">
+      <div class="login-header" style="margin-bottom:10px">
+        <div class="brand-mark">AQ</div>
+        <div>
+          <div class="brand-title">AGY 拼车额度监控</div>
+          <div class="brand-sub">正在加载界面，请稍候...</div>
+        </div>
+      </div>
+      <noscript>
+        <div class="error-text" style="margin-top:8px">当前浏览器未启用 JavaScript，请开启后刷新页面。</div>
+      </noscript>
+      <div class="hint boot-slow-hint" style="margin-top:8px">
+        若长时间停留在此页面，可能是浏览器或网络节点缓存了旧版脚本，请按 Ctrl+F5（macOS 为 Cmd+Shift+R）强制刷新。
+      </div>
+    </section>
+  </div>
+
   <!-- 首屏：输入拼车码进入车队主页 -->
   <main id="login-view" class="login-shell hidden">
     <section class="card login-card">
@@ -504,6 +523,6 @@
     </div>
   </div>
 
-  <script type="module" src="/static/js/server.js"></script>
+  <script type="module" src="/static/js/server.js?v=0.4.1"></script>
 </body>
 </html>

@@ -134,12 +134,15 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("POST /api/owner/switch-carpool", s.requireOwner(s.handleOwnerSwitchCarpool))
 	s.mux.HandleFunc("DELETE /api/owner/carpools/{id}", s.requireOwner(s.handleOwnerDeleteCarpool))
 
-	// 内嵌前端静态资源
+	// 内嵌前端静态资源（显式禁用 CDN 与浏览器缓存，防止升级后新 HTML 匹配旧版 JS/CSS 导致白屏）
 	s.mux.HandleFunc("GET /favicon.ico", func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusNoContent)
 	})
 	fileServer := http.StripPrefix("/static/", http.FileServer(s.staticFS))
-	s.mux.Handle("GET /static/", fileServer)
+	s.mux.HandleFunc("GET /static/", func(w http.ResponseWriter, r *http.Request) {
+		setNoCacheHeaders(w)
+		fileServer.ServeHTTP(w, r)
+	})
 	s.mux.HandleFunc("GET /", func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/" {
 			http.NotFound(w, r)
@@ -150,6 +153,7 @@ func (s *Server) registerRoutes() {
 			http.Error(w, "前端资源缺失", http.StatusInternalServerError)
 			return
 		}
+		setNoCacheHeaders(w)
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
 		_, _ = w.Write(data)
 	})

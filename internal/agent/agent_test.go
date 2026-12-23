@@ -17,6 +17,7 @@ import (
 	"github.com/agy-quota/agy-quota/internal/scanner"
 	"github.com/agy-quota/agy-quota/internal/server"
 	"github.com/agy-quota/agy-quota/internal/storage"
+	"github.com/agy-quota/agy-quota/internal/version"
 )
 
 func TestAgentOneClickCarpoolJoinScanSyncAndPauseIsolation(t *testing.T) {
@@ -315,6 +316,60 @@ func TestAgentAccountFilterSyncPrivacyAndReevaluation(t *testing.T) {
 	for _, ev := range evLoose {
 		if ev.StepIndex == 2 {
 			t.Fatalf("personal account record step 2 MUST NEVER be uploaded even in loose mode!")
+		}
+	}
+}
+
+func TestAgentStaticAssetsNoCacheHeadersAndVersionedQueries(t *testing.T) {
+	agentStore, err := storage.OpenAgentStore(filepath.Join(t.TempDir(), "local.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer agentStore.Close()
+
+	ag := New(config.DefaultAgentConfig(), agentStore, Options{
+		DefaultRoots: []scanner.SourceRoot{},
+	})
+
+	v := version.Version
+	paths := []string{
+		"/",
+		"/static/js/agent.js",
+		"/static/js/agent.js?v=" + v,
+		"/static/css/style.css?v=" + v,
+	}
+	for _, p := range paths {
+		rec := httptest.NewRecorder()
+		ag.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, p, nil))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("agent GET %s want 200, got %d", p, rec.Code)
+		}
+		if cc := rec.Header().Get("Cache-Control"); cc != agentNoCacheControlHeader {
+			t.Fatalf("agent GET %s Cache-Control want %q, got %q", p, agentNoCacheControlHeader, cc)
+		}
+		if rec.Header().Get("Pragma") != "no-cache" {
+			t.Fatalf("agent GET %s Pragma want no-cache, got %q", p, rec.Header().Get("Pragma"))
+		}
+		if rec.Header().Get("Expires") != "0" {
+			t.Fatalf("agent GET %s Expires want 0, got %q", p, rec.Header().Get("Expires"))
+		}
+
+		body := rec.Body.String()
+		switch p {
+		case "/":
+			wantCSS := `href="/static/css/style.css?v=` + v + `"`
+			wantJS := `src="/static/js/agent.js?v=` + v + `"`
+			if !strings.Contains(body, wantCSS) {
+				t.Fatalf("agent.html missing versioned CSS ref %s", wantCSS)
+			}
+			if !strings.Contains(body, wantJS) {
+				t.Fatalf("agent.html missing versioned JS ref %s", wantJS)
+			}
+		case "/static/js/agent.js":
+			wantImport := `'/static/js/utils.js?v=` + v + `'`
+			if !strings.Contains(body, wantImport) {
+				t.Fatalf("agent.js missing versioned utils.js import %s", wantImport)
+			}
 		}
 	}
 }

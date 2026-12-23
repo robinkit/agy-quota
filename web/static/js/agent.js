@@ -9,7 +9,7 @@ import {
   poolLabel,
   renderMemberCardHTML,
   showToast,
-} from '/static/js/utils.js';
+} from '/static/js/utils.js?v=0.4.1';
 
 const state = {
   window: '7d',
@@ -19,15 +19,43 @@ const state = {
   configLoaded: false,
 };
 
+function byId(id) {
+  return document.getElementById(id);
+}
+
+function on(id, event, fn) {
+  const el = byId(id);
+  if (!el) {
+    console.warn(`[agy-quota-agent] 缺少预期 DOM 节点 #${id}，已跳过 ${event} 绑定`);
+    return null;
+  }
+  el.addEventListener(event, fn);
+  return el;
+}
+
 async function init() {
-  bindEvents();
-  await refreshAll();
+  try {
+    try {
+      bindEvents();
+    } catch (err) {
+      console.error('[agy-quota-agent] bindEvents 初始化异常:', err);
+    }
+    await refreshAll();
+  } catch (err) {
+    console.error('[agy-quota-agent] 页面初始化异常:', err);
+    const alertEl = byId('agent-alert');
+    if (alertEl) {
+      alertEl.className = 'banner banner-warn';
+      alertEl.textContent = `界面初始化异常（${err?.message || '请刷新页面重试'}），请按 Ctrl+F5 强制刷新`;
+      alertEl.classList.remove('hidden');
+    }
+  }
 }
 
 function bindEvents() {
   // 拼车码输入框自动去空格转大写
-  const codeEl = document.getElementById('join-carpool-code');
-  codeEl.addEventListener('input', () => {
+  const codeEl = on('join-carpool-code', 'input', () => {
+    if (!codeEl) return;
     const pos = codeEl.selectionStart;
     const norm = codeEl.value.toUpperCase().replace(/\s+/g, '');
     if (codeEl.value !== norm) {
@@ -39,40 +67,48 @@ function bindEvents() {
   });
 
   // 拼车码 + 个人 Google 邮箱一键上车
-  document.getElementById('agent-join-form').addEventListener('submit', async (e) => {
+  on('agent-join-form', 'submit', async (e) => {
     e.preventDefault();
-    const errEl = document.getElementById('agent-join-error');
-    const btn = document.getElementById('btn-agent-join');
-    errEl.classList.add('hidden');
-    btn.disabled = true;
-    btn.textContent = '上车中...';
+    const errEl = byId('agent-join-error');
+    const btn = byId('btn-agent-join');
+    errEl?.classList.add('hidden');
+    if (btn) {
+      btn.disabled = true;
+      btn.textContent = '上车中...';
+    }
     try {
       const res = await apiFetch('/api/local/join', {
         method: 'POST',
         body: JSON.stringify({
-          server_url: document.getElementById('join-server-url').value.trim(),
-          carpool_code: codeEl.value.trim(),
-          email: document.getElementById('join-member-email').value.trim(),
-          name: document.getElementById('join-member-name').value.trim(),
+          server_url: (byId('join-server-url')?.value || '').trim(),
+          carpool_code: (codeEl?.value || '').trim(),
+          email: (byId('join-member-email')?.value || '').trim(),
+          name: (byId('join-member-name')?.value || '').trim(),
         }),
       });
-      codeEl.value = '';
-      document.getElementById('join-member-email').value = '';
-      document.getElementById('join-member-name').value = '';
+      if (codeEl) codeEl.value = '';
+      const emailEl = byId('join-member-email');
+      const nameEl = byId('join-member-name');
+      if (emailEl) emailEl.value = '';
+      if (nameEl) nameEl.value = '';
       state.configLoaded = false;
       showToast(`已成功同步到「${res.join.carpool_name}」（${res.join.member_name} / ${res.join.member_email}）`);
       await refreshAll();
     } catch (err) {
-      errEl.textContent = err.message;
-      errEl.classList.remove('hidden');
+      if (errEl) {
+        errEl.textContent = err.message;
+        errEl.classList.remove('hidden');
+      }
     } finally {
-      btn.disabled = false;
-      btn.textContent = '一键上车';
+      if (btn) {
+        btn.disabled = false;
+        btn.textContent = '一键上车';
+      }
     }
   });
 
   // 退出当前车队 / 切换车队
-  document.getElementById('btn-leave-carpool').addEventListener('click', async () => {
+  on('btn-leave-carpool', 'click', async () => {
     if (!confirm('确认退出当前车队？本机保存的设备 Token 将被清除（不会删除本地扫描缓存）。')) return;
     try {
       await apiFetch('/api/local/leave', {
@@ -87,7 +123,7 @@ function bindEvents() {
     }
   });
 
-  document.getElementById('agent-window-filter').addEventListener('click', (e) => {
+  on('agent-window-filter', 'click', (e) => {
     const btn = e.target.closest('button[data-window]');
     if (!btn) return;
     state.window = btn.dataset.window;
@@ -95,7 +131,7 @@ function bindEvents() {
     refreshAll();
   });
 
-  document.getElementById('agent-pool-filter').addEventListener('click', (e) => {
+  on('agent-pool-filter', 'click', (e) => {
     const btn = e.target.closest('button[data-pool]');
     if (!btn) return;
     state.pool = btn.dataset.pool;
@@ -103,7 +139,7 @@ function bindEvents() {
     refreshAll();
   });
 
-  document.getElementById('agent-scope-filter').addEventListener('click', (e) => {
+  on('agent-scope-filter', 'click', (e) => {
     const btn = e.target.closest('button[data-scope]');
     if (!btn) return;
     state.accountScope = btn.dataset.scope;
@@ -111,10 +147,12 @@ function bindEvents() {
     refreshAll();
   });
 
-  document.getElementById('btn-rescan-local').addEventListener('click', async () => {
-    const btn = document.getElementById('btn-rescan-local');
-    btn.disabled = true;
-    btn.textContent = '重扫中...';
+  on('btn-rescan-local', 'click', async () => {
+    const btn = byId('btn-rescan-local');
+    if (btn) {
+      btn.disabled = true;
+      btn.textContent = '重扫中...';
+    }
     try {
       const res = await apiFetch('/api/local/rescan', { method: 'POST' });
       const inc = res.scan_summary?.usage_included || 0;
@@ -124,12 +162,14 @@ function bindEvents() {
     } catch (err) {
       showToast(err.message, true);
     } finally {
-      btn.disabled = false;
-      btn.textContent = '重新扫描本机';
+      if (btn) {
+        btn.disabled = false;
+        btn.textContent = '重新扫描本机';
+      }
     }
   });
 
-  document.getElementById('btn-pause-toggle').addEventListener('click', async () => {
+  on('btn-pause-toggle', 'click', async () => {
     const nextPaused = !state.paused;
     try {
       await apiFetch('/api/local/pause', {
@@ -144,9 +184,9 @@ function bindEvents() {
     }
   });
 
-  document.getElementById('btn-manual-sync').addEventListener('click', async () => {
-    const btn = document.getElementById('btn-manual-sync');
-    btn.disabled = true;
+  on('btn-manual-sync', 'click', async () => {
+    const btn = byId('btn-manual-sync');
+    if (btn) btn.disabled = true;
     try {
       const res = await apiFetch('/api/local/sync', { method: 'POST' });
       const added = res.scan_summary?.usage_added || 0;
@@ -159,14 +199,14 @@ function bindEvents() {
     } catch (err) {
       showToast(err.message, true);
     } finally {
-      btn.disabled = false;
+      if (btn) btn.disabled = false;
     }
   });
 
   // 高级配置表单（手动粘贴设备 Token / 自定义目录 / 本机过滤覆盖）
-  document.getElementById('agent-config-form').addEventListener('submit', async (e) => {
+  on('agent-config-form', 'submit', async (e) => {
     e.preventDefault();
-    const extraDirs = document.getElementById('cfg-extra-dirs').value
+    const extraDirs = (byId('cfg-extra-dirs')?.value || '')
       .split(/\r?\n/)
       .map((s) => s.trim())
       .filter(Boolean);
@@ -174,15 +214,16 @@ function bindEvents() {
       const res = await apiFetch('/api/local/config', {
         method: 'POST',
         body: JSON.stringify({
-          server_url: document.getElementById('cfg-server-url').value.trim(),
-          token: document.getElementById('cfg-token').value.trim(),
+          server_url: (byId('cfg-server-url')?.value || '').trim(),
+          token: (byId('cfg-token')?.value || '').trim(),
           extra_dirs: extraDirs,
-          local_bound_accounts: document.getElementById('cfg-local-bound-accounts').value.trim(),
-          local_strict_account_match: document.getElementById('cfg-local-strict-match').checked,
-          use_local_account_override: document.getElementById('cfg-use-local-override').checked,
+          local_bound_accounts: (byId('cfg-local-bound-accounts')?.value || '').trim(),
+          local_strict_account_match: Boolean(byId('cfg-local-strict-match')?.checked),
+          use_local_account_override: Boolean(byId('cfg-use-local-override')?.checked),
         }),
       });
-      document.getElementById('cfg-token').value = '';
+      const tokenEl = byId('cfg-token');
+      if (tokenEl) tokenEl.value = '';
       if (res.sync_warning) {
         showToast(`配置已保存，但连接远端失败：${res.sync_warning}`, true);
       } else {
@@ -195,7 +236,7 @@ function bindEvents() {
     }
   });
 
-  document.getElementById('btn-clear-remote').addEventListener('click', async () => {
+  on('btn-clear-remote', 'click', async () => {
     try {
       await apiFetch('/api/local/leave', {
         method: 'POST',
@@ -209,29 +250,30 @@ function bindEvents() {
     }
   });
 
-  document.getElementById('btn-agent-calibrate').addEventListener('click', () => {
-    document.getElementById('agent-cal-modal').classList.remove('hidden');
+  on('btn-agent-calibrate', 'click', () => {
+    byId('agent-cal-modal')?.classList.remove('hidden');
   });
-  document.getElementById('btn-close-agent-cal').addEventListener('click', () => {
-    document.getElementById('agent-cal-modal').classList.add('hidden');
+  on('btn-close-agent-cal', 'click', () => {
+    byId('agent-cal-modal')?.classList.add('hidden');
   });
-  document.getElementById('btn-cancel-agent-cal').addEventListener('click', () => {
-    document.getElementById('agent-cal-modal').classList.add('hidden');
+  on('btn-cancel-agent-cal', 'click', () => {
+    byId('agent-cal-modal')?.classList.add('hidden');
   });
-  document.getElementById('agent-cal-form').addEventListener('submit', async (e) => {
+  on('agent-cal-form', 'submit', async (e) => {
     e.preventDefault();
     try {
       const res = await apiFetch('/api/local/calibrate', {
         method: 'POST',
         body: JSON.stringify({
-          pool: document.getElementById('acal-pool').value,
-          window_type: document.getElementById('acal-window').value,
-          note: document.getElementById('acal-note').value.trim(),
-          adopt: document.getElementById('acal-adopt').checked,
+          pool: byId('acal-pool')?.value,
+          window_type: byId('acal-window')?.value,
+          note: (byId('acal-note')?.value || '').trim(),
+          adopt: Boolean(byId('acal-adopt')?.checked),
         }),
       });
-      document.getElementById('acal-note').value = '';
-      document.getElementById('agent-cal-modal').classList.add('hidden');
+      const noteEl = byId('acal-note');
+      if (noteEl) noteEl.value = '';
+      byId('agent-cal-modal')?.classList.add('hidden');
       showToast(`已提交校准样本：${fmtUSD(res.calibration.total_cost_usd)}`);
       await refreshAll();
     } catch (err) {
@@ -497,4 +539,6 @@ function renderTeamSection(res) {
   box.innerHTML = `<div class="members-grid">${membersHTML}</div>`;
 }
 
-init();
+init().catch((err) => {
+  console.error('[agy-quota-agent] 启动兜底捕获:', err);
+});

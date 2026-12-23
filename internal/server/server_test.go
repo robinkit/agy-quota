@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
+	"io"
 	"math"
 	"net/http"
 	"net/http/httptest"
@@ -18,6 +19,7 @@ import (
 	"github.com/agy-quota/agy-quota/internal/pricing"
 	"github.com/agy-quota/agy-quota/internal/scanner"
 	"github.com/agy-quota/agy-quota/internal/storage"
+	"github.com/agy-quota/agy-quota/internal/version"
 )
 
 func TestCarpoolEmailBoardingUnlimitedSeatsManualLockAndProfileEdit(t *testing.T) {
@@ -884,4 +886,73 @@ func fetchDashboardWithCookie(t *testing.T, url string, c *http.Cookie) Dashboar
 		t.Fatal(err)
 	}
 	return out
+}
+
+func TestStaticAssetsNoCacheHeadersAndVersionedAssetQueries(t *testing.T) {
+	store, err := storage.OpenServerStore(filepath.Join(t.TempDir(), "srv.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	if _, err := store.EnsureBootstrap(""); err != nil {
+		t.Fatal(err)
+	}
+	ts := httptest.NewServer(New(store))
+	defer ts.Close()
+
+	v := version.Version
+	paths := []string{
+		"/",
+		"/static/js/server.js",
+		"/static/js/server.js?v=" + v,
+		"/static/js/utils.js?v=" + v,
+		"/static/css/style.css?v=" + v,
+	}
+	for _, p := range paths {
+		resp, err := http.Get(ts.URL + p)
+		if err != nil {
+			t.Fatalf("GET %s failed: %v", p, err)
+		}
+		body, _ := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("GET %s want 200, got %d", p, resp.StatusCode)
+		}
+		cc := resp.Header.Get("Cache-Control")
+		if cc != noCacheControlHeader {
+			t.Fatalf("GET %s Cache-Control want %q, got %q", p, noCacheControlHeader, cc)
+		}
+		if strings.Contains(strings.ToLower(cc), "max-age") {
+			t.Fatalf("GET %s Cache-Control must not contain max-age: %q", p, cc)
+		}
+		if resp.Header.Get("Pragma") != "no-cache" {
+			t.Fatalf("GET %s Pragma want no-cache, got %q", p, resp.Header.Get("Pragma"))
+		}
+		if resp.Header.Get("Expires") != "0" {
+			t.Fatalf("GET %s Expires want 0, got %q", p, resp.Header.Get("Expires"))
+		}
+
+		text := string(body)
+		switch p {
+		case "/":
+			wantCSS := `href="/static/css/style.css?v=` + v + `"`
+			wantJS := `src="/static/js/server.js?v=` + v + `"`
+			if !strings.Contains(text, wantCSS) {
+				t.Fatalf("index.html missing versioned CSS ref %s", wantCSS)
+			}
+			if !strings.Contains(text, wantJS) {
+				t.Fatalf("index.html missing versioned JS ref %s", wantJS)
+			}
+			if !strings.Contains(text, `id="boot-view"`) {
+				t.Fatalf("index.html missing anti-blank boot-view fallback")
+			}
+		case "/static/js/server.js":
+			wantImport := `'/static/js/utils.js?v=` + v + `'`
+			if !strings.Contains(text, wantImport) {
+				t.Fatalf("server.js missing versioned utils.js import %s", wantImport)
+			}
+		}
+	}
 }

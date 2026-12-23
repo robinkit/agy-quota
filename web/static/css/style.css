@@ -716,6 +716,24 @@ tr:last-child td {
   padding: 20px;
 }
 
+.boot-slow-hint {
+  opacity: 0;
+  animation: bootHintReveal 0.25s ease 3.5s forwards;
+}
+
+@keyframes bootHintReveal {
+  to {
+    opacity: 1;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .boot-slow-hint {
+    animation: none;
+    opacity: 1;
+  }
+}
+
 .login-card {
   width: 100%;
   max-width: 440px;
