@@ -12,7 +12,7 @@ import {
   normalizeServerUrl,
   saveConfig,
 } from '../src/config.mjs';
-import { isAllowedHostHeader } from '../src/http-server.mjs';
+import { isAllowedHostHeader, originAllowed } from '../src/http-server.mjs';
 import { hashSessionId } from '../src/scanner.mjs';
 
 /**
@@ -507,7 +507,7 @@ test('EADDRINUSE 端口冲突退避重试与热重启无缝接管', async () => 
 });
 
 test('http-server 托管 dashboard.html、安全响应头、随机令牌鉴权与跨 Host 拒绝', async () => {
-  // 1. Host 白名单纯函数单元测试
+  // 1. Host 白名单与 Origin 白名单纯函数单元测试
   assert.equal(isAllowedHostHeader('127.0.0.1:3498', 3498), true);
   assert.equal(isAllowedHostHeader('localhost:3498', 3498), true);
   assert.equal(isAllowedHostHeader('[::1]:3498', 3498), true);
@@ -516,6 +516,16 @@ test('http-server 托管 dashboard.html、安全响应头、随机令牌鉴权�
   assert.equal(isAllowedHostHeader('evil.com:3498', 3498), false);
   assert.equal(isAllowedHostHeader('127.0.0.1.evil.com:3498', 3498), false);
   assert.equal(isAllowedHostHeader('', 3498), false);
+
+  assert.equal(originAllowed(undefined, 3498), true);
+  assert.equal(originAllowed(undefined, 3498, { required: true }), false);
+  assert.equal(originAllowed('null', 3498, { required: true }), true);
+  assert.equal(originAllowed('http://127.0.0.1:3498', 3498, { required: true }), true);
+  assert.equal(originAllowed('http://localhost:3498', 3498, { required: true }), true);
+  assert.equal(originAllowed('http://[::1]:3498', 3498, { required: true }), true);
+  assert.equal(originAllowed('http://127.0.0.1:9999', 3498, { required: true }), false);
+  assert.equal(originAllowed('https://evil.example', 3498, { required: true }), false);
+  assert.equal(originAllowed('', 3498, { required: true }), false);
 
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-sec-test-'));
   try {
@@ -580,13 +590,81 @@ test('http-server 托管 dashboard.html、安全响应头、随机令牌鉴权�
       const okBody = await okStatus.json();
       assert.equal(okBody.plugin_id, 'agy-quota');
 
-      // OPTIONS 预检拒绝且不暴露 ACAO
-      const optRes = await fetch(`${inst.url}/api/config`, {
+      // 4.1 真实 Magpie 沙盒 iframe（Origin: null）预检 + 带令牌放行 + 无/错令牌拦截
+      const nullOptRes = await fetch(`${inst.url}/api/status`, {
         method: 'OPTIONS',
-        headers: { Origin: 'https://evil.example.com' },
+        headers: {
+          Origin: 'null',
+          'Access-Control-Request-Method': 'GET',
+          'Access-Control-Request-Headers': 'x-agy-quota-token',
+        },
+      });
+      assert.equal(nullOptRes.status, 204);
+      assert.equal(nullOptRes.headers.get('access-control-allow-origin'), 'null');
+      assert.match(nullOptRes.headers.get('access-control-allow-methods') || '', /GET/);
+      assert.match(nullOptRes.headers.get('access-control-allow-methods') || '', /POST/);
+      assert.match(nullOptRes.headers.get('access-control-allow-methods') || '', /OPTIONS/);
+      assert.match(nullOptRes.headers.get('access-control-allow-headers') || '', /x-agy-quota-token/i);
+      assert.equal(nullOptRes.headers.get('access-control-allow-private-network'), 'true');
+      assert.equal(nullOptRes.headers.get('access-control-max-age'), '600');
+      assert.equal(nullOptRes.headers.get('vary'), 'Origin');
+
+      const nullGetOk = await fetch(`${inst.url}/api/status`, {
+        headers: { Origin: 'null', 'x-agy-quota-token': token },
+      });
+      assert.equal(nullGetOk.status, 200);
+      assert.equal(nullGetOk.headers.get('access-control-allow-origin'), 'null');
+      assert.equal(nullGetOk.headers.get('vary'), 'Origin');
+
+      const nullPostOk = await fetch(`${inst.url}/api/pause`, {
+        method: 'POST',
+        headers: {
+          Origin: 'null',
+          'Content-Type': 'application/json',
+          'x-agy-quota-token': token,
+        },
+        body: JSON.stringify({ paused: false }),
+      });
+      assert.equal(nullPostOk.status, 200);
+      assert.equal(nullPostOk.headers.get('access-control-allow-origin'), 'null');
+      assert.equal(nullPostOk.headers.get('vary'), 'Origin');
+
+      const nullStaticOk = await fetch(`${inst.url}/app.js`, {
+        headers: { Origin: 'null' },
+      });
+      assert.equal(nullStaticOk.status, 200);
+      assert.equal(nullStaticOk.headers.get('access-control-allow-origin'), 'null');
+      assert.equal(nullStaticOk.headers.get('vary'), 'Origin');
+
+      const nullGetMissingToken = await fetch(`${inst.url}/api/status`, {
+        headers: { Origin: 'null' },
+      });
+      assert.equal(nullGetMissingToken.status, 403);
+
+      const nullGetWrongToken = await fetch(`${inst.url}/api/status`, {
+        headers: { Origin: 'null', 'x-agy-quota-token': 'wrong-token' },
+      });
+      assert.equal(nullGetWrongToken.status, 403);
+
+      // 4.2 外部跨站 Origin（OPTIONS 与 GET 均严格拒绝且不暴露 ACAO）
+      const optRes = await fetch(`${inst.url}/api/status`, {
+        method: 'OPTIONS',
+        headers: {
+          Origin: 'https://evil.example',
+          'Access-Control-Request-Headers': 'x-agy-quota-token',
+        },
       });
       assert.equal(optRes.status, 403);
       assert.equal(optRes.headers.get('access-control-allow-origin'), null);
+
+      const evilGetRes = await fetch(`${inst.url}/api/status`, {
+        headers: {
+          Origin: 'https://evil.example',
+          'x-agy-quota-token': token,
+        },
+      });
+      assert.equal(evilGetRes.status, 403);
+      assert.equal(evilGetRes.headers.get('access-control-allow-origin'), null);
 
       // 5. 跨 Host 请求（DNS Rebinding 防护）一律返回 403
       const evilHostRoot = await rawHttpGet({

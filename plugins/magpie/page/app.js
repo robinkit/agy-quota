@@ -282,7 +282,13 @@
   }
 
   function renderConnectionFailure(errMsg) {
-    const origin = (typeof window !== 'undefined' && window.location?.origin) || 'http://127.0.0.1:3498';
+    const rawOrigin = typeof window !== 'undefined' ? window.location?.origin : '';
+    const origin =
+      rawOrigin && rawOrigin !== 'null'
+        ? rawOrigin
+        : typeof window !== 'undefined' && window.location?.host
+          ? `${window.location.protocol}//${window.location.host}`
+          : 'http://127.0.0.1:3498';
     const banner = byId('alert-banner');
     if (banner) {
       banner.className = 'banner banner-danger';
@@ -775,11 +781,7 @@
       }
     });
 
-    // 通过按钮 click 与回车直接提交，兼容受限 iframe
-    byId('config-form').addEventListener('submit', (e) => {
-      e.preventDefault();
-      handleSaveConfig().catch(() => {});
-    });
+    // 通过按钮 click 与回车直接提交，避免缺少 allow-forms 的受限 iframe 拦截表单提交
     byId('btn-save-config').addEventListener('click', () => {
       handleSaveConfig().catch(() => {});
     });

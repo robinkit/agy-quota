@@ -87,6 +87,48 @@ export function isAllowedHostHeader(hostHeader, expectedPort) {
   return true;
 }
 
+/**
+ * 校验 HTTP Origin 头：
+ * - 未携带 Origin 时仅在 required=false 放行（例如浏览器直接 GET 页面或本机探活）
+ * - 允许 "null"（Magpie 桌面端 `<iframe sandbox="allow-scripts">` 无 allow-same-origin 时恒为不透明源 "null"）
+ * - 允许本机回环同端口 Origin（http://127.0.0.1:<port>、http://localhost:<port>、http://[::1]:<port>）
+ * - 严格拒绝其他任意外部域名或非预期端口
+ * @param {string | undefined} origin
+ * @param {number | null | undefined} expectedPort
+ * @param {{ required?: boolean }} [opts]
+ * @returns {boolean}
+ */
+export function originAllowed(origin, expectedPort, { required = false } = {}) {
+  if (origin === undefined) return !required;
+  const raw = String(origin).trim();
+  if (!raw) return false;
+  if (raw === 'null') return true;
+
+  if (Number.isInteger(expectedPort) && expectedPort > 0) {
+    if (
+      raw === `http://127.0.0.1:${expectedPort}` ||
+      raw === `http://localhost:${expectedPort}` ||
+      raw === `http://[::1]:${expectedPort}`
+    ) {
+      return true;
+    }
+    if (
+      expectedPort === 80 &&
+      (raw === 'http://127.0.0.1' || raw === 'http://localhost' || raw === 'http://[::1]')
+    ) {
+      return true;
+    }
+    return false;
+  }
+
+  try {
+    const parsed = new URL(raw);
+    return parsed.protocol === 'http:' && ALLOWED_LOOPBACK_HOSTNAMES.has(parsed.hostname.toLowerCase());
+  } catch {
+    return false;
+  }
+}
+
 function constantTimeTokenEquals(actual, expected) {
   const a = Buffer.from(String(actual || ''), 'utf8');
   const b = Buffer.from(String(expected || ''), 'utf8');
@@ -165,10 +207,35 @@ export function createRequestHandler(collector, opts = {}) {
       return;
     }
 
-    // 2. 不开放跨站 CORS 预检，确保仅同源页面可携带自定义令牌访问本地 API
+    const rawOrigin = req.headers?.origin;
+    const normalizedOrigin = rawOrigin !== undefined ? String(rawOrigin).trim() : undefined;
+
+    // 2. 处理 CORS 预检（兼容 Magpie `<iframe sandbox="allow-scripts">` 的 Origin: null，同时严格拒绝外部域名）
     if (method === 'OPTIONS') {
-      sendError(res, 403, '禁止跨站预检访问本地插件服务');
+      if (!originAllowed(normalizedOrigin, expectedPort, { required: true })) {
+        sendError(res, 403, '禁止跨站预检访问本地插件服务');
+        return;
+      }
+      setSecurityHeaders(res);
+      res.setHeader('Access-Control-Allow-Origin', normalizedOrigin);
+      res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
+      res.setHeader('Access-Control-Allow-Headers', `Content-Type, Accept, ${TOKEN_HEADER_NAME}`);
+      res.setHeader('Access-Control-Allow-Private-Network', 'true');
+      res.setHeader('Access-Control-Max-Age', '600');
+      res.setHeader('Vary', 'Origin');
+      res.writeHead(204);
+      res.end();
       return;
+    }
+
+    // 3. 校验非预检请求的 Origin（外部跨站直接 403；允许的本机/沙盒 null Origin 回显 ACAO + Vary）
+    if (normalizedOrigin !== undefined) {
+      if (!originAllowed(normalizedOrigin, expectedPort, { required: true })) {
+        sendError(res, 403, '禁止跨站 Origin 访问本地插件服务');
+        return;
+      }
+      res.setHeader('Access-Control-Allow-Origin', normalizedOrigin);
+      res.setHeader('Vary', 'Origin');
     }
 
     let parsedUrl;
