@@ -5,6 +5,8 @@
   const ACTION_TIMEOUT_MS = 15000;
   const TOKEN_HEADER_NAME = 'x-agy-quota-token';
   const TOKEN_META_NAME = 'agy-quota-token';
+  const TAB_DASHBOARD = 'dashboard';
+  const TAB_CONFIG = 'config';
 
   const TOKEN_CSS_VAR_MAP = {
     bg: '--bg',
@@ -31,6 +33,10 @@
   };
 
   const state = {
+    activeTab: TAB_DASHBOARD,
+    hasInitializedTab: false,
+    userSwitchedTab: false,
+    configured: false,
     window: '7d',
     pool: 'all',
     paused: false,
@@ -43,6 +49,17 @@
 
   function sleep(ms) {
     return new Promise((resolve) => setTimeout(resolve, ms));
+  }
+
+  /**
+   * 计算首次打开页面时的默认激活 Tab：已配置默认进入配额看板，未配置默认进入连接配置。
+   */
+  function resolveInitialTab(configured) {
+    return configured ? TAB_DASHBOARD : TAB_CONFIG;
+  }
+
+  function normalizeTab(tab) {
+    return tab === TAB_CONFIG ? TAB_CONFIG : TAB_DASHBOARD;
   }
 
   function base64UrlToUtf8(encoded) {
@@ -281,6 +298,48 @@
     setTimeout(() => el.remove(), 3200);
   }
 
+  /**
+   * 切换顶部主 Tab（配额看板 / 连接配置），纯内存状态管理，不依赖浏览器持久化存储以兼容严格沙盒 iframe。
+   */
+  function setActiveTab(tab, opts = {}) {
+    const target = normalizeTab(tab);
+    state.activeTab = target;
+    if (opts.byUser) {
+      state.userSwitchedTab = true;
+      state.hasInitializedTab = true;
+    }
+
+    const dashTab = byId('tab-dashboard');
+    const cfgTab = byId('tab-config');
+    const dashPanel = byId('panel-dashboard');
+    const cfgPanel = byId('panel-config');
+
+    const isDash = target === TAB_DASHBOARD;
+    if (dashTab) {
+      dashTab.classList.toggle('active', isDash);
+      dashTab.setAttribute('aria-selected', isDash ? 'true' : 'false');
+    }
+    if (cfgTab) {
+      cfgTab.classList.toggle('active', !isDash);
+      cfgTab.setAttribute('aria-selected', !isDash ? 'true' : 'false');
+    }
+    if (dashPanel) {
+      dashPanel.classList.toggle('hidden', !isDash);
+    }
+    if (cfgPanel) {
+      cfgPanel.classList.toggle('hidden', isDash);
+    }
+
+    if (!isDash && opts.focusInput) {
+      const serverInput = byId('input-server-url');
+      const codeInput = byId('input-carpool-code');
+      const targetInput = serverInput && !serverInput.value.trim() ? serverInput : codeInput || serverInput;
+      if (targetInput && typeof targetInput.focus === 'function') {
+        targetInput.focus();
+      }
+    }
+  }
+
   function renderConnectionFailure(errMsg) {
     const rawOrigin = typeof window !== 'undefined' ? window.location?.origin : '';
     const origin =
@@ -308,6 +367,14 @@
     if (metaEl && !state.lastStatusOk) {
       metaEl.textContent = '等待本地插件服务就绪...';
     }
+    const loadingTitle = byId('dashboard-loading-title');
+    const loadingDesc = byId('dashboard-loading-desc');
+    if (loadingTitle && !state.lastStatusOk) {
+      loadingTitle.textContent = '本地插件服务暂未就绪';
+    }
+    if (loadingDesc && !state.lastStatusOk) {
+      loadingDesc.textContent = '请确认 Magpie 中 AGY Quota 插件已启用后点击右上角「立即同步」重试。';
+    }
   }
 
   function renderStatus(status) {
@@ -318,8 +385,15 @@
     const acct = status.accountStatus || {};
     const stats = status.syncStats || {};
 
+    state.configured = Boolean(status.configured);
     state.paused = Boolean(cfg.paused);
     state.hasCarpoolCode = Boolean(cfg.hasCarpoolCode);
+
+    // 首次拉取状态时按配置状态决定默认激活 Tab：已配置→配额看板，未配置→连接配置
+    if (!state.hasInitializedTab && !state.userSwitchedTab) {
+      state.hasInitializedTab = true;
+      setActiveTab(resolveInitialTab(state.configured), { byUser: false });
+    }
 
     // 顶部车队徽章
     const carpoolPill = byId('carpool-pill');
@@ -348,6 +422,25 @@
     } else {
       badge.className = 'badge badge-warn';
       badge.innerHTML = '<span class="dot dot-warn"></span><span>其他账号 · 已跳过</span>';
+    }
+
+    // 顶栏紧凑已同步笔数徽章
+    const syncedCount = Number(stats.synced_usage ?? 0);
+    const pendingCount = Number(stats.pending_usage ?? 0);
+    const topbarSyncedCount = byId('topbar-synced-count');
+    const topbarSyncedPill = byId('topbar-synced-pill');
+    if (topbarSyncedCount) {
+      topbarSyncedCount.textContent = String(syncedCount);
+    }
+    if (topbarSyncedPill) {
+      topbarSyncedPill.title = `已计入 ${stats.included_usage ?? 0} 笔 · 已同步 ${syncedCount} 笔 · 待同步 ${pendingCount} 笔 · 已跳过他号 ${stats.account_filtered_usage ?? 0} 笔`;
+    }
+
+    // 连接配置 Tab 状态提醒圆点（未配置或存在账号不匹配/同步异常时亮起）
+    const cfgDot = byId('tab-config-dot');
+    if (cfgDot) {
+      const needAttention = !status.configured || Boolean(rt.lastSyncError) || acct.matchStatus === 'mismatched';
+      cfgDot.classList.toggle('hidden', !needAttention);
     }
 
     // 暂停按钮
@@ -412,8 +505,8 @@
 
     // 同步计数
     byId('stat-included').textContent = String(stats.included_usage ?? 0);
-    byId('stat-synced').textContent = String(stats.synced_usage ?? 0);
-    byId('stat-pending').textContent = String(stats.pending_usage ?? 0);
+    byId('stat-synced').textContent = String(syncedCount);
+    byId('stat-pending').textContent = String(pendingCount);
     byId('stat-filtered').textContent = String(stats.account_filtered_usage ?? 0);
 
     // 扫描与同步时间元信息
@@ -421,7 +514,17 @@
     if (rt.lastScanAt) metaParts.push(`扫描：${fmtRelativeTime(rt.lastScanAt)}`);
     if (rt.lastSyncAt) metaParts.push(`同步：${fmtRelativeTime(rt.lastSyncAt)}`);
     if (auth.tokenPrefix) metaParts.push(`凭据：${auth.tokenPrefix}`);
-    byId('sync-meta-text').textContent = metaParts.join(' · ') || '等待首次扫描';
+    const syncMetaSummary = metaParts.join(' · ') || '等待首次扫描';
+    byId('sync-meta-text').textContent = syncMetaSummary;
+
+    const topbarSyncMeta = byId('topbar-sync-meta');
+    if (topbarSyncMeta) {
+      const shortParts = [];
+      if (rt.lastSyncAt) shortParts.push(`同步：${fmtRelativeTime(rt.lastSyncAt)}`);
+      else if (rt.lastScanAt) shortParts.push(`扫描：${fmtRelativeTime(rt.lastScanAt)}`);
+      if (pendingCount > 0) shortParts.push(`待同步 ${pendingCount} 笔`);
+      topbarSyncMeta.textContent = shortParts.join(' · ') || '只读增量扫描 · 按个人邮箱过滤';
+    }
 
     // 3 个只读目录状态
     const sources = Array.isArray(status.sources) ? status.sources : [];
@@ -448,6 +551,14 @@
     <span class="mini-chip">本机调用 <strong class="num">${local.event_count ?? 0} 次</strong></span>
     <span class="mini-chip">已发现目录 <strong class="num">${sources.filter((x) => x.exists).length}/${sources.length}</strong></span>
   `;
+
+    // 若未配置，立刻切换掉加载占位，避免出现残留加载态
+    if (!status.configured) {
+      byId('dashboard-loading')?.classList.add('hidden');
+      byId('empty-state')?.classList.remove('hidden');
+      byId('dashboard-content')?.classList.add('hidden');
+      byId('dashboard-meta').textContent = '完成连接配置后自动拉取全队进度';
+    }
   }
 
   function renderHeartbeatBadge(status, lastAt) {
@@ -567,14 +678,17 @@
   }
 
   function renderDashboard(resp) {
+    const loadingEl = byId('dashboard-loading');
     const emptyEl = byId('empty-state');
     const contentEl = byId('dashboard-content');
     const metaEl = byId('dashboard-meta');
 
+    loadingEl?.classList.add('hidden');
+
     if (!resp || !resp.configured || !resp.dashboard) {
       emptyEl.classList.remove('hidden');
       contentEl.classList.add('hidden');
-      metaEl.textContent = '保存配置上车后自动拉取全队进度';
+      metaEl.textContent = '完成连接配置后自动拉取全队进度';
       return;
     }
 
@@ -702,13 +816,28 @@
       return;
     }
 
+    if (!statusRes.configured) {
+      renderDashboard({ configured: false });
+      return;
+    }
+
     try {
       const dashRes = await apiFetch(`/api/dashboard?${qs}`, { method: 'GET' }, ACTION_TIMEOUT_MS);
       if (seq !== refreshSeq) return;
       renderDashboard(dashRes);
     } catch (err) {
       if (seq !== refreshSeq) return;
-      byId('dashboard-meta').textContent = `拉取看板失败：${err?.message || '未知错误'}`;
+      const errMsg = err?.message || '未知错误';
+      byId('dashboard-meta').textContent = `拉取看板失败：${errMsg}`;
+      const loadingEl = byId('dashboard-loading');
+      const contentEl = byId('dashboard-content');
+      if (loadingEl && contentEl && contentEl.classList.contains('hidden')) {
+        const titleEl = byId('dashboard-loading-title');
+        const descEl = byId('dashboard-loading-desc');
+        if (titleEl) titleEl.textContent = '拉取全队看板失败';
+        if (descEl) descEl.textContent = `${errMsg}。请检查拼车服务端可达性后点击「立即同步」重试。`;
+        loadingEl.classList.remove('hidden');
+      }
     }
   }
 
@@ -755,6 +884,8 @@
       if (res.status) renderStatus(res.status);
       const cpName = res.join?.carpool_name || res.status?.auth?.carpoolName || '车队';
       showToast(`已成功连接「${cpName}」，后台静默上报已开启`);
+      // 保存并上车成功后自动切回「配额看板」Tab 并刷新全队数据
+      setActiveTab(TAB_DASHBOARD, { byUser: false });
       await refreshAll();
     } catch (err) {
       errEl.textContent = err?.message || '保存配置失败';
@@ -767,6 +898,32 @@
   }
 
   function bindEvents() {
+    // 顶部 2-Tab 分页切换（鼠标点击 + 左右方向键）
+    const mainTabs = byId('main-tabs');
+    if (mainTabs) {
+      mainTabs.addEventListener('click', (e) => {
+        const btn = e.target.closest('button[data-tab]');
+        if (!btn) return;
+        setActiveTab(btn.dataset.tab, { byUser: true });
+      });
+      mainTabs.addEventListener('keydown', (e) => {
+        if (e.key !== 'ArrowLeft' && e.key !== 'ArrowRight') return;
+        const nextTab = state.activeTab === TAB_DASHBOARD ? TAB_CONFIG : TAB_DASHBOARD;
+        e.preventDefault();
+        setActiveTab(nextTab, { byUser: true });
+        const nextBtn = byId(nextTab === TAB_DASHBOARD ? 'tab-dashboard' : 'tab-config');
+        nextBtn?.focus?.();
+      });
+    }
+
+    // 未配置态「配额看板」引导按钮 → 跳转至「连接配置」Tab
+    const goConfigBtn = byId('btn-go-config');
+    if (goConfigBtn) {
+      goConfigBtn.addEventListener('click', () => {
+        setActiveTab(TAB_CONFIG, { byUser: true, focusInput: true });
+      });
+    }
+
     const codeEl = byId('input-carpool-code');
     codeEl.addEventListener('input', () => {
       const pos = codeEl.selectionStart;
@@ -898,6 +1055,10 @@
   const exportedHelpers = {
     TOKEN_HEADER_NAME,
     TOKEN_META_NAME,
+    TAB_DASHBOARD,
+    TAB_CONFIG,
+    resolveInitialTab,
+    normalizeTab,
     parseHostThemeParams,
     applyHostTheme,
     readAuthToken,

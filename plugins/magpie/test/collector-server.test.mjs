@@ -538,6 +538,9 @@ test('http-server 托管 dashboard.html、安全响应头、随机令牌鉴权�
       const { token, html, headers } = await fetchDashboardToken(inst.url);
       assert.equal(token, inst.authToken);
       assert.ok(html.includes('id="config-form"'), 'GET / 应直接返回完整看板页 dashboard.html');
+      assert.ok(html.includes('id="tab-dashboard"') && html.includes('id="tab-config"'), 'dashboard.html 应包含 2-Tab 切换按钮');
+      assert.ok(html.includes('id="panel-dashboard"') && html.includes('id="panel-config"'), 'dashboard.html 应包含对应 Tab 面板');
+      assert.ok(html.includes('id="topbar-synced-pill"') && html.includes('id="btn-go-config"'), 'dashboard.html 应包含顶栏已同步徽章与未配置跳转按钮');
       assert.ok(html.includes('./app.js'), 'dashboard.html 应加载 ./app.js');
       assert.equal(headers.get('x-frame-options'), null, '不得设置 X-Frame-Options 以免 Magpie iframe 拦截');
       assert.equal(headers.get('cache-control'), 'no-store');
@@ -557,9 +560,12 @@ test('http-server 托管 dashboard.html、安全响应头、随机令牌鉴权�
         '../page',
       );
       const bootJsDisk = fs.readFileSync(path.join(pageDir, 'boot.js'), 'utf8');
+      const appJsDisk = fs.readFileSync(path.join(pageDir, 'app.js'), 'utf8');
       const indexHtmlDisk = fs.readFileSync(path.join(pageDir, 'index.html'), 'utf8');
       assert.ok(!/\bfetch\s*\(/.test(bootJsDisk), 'boot.js 严禁发起 fetch 请求');
       assert.ok(!/\bfetch\s*\(/.test(indexHtmlDisk), 'index.html 严禁发起 fetch 请求');
+      assert.ok(!/\b(localStorage|sessionStorage)\b/.test(appJsDisk), 'app.js 严禁访问 localStorage/sessionStorage 以免沙盒 SecurityError');
+      assert.ok(!/\b(localStorage|sessionStorage)\b/.test(bootJsDisk), 'boot.js 严禁访问 localStorage/sessionStorage');
       assert.ok(indexHtmlDisk.includes('_magpie/bridge.js'));
       assert.ok(indexHtmlDisk.includes('boot.js'));
 
@@ -903,6 +909,11 @@ test('page/boot.js 与 page/app.js 经典脚本执行、桥接跳转决策与主
   assert.equal(appliedProps.get('--primary'), '#3b82f6');
   assert.equal(appHelpers.readAuthToken(fakeDoc), 'abc123token');
   assert.equal(appHelpers.buildSameOriginApiUrl('/api/status?window=7d'), './api/status?window=7d');
+  assert.equal(appHelpers.resolveInitialTab(true), 'dashboard');
+  assert.equal(appHelpers.resolveInitialTab(false), 'config');
+  assert.equal(appHelpers.normalizeTab('config'), 'config');
+  assert.equal(appHelpers.normalizeTab('dashboard'), 'dashboard');
+  assert.equal(appHelpers.normalizeTab('unknown'), 'dashboard');
 
   // 恶意 CSS 注入 token 被拦截
   const badTokens = Buffer.from(JSON.stringify({ bg: 'red; background: url(https://evil.com)' })).toString('base64url');

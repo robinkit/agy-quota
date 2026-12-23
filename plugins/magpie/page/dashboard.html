@@ -11,9 +11,9 @@
 <body>
   <header class="topbar">
     <div class="topbar-inner">
-      <div class="brand">
-        <img class="brand-icon" src="./icon.svg" alt="AGY Quota" width="32" height="32" />
-        <div class="brand-text">
+      <div class="topbar-main-row">
+        <div class="brand">
+          <img class="brand-icon" src="./icon.svg" alt="AGY Quota" width="26" height="26" />
           <div class="brand-title-row">
             <h1 class="brand-title">AGY 拼车额度</h1>
             <span id="carpool-pill" class="badge badge-neutral">未上车</span>
@@ -21,18 +21,61 @@
               <span class="dot dot-neutral"></span>
               <span>未配置</span>
             </span>
+            <span id="topbar-synced-pill" class="badge badge-neutral topbar-stat-pill" title="已同步至车队的脱敏调用笔数">
+              已同步 <strong id="topbar-synced-count" class="num">0</strong> 笔
+            </span>
           </div>
-          <div id="brand-subtitle" class="brand-sub">只读增量扫描本机 AGY 日志 · 按个人 Google 邮箱严格过滤</div>
+        </div>
+
+        <div class="topbar-actions">
+          <button id="btn-sync" class="btn btn-primary btn-sm" type="button">立即同步</button>
+          <button id="btn-pause" class="btn btn-sm" type="button">
+            <span id="pause-dot" class="dot dot-ok"></span>
+            <span id="pause-label">暂停上报</span>
+          </button>
+          <a id="link-full-dashboard" class="btn btn-sm hidden" href="#" target="_blank" rel="noopener noreferrer">完整看板 ↗</a>
         </div>
       </div>
 
-      <div class="topbar-actions">
-        <button id="btn-sync" class="btn btn-primary btn-sm" type="button">立即同步</button>
-        <button id="btn-pause" class="btn btn-sm" type="button">
-          <span id="pause-dot" class="dot dot-ok"></span>
-          <span id="pause-label">暂停上报</span>
-        </button>
-        <a id="link-full-dashboard" class="btn btn-sm hidden" href="#" target="_blank" rel="noopener noreferrer">完整看板 ↗</a>
+      <div class="topbar-nav-row">
+        <div class="page-tabs" id="main-tabs" role="tablist" aria-label="主视图切换">
+          <button
+            id="tab-dashboard"
+            class="page-tab-btn active"
+            type="button"
+            role="tab"
+            data-tab="dashboard"
+            aria-selected="true"
+            aria-controls="panel-dashboard"
+          >
+            <svg class="tab-icon" viewBox="0 0 16 16" width="14" height="14" fill="none" aria-hidden="true">
+              <rect x="2" y="8.5" width="3" height="5.5" rx="1" fill="currentColor" />
+              <rect x="6.5" y="5" width="3" height="9" rx="1" fill="currentColor" />
+              <rect x="11" y="2" width="3" height="12" rx="1" fill="currentColor" />
+            </svg>
+            <span>配额看板</span>
+          </button>
+          <button
+            id="tab-config"
+            class="page-tab-btn"
+            type="button"
+            role="tab"
+            data-tab="config"
+            aria-selected="false"
+            aria-controls="panel-config"
+          >
+            <svg class="tab-icon" viewBox="0 0 16 16" width="14" height="14" fill="none" aria-hidden="true">
+              <path d="M2.5 4.5h11M2.5 8h11M2.5 11.5h11" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" />
+              <circle cx="5.5" cy="4.5" r="1.5" fill="currentColor" />
+              <circle cx="10.5" cy="8" r="1.5" fill="currentColor" />
+              <circle cx="6.5" cy="11.5" r="1.5" fill="currentColor" />
+            </svg>
+            <span>连接配置</span>
+            <span id="tab-config-dot" class="tab-dot hidden" aria-hidden="true"></span>
+          </button>
+        </div>
+
+        <span id="topbar-sync-meta" class="topbar-meta">只读增量扫描 · 按个人邮箱过滤</span>
       </div>
     </div>
   </header>
@@ -40,94 +83,18 @@
   <main class="container">
     <div id="alert-banner" class="banner hidden" role="status"></div>
 
-    <!-- 顶部极简 3 参数配置卡片 -->
-    <section class="card config-card" aria-label="拼车连接配置">
-      <div class="card-header">
-        <div class="card-head-left">
-          <h2 class="card-title">拼车配置（3 参数一键上车）</h2>
-          <span class="card-subtitle">支持页面填写或 <code>magpie plugin options agy-quota</code> 配置，改任意一处立即生效</span>
-        </div>
-        <div class="detected-pill" id="detected-pill">
-          <span class="detected-label">本机 AGY 账号</span>
-          <span id="detected-email" class="detected-email">探测中...</span>
-          <span id="detected-source" class="badge badge-neutral">-</span>
-        </div>
-      </div>
-
-      <div id="config-form" class="config-form" role="form" aria-label="拼车连接配置">
-        <div class="config-grid">
-          <div class="field">
-            <label for="input-server-url">拼车服务端域名</label>
-            <input
-              id="input-server-url"
-              class="input"
-              type="text"
-              placeholder="例如：quota.example.com"
-              autocomplete="url"
-              spellcheck="false"
-            />
-          </div>
-
-          <div class="field">
-            <label for="input-carpool-code">
-              <span>拼车码</span>
-              <span id="code-saved-hint" class="label-hint hidden">已保存，留空沿用</span>
-            </label>
-            <input
-              id="input-carpool-code"
-              class="input input-code"
-              type="text"
-              placeholder="AGY-XXXX-XXXX-XXXX"
-              autocomplete="off"
-              spellcheck="false"
-            />
-          </div>
-
-          <div class="field">
-            <label for="input-email">我的 Google 邮箱</label>
-            <input
-              id="input-email"
-              class="input"
-              type="email"
-              placeholder="例如：alice@gmail.com"
-              autocomplete="email"
-              spellcheck="false"
-            />
-          </div>
-        </div>
-
-        <div class="config-footer">
-          <div class="config-actions">
-            <button id="btn-save-config" class="btn btn-primary" type="button">保存并上车</button>
-            <button id="btn-rescan" class="btn" type="button">重扫本机</button>
-            <button id="btn-disconnect" class="btn btn-ghost-danger hidden" type="button">退出车队</button>
-            <span id="form-error" class="form-error hidden" role="alert"></span>
-          </div>
-
-          <div class="sync-mini-stats" aria-label="本地采集统计">
-            <span class="mini-chip">已计入 <strong class="num" id="stat-included">0</strong></span>
-            <span class="mini-chip">已同步 <strong class="num" id="stat-synced">0</strong></span>
-            <span class="mini-chip">待同步 <strong class="num" id="stat-pending">0</strong></span>
-            <span class="mini-chip">已跳过他号 <strong class="num" id="stat-filtered">0</strong></span>
-          </div>
-        </div>
-      </div>
-
-      <details class="sources-fold">
-        <summary class="sources-summary">
-          <span>只读扫描目录与本机同步详情</span>
-          <span id="sync-meta-text" class="card-subtitle">尚未扫描</span>
-        </summary>
-        <div id="sources-list" class="sources-list"></div>
-      </details>
-    </section>
-
-    <!-- 全队看板视图 -->
-    <section class="dashboard-section" aria-label="全队拼车额度看板">
+    <!-- Tab 1：配额看板（已配置时默认首屏展示） -->
+    <section
+      id="panel-dashboard"
+      class="tab-panel dashboard-section"
+      role="tabpanel"
+      aria-labelledby="tab-dashboard"
+      aria-label="全队拼车额度看板"
+    >
       <div class="section-toolbar">
         <div class="section-title-group">
           <h2 class="section-title">全队配额看板</h2>
-          <span id="dashboard-meta" class="card-subtitle">保存配置上车后自动拉取全队进度</span>
+          <span id="dashboard-meta" class="card-subtitle">正在读取本地插件状态...</span>
         </div>
 
         <div class="filter-controls">
@@ -145,13 +112,24 @@
         </div>
       </div>
 
-      <!-- 未上车引导态 -->
-      <div id="empty-state" class="card empty-card">
-        <div class="empty-title">填写上方 3 个参数即可无感上车</div>
-        <p class="empty-desc">
-          只要 Magpie 在系统托盘常驻运行，本插件会自动在后台只读扫描本机 Antigravity 桌面端、CLI 与 Orca 会话目录，
-          仅上传与你填写的 Google 邮箱匹配的脱敏 Token 统计（零对话正文、零代码路径）。
+      <!-- 首次加载占位 -->
+      <div id="dashboard-loading" class="card empty-card">
+        <div id="dashboard-loading-title" class="empty-title">正在同步全队配额数据…</div>
+        <p id="dashboard-loading-desc" class="empty-desc">
+          正在连接本地 AGY 拼车额度采集服务并拉取车队实时汇总。
         </p>
+      </div>
+
+      <!-- 未上车引导态（未配置时手动切入配额看板显示） -->
+      <div id="empty-state" class="card empty-card hidden">
+        <div class="empty-title">尚未配置拼车连接</div>
+        <p class="empty-desc">
+          完成 3 参数连接配置后即可在此查看全队额度与成员均摊进度；Magpie 常驻后台会自动只读扫描本机 Antigravity / Orca 日志，
+          仅上传与个人 Google 邮箱匹配的脱敏 Token 统计（零对话正文、零代码路径）。
+        </p>
+        <div class="empty-actions">
+          <button id="btn-go-config" class="btn btn-primary" type="button">前往连接配置</button>
+        </div>
         <div class="empty-local-strip" id="empty-local-strip"></div>
       </div>
 
@@ -207,7 +185,7 @@
             </div>
           </article>
 
-          <article class="card kpi-card">
+          <article class="card kpi-card kpi-card-metrics">
             <div class="kpi-head">
               <span class="kpi-label">全队效率与成员</span>
               <span id="team-members-badge" class="badge badge-gemini num">0 人启用</span>
@@ -234,6 +212,96 @@
         </div>
 
         <div id="members-grid" class="members-grid"></div>
+      </div>
+    </section>
+
+    <!-- Tab 2：连接配置（未配置时默认展示；保存成功后自动切回配额看板） -->
+    <section
+      id="panel-config"
+      class="tab-panel config-panel hidden"
+      role="tabpanel"
+      aria-labelledby="tab-config"
+      aria-label="拼车连接配置"
+    >
+      <div class="card config-card">
+        <div class="card-header">
+          <div class="card-head-left">
+            <h2 class="card-title">拼车连接配置（3 参数一键上车）</h2>
+            <span class="card-subtitle">支持页面填写或 <code>magpie plugin options agy-quota</code> 配置，改任意一处立即生效</span>
+          </div>
+          <div class="detected-pill" id="detected-pill">
+            <span class="detected-label">本机 AGY 账号</span>
+            <span id="detected-email" class="detected-email">探测中...</span>
+            <span id="detected-source" class="badge badge-neutral">-</span>
+          </div>
+        </div>
+
+        <div id="config-form" class="config-form" role="form" aria-label="拼车连接配置">
+          <div class="config-grid">
+            <div class="field">
+              <label for="input-server-url">拼车服务端域名</label>
+              <input
+                id="input-server-url"
+                class="input"
+                type="text"
+                placeholder="例如：quota.example.com"
+                autocomplete="url"
+                spellcheck="false"
+              />
+            </div>
+
+            <div class="field">
+              <label for="input-carpool-code">
+                <span>拼车码</span>
+                <span id="code-saved-hint" class="label-hint hidden">已保存，留空沿用</span>
+              </label>
+              <input
+                id="input-carpool-code"
+                class="input input-code"
+                type="text"
+                placeholder="AGY-XXXX-XXXX-XXXX"
+                autocomplete="off"
+                spellcheck="false"
+              />
+            </div>
+
+            <div class="field">
+              <label for="input-email">我的 Google 邮箱</label>
+              <input
+                id="input-email"
+                class="input"
+                type="email"
+                placeholder="例如：alice@gmail.com"
+                autocomplete="email"
+                spellcheck="false"
+              />
+            </div>
+          </div>
+
+          <div class="config-footer">
+            <div class="config-actions">
+              <button id="btn-save-config" class="btn btn-primary" type="button">保存并上车</button>
+              <button id="btn-rescan" class="btn" type="button">重扫本机</button>
+              <button id="btn-disconnect" class="btn btn-ghost-danger hidden" type="button">退出车队</button>
+              <span id="form-error" class="form-error hidden" role="alert"></span>
+            </div>
+
+            <div class="sync-mini-stats" aria-label="本地采集统计">
+              <span class="mini-chip">已计入 <strong class="num" id="stat-included">0</strong></span>
+              <span class="mini-chip">已同步 <strong class="num" id="stat-synced">0</strong></span>
+              <span class="mini-chip">待同步 <strong class="num" id="stat-pending">0</strong></span>
+              <span class="mini-chip">已跳过他号 <strong class="num" id="stat-filtered">0</strong></span>
+            </div>
+          </div>
+        </div>
+
+        <details class="sources-fold" open>
+          <summary class="sources-summary">
+            <span>只读扫描目录与本机同步详情</span>
+            <span id="sync-meta-text" class="card-subtitle">尚未扫描</span>
+          </summary>
+          <div id="sources-list" class="sources-list"></div>
+        </details>
       </div>
     </section>
   </main>
