@@ -1,12 +1,34 @@
 (function () {
   'use strict';
 
-  const DEFAULT_SERVICE_PORT = 3498;
-  const HEALTH_TIMEOUT_MS = 2500;
   const STATUS_TIMEOUT_MS = 8000;
   const ACTION_TIMEOUT_MS = 15000;
-  const BRIDGE_READY_TIMEOUT_MS = 2000;
-  const BRIDGE_OPTIONS_TIMEOUT_MS = 1500;
+  const TOKEN_HEADER_NAME = 'x-agy-quota-token';
+  const TOKEN_META_NAME = 'agy-quota-token';
+
+  const TOKEN_CSS_VAR_MAP = {
+    bg: '--bg',
+    background: '--bg',
+    bgSecondary: '--surface-subtle',
+    surface: '--surface',
+    surfaceSubtle: '--surface-subtle',
+    card: '--surface',
+    panel: '--surface',
+    border: '--border',
+    borderStrong: '--border-strong',
+    text: '--text',
+    foreground: '--text',
+    textPrimary: '--text',
+    textSecondary: '--text-secondary',
+    textMuted: '--text-muted',
+    muted: '--text-muted',
+    accent: '--primary',
+    primary: '--primary',
+    primaryHover: '--primary-hover',
+    danger: '--danger',
+    warning: '--warn',
+    success: '--ok',
+  };
 
   const state = {
     window: '7d',
@@ -15,8 +37,6 @@
     formHydrated: false,
     hasCarpoolCode: false,
     refreshTimer: null,
-    resolvedBase: null,
-    resolvingBase: null,
     savingConfig: false,
     lastStatusOk: false,
   };
@@ -25,69 +45,139 @@
     return new Promise((resolve) => setTimeout(resolve, ms));
   }
 
-  function withTimeout(promise, ms, fallbackValue) {
-    let timer;
-    return Promise.race([
-      Promise.resolve(promise).catch(() => fallbackValue),
-      new Promise((resolve) => {
-        timer = setTimeout(() => resolve(fallbackValue), ms);
-      }),
-    ]).finally(() => clearTimeout(timer));
-  }
-
-  function parsePortParam(raw) {
-    if (raw === undefined || raw === null || raw === '') return null;
-    const n = Number(raw);
-    if (!Number.isInteger(n) || n < 1 || n > 65535) return null;
-    return n;
-  }
-
-  function normalizeServiceBase(raw) {
-    const s = String(raw ?? '').trim();
-    if (!s) return '';
-    return s.replace(/\/+$/, '');
-  }
-
-  /**
-   * 校验显式传入的 serviceUrl / service 参数仅允许本机回环或 Magpie 站内代理路径。
-   */
-  function sanitizeExplicitService(raw) {
-    const s = normalizeServiceBase(raw);
-    if (!s) return '';
-    if (s.startsWith('/_magpie/service/')) return s;
+  function base64UrlToUtf8(encoded) {
+    const raw = String(encoded || '').trim();
+    if (!raw || raw.length > 4096) return '';
+    const std = raw.replace(/-/g, '+').replace(/_/g, '/');
+    const padded = std + '='.repeat((4 - (std.length % 4)) % 4);
     try {
-      const u = new URL(s);
-      if (u.protocol !== 'http:' && u.protocol !== 'https:') return '';
-      const host = u.hostname.toLowerCase();
-      if (
-        host === '127.0.0.1' ||
-        host === 'localhost' ||
-        host === '::1' ||
-        host === '[::1]' ||
-        host === 'wails.localhost' ||
-        u.pathname.startsWith('/_magpie/service/')
-      ) {
-        return `${u.protocol}//${u.host}${u.pathname.replace(/\/+$/, '')}`;
+      if (typeof atob === 'function' && typeof TextDecoder === 'function') {
+        const binary = atob(padded);
+        const bytes = new Uint8Array(binary.length);
+        for (let i = 0; i < binary.length; i++) {
+          bytes[i] = binary.charCodeAt(i);
+        }
+        return new TextDecoder('utf-8', { fatal: false }).decode(bytes);
       }
-      return '';
+      if (typeof Buffer !== 'undefined') {
+        return Buffer.from(padded, 'base64').toString('utf8');
+      }
     } catch {
       return '';
     }
+    return '';
+  }
+
+  function isSafeCssValue(val) {
+    if (typeof val !== 'string') return false;
+    const trimmed = val.trim();
+    if (!trimmed || trimmed.length > 128) return false;
+    return !/[;{}<>]|url\(|expression\(/i.test(trimmed);
+  }
+
+  /**
+   * 解析桥接页透传的 ?theme=dark|light&lang=...&tokens=<base64json> 参数。
+   */
+  function parseHostThemeParams(searchStr) {
+    const params = new URLSearchParams(typeof searchStr === 'string' ? searchStr : '');
+    const rawTheme = String(params.get('theme') || '').trim().toLowerCase();
+    const theme = rawTheme === 'dark' || rawTheme === 'light' ? rawTheme : '';
+    const lang = String(params.get('lang') || '').trim().slice(0, 32);
+
+    const tokens = {};
+    const rawTokens = params.get('tokens');
+    if (rawTokens) {
+      const jsonText = base64UrlToUtf8(rawTokens);
+      if (jsonText) {
+        try {
+          const parsed = JSON.parse(jsonText);
+          if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+            for (const [k, v] of Object.entries(parsed)) {
+              const key = String(k || '').trim();
+              if (!/^[a-zA-Z0-9_-]{1,64}$/.test(key)) continue;
+              if (!isSafeCssValue(v)) continue;
+              tokens[key] = v.trim();
+            }
+          }
+        } catch {
+          // 忽略格式损坏的 tokens
+        }
+      }
+    }
+
+    return { theme, lang, tokens };
+  }
+
+  function applyHostTheme(searchStr, doc = typeof document !== 'undefined' ? document : null) {
+    const parsed = parseHostThemeParams(searchStr);
+    if (!doc || !doc.documentElement) return parsed;
+
+    const root = doc.documentElement;
+    if (parsed.theme) {
+      root.dataset.theme = parsed.theme;
+      if (root.style) {
+        root.style.colorScheme = parsed.theme;
+      }
+    }
+    if (parsed.lang) {
+      root.lang = parsed.lang;
+    }
+
+    if (root.style && typeof root.style.setProperty === 'function') {
+      for (const [key, val] of Object.entries(parsed.tokens)) {
+        if (key.startsWith('--')) {
+          root.style.setProperty(key, val);
+          const stripped = key.replace(/^--(?:magpie-)?/, '');
+          const mapped = TOKEN_CSS_VAR_MAP[stripped];
+          if (mapped) {
+            root.style.setProperty(mapped, val);
+          }
+        } else {
+          root.style.setProperty(`--magpie-${key}`, val);
+          const mapped = TOKEN_CSS_VAR_MAP[key];
+          if (mapped) {
+            root.style.setProperty(mapped, val);
+          }
+        }
+      }
+    }
+
+    return parsed;
+  }
+
+  function readAuthToken(doc = typeof document !== 'undefined' ? document : null) {
+    if (!doc || typeof doc.querySelector !== 'function') return '';
+    const meta = doc.querySelector(`meta[name="${TOKEN_META_NAME}"]`);
+    const content = String(meta?.getAttribute?.('content') || '').trim();
+    if (!content || content === '__AGY_QUOTA_TOKEN__') return '';
+    return content;
+  }
+
+  /**
+   * 构造同源相对 API 路径，同时兼容根路径 /、/dashboard 与 Magpie 反向代理前缀 /_magpie/service/agy-quota/。
+   */
+  function buildSameOriginApiUrl(pathname) {
+    const clean = String(pathname || '').replace(/^\/+/, '');
+    return `./${clean}`;
   }
 
   async function fetchJsonWithTimeout(url, options = {}, timeoutMs = STATUS_TIMEOUT_MS, fetchFn = globalThis.fetch) {
     const controller = typeof AbortController === 'function' ? new AbortController() : null;
     const timer = controller ? setTimeout(() => controller.abort(), timeoutMs) : null;
+    const token = readAuthToken();
     try {
+      const headers = {
+        Accept: 'application/json',
+        ...(options.body !== undefined ? { 'Content-Type': 'application/json' } : {}),
+        ...(token ? { [TOKEN_HEADER_NAME]: token } : {}),
+        ...(options.headers || {}),
+      };
       const resp = await fetchFn(url, {
         cache: 'no-store',
+        credentials: 'same-origin',
         ...options,
         signal: controller ? controller.signal : options.signal,
-        headers: {
-          Accept: 'application/json',
-          ...(options.body !== undefined ? { 'Content-Type': 'application/json' } : {}),
-          ...(options.headers || {}),
-        },
+        headers,
       });
       let data = {};
       try {
@@ -116,109 +206,8 @@
     }
   }
 
-  async function probeSameOriginHealth(fetchFn = globalThis.fetch) {
-    try {
-      const data = await fetchJsonWithTimeout('./api/health', { method: 'GET' }, HEALTH_TIMEOUT_MS, fetchFn);
-      return Boolean(data && data.ok === true && data.id === 'agy-quota');
-    } catch {
-      return false;
-    }
-  }
-
-  /**
-   * 统一解析后端本地插件服务地址（兼容 Magpie WebView2 沙盒 iframe / magpie web 代理 / file:// / 任意本地端口 / 直连 3498）。
-   * @param {{
-   *   locationObj?: { protocol?: string, origin?: string, hostname?: string, pathname?: string, search?: string },
-   *   magpieObj?: any,
-   *   fetchFn?: typeof fetch,
-   * }} [env]
-   */
-  async function resolveServiceBase(env = {}) {
-    const loc = env.locationObj || (typeof window !== 'undefined' ? window.location : {});
-    const magpieObj = env.magpieObj !== undefined ? env.magpieObj : typeof window !== 'undefined' ? window.magpie : null;
-    const fetchFn = env.fetchFn || globalThis.fetch;
-
-    const search = typeof loc?.search === 'string' ? loc.search : '';
-    const params = new URLSearchParams(search);
-    const queryPort = parsePortParam(params.get('port'));
-    const queryService = sanitizeExplicitService(params.get('service') || params.get('serviceUrl') || '');
-
-    // 1. 若存在 Magpie Bridge，先等待 ready（带 2s 超时保护，绝不挂起）
-    if (magpieObj && magpieObj.ready) {
-      await withTimeout(magpieObj.ready, BRIDGE_READY_TIMEOUT_MS, null);
-    }
-
-    // 2. magpie web 场景：宿主通过 magpie.service 给出代理基址（如 http://host/_magpie/service/agy-quota/）
-    const bridgeService = sanitizeExplicitService(magpieObj?.service || '');
-    if (bridgeService) {
-      return bridgeService;
-    }
-
-    // 3. 查询参数显式指定了合法本机服务地址
-    if (queryService) {
-      return queryService;
-    }
-
-    // 4. 读取端口配置（优先级：Magpie options.port > URL ?port= > 默认 3498）
-    let port = queryPort || DEFAULT_SERVICE_PORT;
-    if (magpieObj && magpieObj.options && typeof magpieObj.options.get === 'function') {
-      const opts = await withTimeout(magpieObj.options.get(), BRIDGE_OPTIONS_TIMEOUT_MS, null);
-      const optPort = parsePortParam(opts?.port);
-      if (optPort) {
-        port = optPort;
-      }
-    }
-    const loopbackBase = `http://127.0.0.1:${port}`;
-
-    const protocol = String(loc?.protocol || '').toLowerCase();
-    const origin = String(loc?.origin || '').toLowerCase();
-    const hostname = String(loc?.hostname || '').toLowerCase();
-    const pathname = String(loc?.pathname || '');
-
-    // 5. Magpie 桌面端沙盒 iframe（opaque origin "null" / /_magpie/plugin/ / wails.localhost）或 file://
-    const hostedOutsideService =
-      Boolean(magpieObj) ||
-      protocol === 'file:' ||
-      origin === 'null' ||
-      hostname === 'wails.localhost' ||
-      pathname.includes('/_magpie/plugin/');
-
-    if (hostedOutsideService) {
-      return loopbackBase;
-    }
-
-    // 6. 普通 HTTP(S) 页面：先探测同源 ./api/health；若同源就是 agy-quota 服务则直连同源，否则自动回落 127.0.0.1:<port>
-    if (protocol === 'http:' || protocol === 'https:') {
-      const sameOriginOk = await probeSameOriginHealth(fetchFn);
-      if (sameOriginOk) {
-        return '.';
-      }
-    }
-
-    return loopbackBase;
-  }
-
-  async function ensureApiBase(forceReprobe = false) {
-    if (!forceReprobe && state.resolvedBase !== null) {
-      return state.resolvedBase;
-    }
-    if (!forceReprobe && state.resolvingBase) {
-      return state.resolvingBase;
-    }
-    state.resolvingBase = resolveServiceBase()
-      .then((base) => {
-        state.resolvedBase = base || `http://127.0.0.1:${DEFAULT_SERVICE_PORT}`;
-        return state.resolvedBase;
-      })
-      .finally(() => {
-        state.resolvingBase = null;
-      });
-    return state.resolvingBase;
-  }
-
   async function apiFetch(pathname, options = {}, timeoutMs = STATUS_TIMEOUT_MS) {
-    const base = await ensureApiBase(false);
-    const url = `${base}${pathname}`;
+    const url = buildSameOriginApiUrl(pathname);
     return fetchJsonWithTimeout(url, options, timeoutMs);
   }
 
@@ -293,11 +282,11 @@
   }
 
   function renderConnectionFailure(errMsg) {
-    const base = state.resolvedBase || `http://127.0.0.1:${DEFAULT_SERVICE_PORT}`;
+    const origin = (typeof window !== 'undefined' && window.location?.origin) || 'http://127.0.0.1:3498';
     const banner = byId('alert-banner');
     if (banner) {
       banner.className = 'banner banner-danger';
-      banner.textContent = `无法连接本地插件服务（${base}）：${errMsg}。请确认 Magpie 中 AGY Quota 插件已启用后点击右上角「立即同步」重试。`;
+      banner.textContent = `无法连接本地插件服务（${origin}）：${errMsg}。请确认 Magpie 中 AGY Quota 插件已启用后点击右上角「立即同步」重试。`;
       banner.classList.remove('hidden');
     }
     const detectedEmailEl = byId('detected-email');
@@ -676,10 +665,6 @@
     const retryDelays = opts.retryOnConnectError ? [400, 800, 1500] : [];
     const qs = `window=${encodeURIComponent(state.window)}&pool=${encodeURIComponent(state.pool)}`;
 
-    if (opts.forceReprobe) {
-      await ensureApiBase(true);
-    }
-
     let statusRes = null;
     let lastStatusErr = null;
     for (let attempt = 0; attempt <= retryDelays.length; attempt++) {
@@ -696,9 +681,6 @@
             detectedEl.textContent = '连接本地服务中...';
           }
           await sleep(retryDelays[attempt]);
-          if (attempt === 1) {
-            await ensureApiBase(true);
-          }
         }
       }
     }
@@ -793,7 +775,7 @@
       }
     });
 
-    // 兼容 sandbox="allow-scripts"（无 allow-forms / form-action 'none'）：通过按钮 click 与回车直接提交
+    // 通过按钮 click 与回车直接提交，兼容受限 iframe
     byId('config-form').addEventListener('submit', (e) => {
       e.preventDefault();
       handleSaveConfig().catch(() => {});
@@ -813,21 +795,11 @@
       }
     }
 
-    // 沙盒 iframe 中外链走 Magpie bridge.open（无 bridge 时保留默认 _blank）
-    byId('link-full-dashboard').addEventListener('click', (e) => {
-      const href = e.currentTarget?.getAttribute('href') || '';
-      if (window.magpie && typeof window.magpie.open === 'function' && /^https?:\/\//i.test(href)) {
-        e.preventDefault();
-        window.magpie.open(href).catch(() => {});
-      }
-    });
-
     byId('btn-sync').addEventListener('click', async () => {
       const btn = byId('btn-sync');
       btn.disabled = true;
       btn.textContent = '同步中...';
       try {
-        await ensureApiBase(!state.lastStatusOk);
         const res = await apiFetch('/api/sync', { method: 'POST', body: '{}' }, ACTION_TIMEOUT_MS);
         if (res.syncError) {
           showToast(`同步失败：${res.syncError}`, true);
@@ -908,33 +880,26 @@
       document.querySelectorAll('#pool-filter .seg-btn').forEach((b) => b.classList.toggle('active', b === btn));
       refreshAll().catch(() => {});
     });
-
-    if (window.magpie && typeof window.magpie.onVisibility === 'function') {
-      window.magpie.onVisibility((visible) => {
-        if (visible) {
-          refreshAll().catch(() => {});
-        }
-      });
-    }
   }
 
   function init() {
+    applyHostTheme(window.location?.search || '', document);
     bindEvents();
     refreshAll({ retryOnConnectError: true }).catch(() => {});
     state.refreshTimer = setInterval(() => {
-      const hostHidden = window.magpie && window.magpie.visible === false;
-      if (!document.hidden && !hostHidden) {
+      if (!document.hidden) {
         refreshAll().catch(() => {});
       }
     }, 20000);
   }
 
   const exportedHelpers = {
-    DEFAULT_SERVICE_PORT,
-    parsePortParam,
-    normalizeServiceBase,
-    sanitizeExplicitService,
-    resolveServiceBase,
+    TOKEN_HEADER_NAME,
+    TOKEN_META_NAME,
+    parseHostThemeParams,
+    applyHostTheme,
+    readAuthToken,
+    buildSameOriginApiUrl,
   };
 
   if (typeof globalThis !== 'undefined') {
@@ -942,6 +907,7 @@
   }
 
   if (typeof document !== 'undefined' && typeof window !== 'undefined' && document.getElementById) {
+    applyHostTheme(window.location?.search || '', document);
     if (document.readyState === 'loading') {
       document.addEventListener('DOMContentLoaded', init, { once: true });
     } else {

@@ -12,8 +12,53 @@ import {
   normalizeServerUrl,
   saveConfig,
 } from '../src/config.mjs';
-import { resolveAllowedOrigin } from '../src/http-server.mjs';
+import { isAllowedHostHeader } from '../src/http-server.mjs';
 import { hashSessionId } from '../src/scanner.mjs';
+
+/**
+ * 从 GET / 返回的 dashboard.html 中提取注入的随机令牌。
+ */
+async function fetchDashboardToken(baseUrl) {
+  const resp = await fetch(`${baseUrl}/`);
+  assert.equal(resp.status, 200);
+  const html = await resp.text();
+  const m = html.match(/<meta\s+name="agy-quota-token"\s+content="([^"]+)"\s*\/?>/i);
+  assert.ok(m && m[1] && m[1] !== '__AGY_QUOTA_TOKEN__', 'dashboard.html 必须注入随机令牌 meta');
+  return { token: m[1], html, headers: resp.headers };
+}
+
+/**
+ * 发送自定义 Host 头的原生 HTTP 请求（Node fetch 不允许覆盖 Host 头）。
+ */
+function rawHttpGet({ port, path: reqPath, hostHeader, extraHeaders = {} }) {
+  return new Promise((resolve, reject) => {
+    const req = http.request(
+      {
+        hostname: '127.0.0.1',
+        port,
+        path: reqPath,
+        method: 'GET',
+        headers: {
+          Host: hostHeader,
+          ...extraHeaders,
+        },
+      },
+      (res) => {
+        const chunks = [];
+        res.on('data', (c) => chunks.push(c));
+        res.on('end', () => {
+          resolve({
+            status: res.statusCode,
+            headers: res.headers,
+            body: Buffer.concat(chunks).toString('utf8'),
+          });
+        });
+      },
+    );
+    req.on('error', reject);
+    req.end();
+  });
+}
 
 /**
  * 启动一个轻量级模拟 agy-quota 远端服务端（v0.4.1+ 协议）用于集成测试。
@@ -247,12 +292,11 @@ test('config.json 与 Magpie options 双入口互通且互不误覆盖', () => {
   }
 });
 
-test('端到端：自动 join 换 Token、严格过滤、修改邮箱重绑重评、断网补传与本地代理看板', async () => {
+test('端到端：自动 join 换 Token、严格过滤、修改邮箱重绑重评、断网补传与同源令牌代理看板', async () => {
   const remote = await startMockRemoteServer();
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-e2e-test-'));
 
   try {
-    // 准备模拟 Orca 日志与 transcript（含 alice 与 bob 两个账号的调用）
     const orcaRoot = path.join(tmpDir, 'orca-sessions');
     const sessDir = path.join(orcaRoot, 'sess-01');
     const logDir = path.join(sessDir, 'log');
@@ -306,15 +350,18 @@ test('端到端：自动 join 换 Token、严格过滤、修改邮箱重绑重�
     );
 
     try {
+      const { token } = await fetchDashboardToken(inst.url);
+      const authHeaders = { 'x-agy-quota-token': token };
+
       // 1. 初始状态未配置
-      const st0 = await fetch(`${inst.url}/api/status`).then((r) => r.json());
+      const st0 = await fetch(`${inst.url}/api/status`, { headers: authHeaders }).then((r) => r.json());
       assert.equal(st0.configured, false);
       assert.equal(st0.accountStatus.matchStatus, 'unconfigured');
 
-      // 2. 通过本地 HTTP API 提交 3 参数 -> 自动 join 换 Token + 仅上传 alice 的调用，bob 被严格过滤且不泄露邮箱
+      // 2. 通过本地 HTTP API 提交 3 参数 -> 自动 join 换 Token + 仅上传 alice 的调用
       const saveRes = await fetch(`${inst.url}/api/config`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: { 'Content-Type': 'application/json', ...authHeaders },
         body: JSON.stringify({
           serverUrl: remote.url,
           carpoolCode: 'agy-test-2026',
@@ -335,15 +382,16 @@ test('端到端：自动 join 换 Token、严格过滤、修改邮箱重绑重�
       assert.equal(firstIngest.usage[0].session_hash, hashSessionId('conv-e2e-1'));
       assert.equal(firstIngest.usage[0].step_index, 1);
       assert.equal(firstIngest.usage[0].model, 'gemini-4-neon-high');
-      // 严禁上传 account_email 或正文，且当前本机最新账号为 bob（非 alice），绝不泄露 bob 的脱敏邮箱
       assert.equal('account_email' in firstIngest.usage[0], false);
       assert.equal(firstIngest.detected_account_match, false);
       assert.equal(firstIngest.matched_account_mask, undefined);
       assert.equal(JSON.stringify(firstIngest).includes('bob'), false);
       assert.equal(JSON.stringify(firstIngest).includes('SECRET_'), false);
 
-      // 3. 代理拉取远端全队看板（规避 CORS）
-      const dashResp = await fetch(`${inst.url}/api/dashboard?window=5h&pool=gemini`).then((r) => r.json());
+      // 3. 同源代理拉取远端全队看板
+      const dashResp = await fetch(`${inst.url}/api/dashboard?window=5h&pool=gemini`, {
+        headers: authHeaders,
+      }).then((r) => r.json());
       assert.equal(dashResp.configured, true);
       assert.equal(dashResp.dashboard.window, '5h');
       assert.equal(dashResp.dashboard.pool, 'gemini');
@@ -351,10 +399,10 @@ test('端到端：自动 join 换 Token、严格过滤、修改邮箱重绑重�
       assert.equal(remote.dashboardCalls[0].window, '5h');
       assert.equal(remote.dashboardCalls[0].pool, 'gemini');
 
-      // 4. 修改邮箱为 bob@gmail.com（拼车码留空自动沿用）-> 自动重绑换新 Token，且原被过滤的 bob 记录立即重评上传！
+      // 4. 修改邮箱为 bob@gmail.com（拼车码留空自动沿用）
       const rebindRes = await fetch(`${inst.url}/api/config`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: { 'Content-Type': 'application/json', ...authHeaders },
         body: JSON.stringify({
           serverUrl: remote.url,
           carpoolCode: '',
@@ -370,11 +418,10 @@ test('端到端：自动 join 换 Token、严格过滤、修改邮箱重绑重�
       assert.equal(secondIngest.usage.length, 1);
       assert.equal(secondIngest.usage[0].step_index, 2);
       assert.equal(secondIngest.usage[0].model, 'claude-opus-5-5');
-      // 当前本机最新登录账号为 bob，现已匹配 -> 允许上报脱敏后的 bob mask
       assert.equal(secondIngest.detected_account_match, true);
       assert.equal(secondIngest.matched_account_mask, 'b***@gmail.com');
 
-      // 5. 断网缓存补传：模拟远端 503 后追加一条新调用，恢复后自动补传
+      // 5. 断网缓存补传
       remote.setFailIngest(true);
       const recBob2 = JSON.stringify({
         type: 'PLANNER_RESPONSE',
@@ -387,12 +434,20 @@ test('端到端：自动 join 换 Token、严格过滤、修改邮箱重绑重�
       });
       fs.appendFileSync(transcriptPath, `${recBob2}\n`, 'utf8');
 
-      const offlineSync = await fetch(`${inst.url}/api/sync`, { method: 'POST', body: '{}' }).then((r) => r.json());
+      const offlineSync = await fetch(`${inst.url}/api/sync`, {
+        method: 'POST',
+        headers: authHeaders,
+        body: '{}',
+      }).then((r) => r.json());
       assert.equal(offlineSync.ok, false);
       assert.equal(offlineSync.status.syncStats.pending_usage, 1);
 
       remote.setFailIngest(false);
-      const onlineSync = await fetch(`${inst.url}/api/sync`, { method: 'POST', body: '{}' }).then((r) => r.json());
+      const onlineSync = await fetch(`${inst.url}/api/sync`, {
+        method: 'POST',
+        headers: authHeaders,
+        body: '{}',
+      }).then((r) => r.json());
       assert.equal(onlineSync.ok, true);
       assert.equal(onlineSync.status.syncStats.pending_usage, 0);
       assert.equal(remote.ingests.length, 3);
@@ -401,7 +456,7 @@ test('端到端：自动 join 换 Token、严格过滤、修改邮箱重绑重�
       // 6. 暂停上报仅发空心跳
       const pauseRes = await fetch(`${inst.url}/api/pause`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: { 'Content-Type': 'application/json', ...authHeaders },
         body: JSON.stringify({ paused: true }),
       }).then((r) => r.json());
       assert.equal(pauseRes.paused, true);
@@ -418,7 +473,6 @@ test('端到端：自动 join 换 Token、严格过滤、修改邮箱重绑重�
 
 test('EADDRINUSE 端口冲突退避重试与热重启无缝接管', async () => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-port-test-'));
-  // 先占一个随机本地端口，200ms 后主动释放，验证插件服务自动退避重连并成功绑定
   const blocker = http.createServer((_req, res) => res.end('old'));
   await new Promise((r) => blocker.listen(0, '127.0.0.1', r));
   const { port } = blocker.address();
@@ -452,70 +506,111 @@ test('EADDRINUSE 端口冲突退避重试与热重启无缝接管', async () => 
   }
 });
 
-test('http-server 精准本机 CORS 白名单、OPTIONS 预检与 /_magpie/bridge.js 兜底', async () => {
-  // 纯函数白名单与公网拒绝校验
-  assert.equal(resolveAllowedOrigin('null'), 'null');
-  assert.equal(resolveAllowedOrigin('http://127.0.0.1:18080'), 'http://127.0.0.1:18080');
-  assert.equal(resolveAllowedOrigin('http://localhost:5173'), 'http://localhost:5173');
-  assert.equal(resolveAllowedOrigin('http://[::1]:3000'), 'http://[::1]:3000');
-  assert.equal(resolveAllowedOrigin('http://wails.localhost'), 'http://wails.localhost');
-  assert.equal(resolveAllowedOrigin('magpie://app'), 'magpie://app');
-  assert.equal(resolveAllowedOrigin('app://magpie'), 'app://magpie');
-  assert.equal(resolveAllowedOrigin('https://evil.com'), '');
-  assert.equal(resolveAllowedOrigin('http://localhost.evil.com'), '');
-  assert.equal(resolveAllowedOrigin('http://192.168.1.10:8080'), '');
+test('http-server 托管 dashboard.html、安全响应头、随机令牌鉴权与跨 Host 拒绝', async () => {
+  // 1. Host 白名单纯函数单元测试
+  assert.equal(isAllowedHostHeader('127.0.0.1:3498', 3498), true);
+  assert.equal(isAllowedHostHeader('localhost:3498', 3498), true);
+  assert.equal(isAllowedHostHeader('[::1]:3498', 3498), true);
+  assert.equal(isAllowedHostHeader('127.0.0.1:9999', 3498), false);
+  assert.equal(isAllowedHostHeader('127.0.0.1', 3498), false);
+  assert.equal(isAllowedHostHeader('evil.com:3498', 3498), false);
+  assert.equal(isAllowedHostHeader('127.0.0.1.evil.com:3498', 3498), false);
+  assert.equal(isAllowedHostHeader('', 3498), false);
 
-  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-cors-test-'));
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-sec-test-'));
   try {
     const inst = await plugin.server(
       { directory: tmpDir },
       { port: 0, disableBackground: true, defaultRoots: [] },
     );
     try {
-      // 1. 沙盒 iframe (Origin: null) 发起 OPTIONS 预检与 GET /api/status
-      const optNull = await fetch(`${inst.url}/api/config`, {
-        method: 'OPTIONS',
-        headers: {
-          Origin: 'null',
-          'Access-Control-Request-Method': 'POST',
-          'Access-Control-Request-Headers': 'content-type',
-        },
-      });
-      assert.equal(optNull.status, 204);
-      assert.equal(optNull.headers.get('access-control-allow-origin'), 'null');
-      assert.equal(optNull.headers.get('access-control-allow-private-network'), 'true');
+      // 2. GET / 与 GET /dashboard 返回 dashboard.html，含注入 token 且无 X-Frame-Options: DENY
+      const { token, html, headers } = await fetchDashboardToken(inst.url);
+      assert.equal(token, inst.authToken);
+      assert.ok(html.includes('id="config-form"'), 'GET / 应直接返回完整看板页 dashboard.html');
+      assert.ok(html.includes('./app.js'), 'dashboard.html 应加载 ./app.js');
+      assert.equal(headers.get('x-frame-options'), null, '不得设置 X-Frame-Options 以免 Magpie iframe 拦截');
+      assert.equal(headers.get('cache-control'), 'no-store');
+      assert.equal(headers.get('x-content-type-options'), 'nosniff');
+      assert.equal(headers.get('referrer-policy'), 'no-referrer');
+      assert.equal(headers.get('cross-origin-resource-policy'), 'cross-origin');
 
-      const getLocal = await fetch(`${inst.url}/api/status`, {
-        headers: { Origin: 'http://127.0.0.1:19999' },
-      });
-      assert.equal(getLocal.status, 200);
-      assert.equal(getLocal.headers.get('access-control-allow-origin'), 'http://127.0.0.1:19999');
+      const dashRouteRes = await fetch(`${inst.url}/dashboard`);
+      assert.equal(dashRouteRes.status, 200);
+      assert.equal(dashRouteRes.headers.get('x-frame-options'), null);
+      const dashRouteHtml = await dashRouteRes.text();
+      assert.ok(dashRouteHtml.includes(`content="${token}"`));
 
-      // 2. 公网非法 Origin：OPTIONS 返回 403，GET 不得返回 ACAO 头
-      const optEvil = await fetch(`${inst.url}/api/config`, {
+      // 3. 轻量桥接页 index.html 与 boot.js 静态存在且不包含任何 fetch()
+      const pageDir = path.resolve(
+        path.dirname(new URL(import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, '$1')),
+        '../page',
+      );
+      const bootJsDisk = fs.readFileSync(path.join(pageDir, 'boot.js'), 'utf8');
+      const indexHtmlDisk = fs.readFileSync(path.join(pageDir, 'index.html'), 'utf8');
+      assert.ok(!/\bfetch\s*\(/.test(bootJsDisk), 'boot.js 严禁发起 fetch 请求');
+      assert.ok(!/\bfetch\s*\(/.test(indexHtmlDisk), 'index.html 严禁发起 fetch 请求');
+      assert.ok(indexHtmlDisk.includes('_magpie/bridge.js'));
+      assert.ok(indexHtmlDisk.includes('boot.js'));
+
+      const bootHttpRes = await fetch(`${inst.url}/boot.js`);
+      assert.equal(bootHttpRes.status, 200);
+      assert.match(bootHttpRes.headers.get('content-type') || '', /javascript/);
+
+      // 4. API 令牌鉴权：无 token / 错 token 返回 403，正确 token 返回 200
+      const noTokenStatus = await fetch(`${inst.url}/api/status`);
+      assert.equal(noTokenStatus.status, 403);
+
+      const badTokenStatus = await fetch(`${inst.url}/api/status`, {
+        headers: { 'x-agy-quota-token': 'wrong-token' },
+      });
+      assert.equal(badTokenStatus.status, 403);
+
+      const badTokenConfig = await fetch(`${inst.url}/api/config`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'x-agy-quota-token': 'wrong-token' },
+        body: '{}',
+      });
+      assert.equal(badTokenConfig.status, 403);
+
+      const okStatus = await fetch(`${inst.url}/api/status`, {
+        headers: { 'x-agy-quota-token': token },
+      });
+      assert.equal(okStatus.status, 200);
+      const okBody = await okStatus.json();
+      assert.equal(okBody.plugin_id, 'agy-quota');
+
+      // OPTIONS 预检拒绝且不暴露 ACAO
+      const optRes = await fetch(`${inst.url}/api/config`, {
         method: 'OPTIONS',
         headers: { Origin: 'https://evil.example.com' },
       });
-      assert.equal(optEvil.status, 403);
-      assert.equal(optEvil.headers.get('access-control-allow-origin'), null);
+      assert.equal(optRes.status, 403);
+      assert.equal(optRes.headers.get('access-control-allow-origin'), null);
 
-      const getEvil = await fetch(`${inst.url}/api/status`, {
-        headers: { Origin: 'https://evil.example.com' },
+      // 5. 跨 Host 请求（DNS Rebinding 防护）一律返回 403
+      const evilHostRoot = await rawHttpGet({
+        port: inst.port,
+        path: '/',
+        hostHeader: `evil.example.com:${inst.port}`,
       });
-      assert.equal(getEvil.status, 200);
-      assert.equal(getEvil.headers.get('access-control-allow-origin'), null);
+      assert.equal(evilHostRoot.status, 403);
 
-      // 3. 独立打开时 /_magpie/bridge.js 与静态资源（index.html / style.css / app.js）均返回正确 MIME
-      const bridgeRes = await fetch(`${inst.url}/_magpie/bridge.js`);
-      assert.equal(bridgeRes.status, 200);
-      assert.match(bridgeRes.headers.get('content-type') || '', /javascript/);
+      const wrongPortHost = await rawHttpGet({
+        port: inst.port,
+        path: '/api/status',
+        hostHeader: '127.0.0.1:9999',
+        extraHeaders: { 'x-agy-quota-token': token },
+      });
+      assert.equal(wrongPortHost.status, 403);
 
-      const cssRes = await fetch(`${inst.url}/style.css`);
-      assert.equal(cssRes.status, 200);
-      assert.match(cssRes.headers.get('content-type') || '', /text\/css/);
-      const appRes = await fetch(`${inst.url}/app.js`);
-      assert.equal(appRes.status, 200);
-      assert.match(appRes.headers.get('content-type') || '', /javascript/);
+      const validLocalhost = await rawHttpGet({
+        port: inst.port,
+        path: '/api/status',
+        hostHeader: `localhost:${inst.port}`,
+        extraHeaders: { 'x-agy-quota-token': token },
+      });
+      assert.equal(validLocalhost.status, 200);
     } finally {
       await inst.stop();
     }
@@ -538,7 +633,6 @@ test('12,000 行大日志异步分片扫描期间 /api/status 仍毫秒级响应
       'utf8',
     );
 
-    // 写入 12,000 行 JSONL（模拟重度用户的多 MB 日志）
     const baseMs = Date.parse('2026-12-20T00:00:00Z');
     const lines = [];
     for (let i = 1; i <= 12000; i++) {
@@ -567,12 +661,14 @@ test('12,000 行大日志异步分片扫描期间 /api/status 仍毫秒级响应
     );
 
     try {
-      // 并行触发全量异步重扫与多次 /api/status 探测，验证 HTTP 响应不被长阻塞
+      const { token } = await fetchDashboardToken(inst.url);
       const scanPromise = inst.collector.rescanAll();
       const latencies = [];
       for (let i = 0; i < 6; i++) {
         const t0 = performance.now();
-        const r = await fetch(`${inst.url}/api/status`);
+        const r = await fetch(`${inst.url}/api/status`, {
+          headers: { 'x-agy-quota-token': token },
+        });
         assert.equal(r.status, 200);
         const body = await r.json();
         assert.equal(body.plugin_id, 'agy-quota');
@@ -591,14 +687,100 @@ test('12,000 行大日志异步分片扫描期间 /api/status 仍毫秒级响应
   }
 });
 
-test('page/app.js 经典脚本语法与多宿主环境服务地址自动解析', async () => {
-  const appJsPath = path.resolve(path.dirname(new URL(import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, '$1')), '../page/app.js');
-  const code = fs.readFileSync(appJsPath, 'utf8');
+test('page/boot.js 与 page/app.js 经典脚本执行、桥接跳转决策与主题 Tokens 透传', async () => {
+  const pageDir = path.resolve(
+    path.dirname(new URL(import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, '$1')),
+    '../page',
+  );
 
-  // 使用 vm.runInNewContext 确认 app.js 无需 type="module" 即可在经典 <script> 下无报错执行
-  const sandbox = {
+  // 加载 boot.js
+  const bootSandbox = {
     URL,
     URLSearchParams,
+    TextEncoder,
+    btoa,
+    Buffer,
+    setTimeout,
+    clearTimeout,
+    console,
+    globalThis: null,
+  };
+  bootSandbox.globalThis = bootSandbox;
+  vm.runInNewContext(fs.readFileSync(path.join(pageDir, 'boot.js'), 'utf8'), bootSandbox, {
+    filename: 'boot.js',
+  });
+  const bootHelpers = bootSandbox.__agyQuotaMagpieBoot;
+  assert.ok(bootHelpers && typeof bootHelpers.resolveBootTarget === 'function');
+
+  // 1. Magpie 桌面端（无 service，options.port=3499，深色 + tokens）-> 跳转 http://127.0.0.1:3499/?theme=dark&lang=zh&tokens=...
+  const desktopTarget = await bootHelpers.resolveBootTarget({
+    locationObj: {
+      protocol: 'http:',
+      origin: 'null',
+      hostname: 'wails.localhost',
+      pathname: '/_magpie/plugin/agy-quota/index.html',
+      search: '',
+    },
+    magpieObj: {
+      ready: Promise.resolve({
+        dark: true,
+        lang: 'zh-CN',
+        tokens: { bg: '#10141f', surface: '#182030', primary: '#3b82f6' },
+      }),
+      service: '',
+      options: { get: async () => ({ port: 3499 }) },
+    },
+  });
+  assert.equal(desktopTarget.mode, 'redirect');
+  const desktopUrl = new URL(desktopTarget.targetUrl);
+  assert.equal(desktopUrl.origin, 'http://127.0.0.1:3499');
+  assert.equal(desktopUrl.searchParams.get('theme'), 'dark');
+  assert.equal(desktopUrl.searchParams.get('lang'), 'zh-CN');
+  assert.ok(desktopUrl.searchParams.get('tokens'));
+
+  // 2. Magpie Web（注入了 window.magpie.service）-> 跳 service 并自动补齐末尾 `/`
+  const webTarget = await bootHelpers.resolveBootTarget({
+    locationObj: {
+      protocol: 'https:',
+      origin: 'https://magpie.example.com',
+      hostname: 'magpie.example.com',
+      href: 'https://magpie.example.com/_magpie/plugin/agy-quota/index.html',
+      search: '',
+    },
+    magpieObj: {
+      ready: Promise.resolve({ dark: false, lang: 'en' }),
+      service: '/_magpie/service/agy-quota',
+      options: { get: async () => ({ port: 3498 }) },
+    },
+  });
+  assert.equal(webTarget.mode, 'redirect');
+  assert.equal(webTarget.targetUrl, 'https://magpie.example.com/_magpie/service/agy-quota/?theme=light&lang=en');
+
+  // 3. 远程主机访问且未注入 service -> 不盲跳 127.0.0.1，返回 SSH 端口转发提示
+  const remoteTarget = await bootHelpers.resolveBootTarget({
+    locationObj: {
+      protocol: 'https:',
+      origin: 'https://remote-dev.example.com',
+      hostname: 'remote-dev.example.com',
+      search: '',
+    },
+    magpieObj: {
+      ready: Promise.resolve({ dark: true }),
+      service: '',
+      options: { get: async () => ({ port: 3498 }) },
+    },
+  });
+  assert.equal(remoteTarget.mode, 'ssh_hint');
+  assert.equal(remoteTarget.hostname, 'remote-dev.example.com');
+  assert.equal(remoteTarget.port, 3498);
+
+  // 加载 app.js 并验证它能正确解码 boot.js 生成的 theme/tokens 并过滤恶意 CSS 值
+  const appSandbox = {
+    URL,
+    URLSearchParams,
+    TextDecoder,
+    atob,
+    Buffer,
     AbortController,
     setTimeout,
     clearTimeout,
@@ -608,61 +790,44 @@ test('page/app.js 经典脚本语法与多宿主环境服务地址自动解析',
     fetch: globalThis.fetch,
     globalThis: null,
   };
-  sandbox.globalThis = sandbox;
-  vm.runInNewContext(code, sandbox, { filename: 'app.js' });
+  appSandbox.globalThis = appSandbox;
+  vm.runInNewContext(fs.readFileSync(path.join(pageDir, 'app.js'), 'utf8'), appSandbox, {
+    filename: 'app.js',
+  });
+  const appHelpers = appSandbox.__agyQuotaMagpiePage;
+  assert.ok(appHelpers && typeof appHelpers.applyHostTheme === 'function');
 
-  const helpers = sandbox.__agyQuotaMagpiePage;
-  assert.ok(helpers && typeof helpers.resolveServiceBase === 'function');
-
-  // 1. Magpie 桌面端沙盒 iframe（opaque origin "null" + magpie.service="" + options.port=3499）
-  const baseDesktop = await helpers.resolveServiceBase({
-    locationObj: { protocol: 'http:', origin: 'null', hostname: 'wails.localhost', pathname: '/_magpie/plugin/agy-quota/index.html', search: '' },
-    magpieObj: {
-      ready: Promise.resolve({ dark: true }),
-      service: '',
-      options: { get: async () => ({ port: 3499 }) },
+  const appliedProps = new Map();
+  const fakeDoc = {
+    documentElement: {
+      dataset: {},
+      lang: '',
+      style: {
+        colorScheme: '',
+        setProperty(k, v) {
+          appliedProps.set(k, v);
+        },
+      },
     },
-  });
-  assert.equal(baseDesktop, 'http://127.0.0.1:3499');
-
-  // 2. Magpie Web 代理模式（magpie.service 非空）
-  const baseWeb = await helpers.resolveServiceBase({
-    locationObj: { protocol: 'http:', origin: 'null', hostname: '127.0.0.1', pathname: '/_magpie/plugin/agy-quota/index.html', search: '' },
-    magpieObj: {
-      ready: Promise.resolve({ dark: false }),
-      service: 'http://127.0.0.1:18080/_magpie/service/agy-quota/',
-      options: { get: async () => ({ port: 3498 }) },
+    querySelector(sel) {
+      if (sel.includes('agy-quota-token')) {
+        return { getAttribute: () => 'abc123token' };
+      }
+      return null;
     },
-  });
-  assert.equal(baseWeb, 'http://127.0.0.1:18080/_magpie/service/agy-quota');
+  };
 
-  // 3. file:// 打开且带 ?port=3502
-  const baseFile = await helpers.resolveServiceBase({
-    locationObj: { protocol: 'file:', origin: 'null', hostname: '', pathname: '/plugins/magpie/page/index.html', search: '?port=3502' },
-    magpieObj: null,
-  });
-  assert.equal(baseFile, 'http://127.0.0.1:3502');
+  appHelpers.applyHostTheme(desktopUrl.search, fakeDoc);
+  assert.equal(fakeDoc.documentElement.dataset.theme, 'dark');
+  assert.equal(fakeDoc.documentElement.lang, 'zh-CN');
+  assert.equal(appliedProps.get('--bg'), '#10141f');
+  assert.equal(appliedProps.get('--surface'), '#182030');
+  assert.equal(appliedProps.get('--primary'), '#3b82f6');
+  assert.equal(appHelpers.readAuthToken(fakeDoc), 'abc123token');
+  assert.equal(appHelpers.buildSameOriginApiUrl('/api/status?window=7d'), './api/status?window=7d');
 
-  // 4. 其他本地静态端口打开（./api/health 返回 404）-> 自动回退 127.0.0.1:3498
-  const baseOtherPort = await helpers.resolveServiceBase({
-    locationObj: { protocol: 'http:', origin: 'http://127.0.0.1:8080', hostname: '127.0.0.1', pathname: '/plugins/magpie/page/index.html', search: '' },
-    magpieObj: null,
-    fetchFn: async () => ({ ok: false, status: 404, json: async () => ({}) }),
-  });
-  assert.equal(baseOtherPort, 'http://127.0.0.1:3498');
-
-  // 5. 直接通过插件自身 HTTP 端口打开（./api/health 匹配 agy-quota）-> 返回 '.'
-  const baseDirect = await helpers.resolveServiceBase({
-    locationObj: { protocol: 'http:', origin: 'http://127.0.0.1:3498', hostname: '127.0.0.1', pathname: '/', search: '' },
-    magpieObj: null,
-    fetchFn: async () => ({ ok: true, status: 200, json: async () => ({ ok: true, id: 'agy-quota' }) }),
-  });
-  assert.equal(baseDirect, '.');
-
-  // 6. 恶意公网 ?service=https://evil.com 被拒绝并安全回落 127.0.0.1:3498
-  const baseSafe = await helpers.resolveServiceBase({
-    locationObj: { protocol: 'file:', origin: 'null', hostname: '', pathname: '/index.html', search: '?service=https://evil.com' },
-    magpieObj: null,
-  });
-  assert.equal(baseSafe, 'http://127.0.0.1:3498');
+  // 恶意 CSS 注入 token 被拦截
+  const badTokens = Buffer.from(JSON.stringify({ bg: 'red; background: url(https://evil.com)' })).toString('base64url');
+  const parsedBad = appHelpers.parseHostThemeParams(`?theme=light&tokens=${badTokens}`);
+  assert.equal(Object.keys(parsedBad.tokens).length, 0);
 });

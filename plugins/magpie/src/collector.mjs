@@ -52,9 +52,9 @@ const PKG_VERSION = (() => {
   try {
     const pkgPath = fileURLToPath(new URL('../../../package.json', import.meta.url));
     const pkg = JSON.parse(fs.readFileSync(pkgPath, 'utf8'));
-    return String(pkg.version || '0.5.2');
+    return String(pkg.version || '0.5.3');
   } catch {
-    return '0.5.2';
+    return '0.5.3';
   }
 })();
 

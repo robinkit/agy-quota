@@ -1,11 +1,14 @@
 /**
  * 插件本地微 HTTP 服务（仅监听 127.0.0.1）：
- * - 提供静态页面资源（page/index.html、style.css、app.js、icon.svg）
- * - 提供同源本地 API（/api/status、/api/config、/api/sync、/api/pause、/api/rescan、/api/disconnect）
- * - 代理转发远端全队看板（GET /api/dashboard -> 远端 {serverUrl}/api/dashboard），规避浏览器跨域 CORS
+ * - GET / 与 GET /dashboard 返回同源看板页 dashboard.html，并注入本次启动随机令牌 <meta name="agy-quota-token">
+ * - 提供静态页面资源（style.css、app.js、icon.svg、boot.js、index.html）
+ * - 提供同源本地 API（/api/status、/api/config、/api/sync、/api/pause、/api/rescan、/api/disconnect、/api/dashboard）
+ * - 强制 Host 白名单校验与 x-agy-quota-token 令牌鉴权，防范 DNS Rebinding 与跨站本地访问
+ * - 不设置 X-Frame-Options: DENY，确保页面可在 Magpie 桌面端与网页端 iframe 内正常嵌入展示
  * - 内置 EADDRINUSE 退避重试，优雅适配 Magpie options 变更时的热重启
  */
 
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
@@ -14,82 +17,93 @@ import { PKG_VERSION } from './collector.mjs';
 
 const PAGE_DIR = fileURLToPath(new URL('../page/', import.meta.url));
 const MAX_BODY_BYTES = 128 * 1024;
+const TOKEN_PLACEHOLDER = '__AGY_QUOTA_TOKEN__';
+const TOKEN_HEADER_NAME = 'x-agy-quota-token';
 const STANDALONE_BRIDGE_JS = '/* standalone mode: magpie host bridge not present */\n';
 
+const DASHBOARD_ROUTES = new Set(['/', '/dashboard', '/dashboard.html']);
+
 const STATIC_FILES = new Map([
-  ['/', { file: 'index.html', type: 'text/html; charset=utf-8' }],
   ['/index.html', { file: 'index.html', type: 'text/html; charset=utf-8' }],
+  ['/boot.js', { file: 'boot.js', type: 'application/javascript; charset=utf-8' }],
   ['/style.css', { file: 'style.css', type: 'text/css; charset=utf-8' }],
   ['/app.js', { file: 'app.js', type: 'application/javascript; charset=utf-8' }],
   ['/icon.svg', { file: 'icon.svg', type: 'image/svg+xml' }],
 ]);
 
-const ALLOWED_LOCAL_HOSTS = new Set(['127.0.0.1', 'localhost', '::1', '[::1]', 'wails.localhost']);
-const ALLOWED_APP_PROTOCOLS = new Set(['app:', 'magpie:', 'wails:']);
+const ALLOWED_LOOPBACK_HOSTNAMES = new Set(['127.0.0.1', 'localhost', '[::1]']);
 
 /**
- * 精准校验并解析允许跨域访问本机插件服务的 Origin：
- * - 允许 sandboxed iframe / file:// 产生的不透明来源 "null"（Magpie WebView2 宿主页面）
- * - 允许本机回环 http(s)://127.0.0.1:* / localhost:* / [::1]:* / wails.localhost:*
- * - 允许桌面宿主自定义协议 app://* / magpie://* / wails://*
- * - 严格拒绝任何公网或局域网非回环域名
- * @param {string | undefined} originHeader
- * @returns {string}
+ * 严格校验 HTTP Host 头，仅允许本机回环地址与预期端口，防止 DNS Rebinding 攻击。
+ * @param {string | undefined} hostHeader
+ * @param {number | null | undefined} expectedPort
+ * @returns {boolean}
  */
-export function resolveAllowedOrigin(originHeader) {
-  const raw = String(originHeader ?? '').trim();
-  if (!raw) return '';
-  if (raw === 'null') return 'null';
-  let parsed;
-  try {
-    parsed = new URL(raw);
-  } catch {
-    return '';
-  }
-  if (ALLOWED_APP_PROTOCOLS.has(parsed.protocol)) {
-    return raw;
-  }
-  if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
-    const host = parsed.hostname.toLowerCase();
-    if (ALLOWED_LOCAL_HOSTS.has(host)) {
-      return parsed.origin;
+export function isAllowedHostHeader(hostHeader, expectedPort) {
+  const raw = String(hostHeader ?? '').trim().toLowerCase();
+  if (!raw || /\s/.test(raw)) return false;
+
+  let hostname = '';
+  let portStr = '';
+
+  if (raw.startsWith('[')) {
+    const closeIdx = raw.indexOf(']');
+    if (closeIdx === -1) return false;
+    hostname = raw.slice(0, closeIdx + 1);
+    const rest = raw.slice(closeIdx + 1);
+    if (rest) {
+      if (!rest.startsWith(':')) return false;
+      portStr = rest.slice(1);
+    }
+  } else {
+    const colonIdx = raw.indexOf(':');
+    if (colonIdx !== -1) {
+      if (raw.indexOf(':', colonIdx + 1) !== -1) return false;
+      hostname = raw.slice(0, colonIdx);
+      portStr = raw.slice(colonIdx + 1);
+    } else {
+      hostname = raw;
     }
   }
-  return '';
+
+  if (!ALLOWED_LOOPBACK_HOSTNAMES.has(hostname)) {
+    return false;
+  }
+
+  if (portStr) {
+    if (!/^\d{1,5}$/.test(portStr)) return false;
+    const portNum = Number(portStr);
+    if (portNum < 1 || portNum > 65535) return false;
+    if (Number.isInteger(expectedPort) && expectedPort > 0) {
+      return portNum === expectedPort;
+    }
+    return true;
+  }
+
+  // 未显式携带端口时，若已知监听端口则仅当为默认 80 端口才放行
+  if (Number.isInteger(expectedPort) && expectedPort > 0) {
+    return expectedPort === 80;
+  }
+  return true;
 }
 
-function applyCorsHeaders(req, res) {
-  const originHeader = req.headers?.origin;
-  if (!originHeader) {
-    return { hasOrigin: false, allowed: true };
-  }
-  const allowedOrigin = resolveAllowedOrigin(originHeader);
-  res.setHeader('Vary', 'Origin');
-  if (!allowedOrigin) {
-    return { hasOrigin: true, allowed: false };
-  }
-  res.setHeader('Access-Control-Allow-Origin', allowedOrigin);
-  res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
-  res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Accept');
-  res.setHeader('Access-Control-Max-Age', '600');
-  res.setHeader('Access-Control-Allow-Private-Network', 'true');
-  return { hasOrigin: true, allowed: true };
+function constantTimeTokenEquals(actual, expected) {
+  const a = Buffer.from(String(actual || ''), 'utf8');
+  const b = Buffer.from(String(expected || ''), 'utf8');
+  if (a.length === 0 || a.length !== b.length) return false;
+  return crypto.timingSafeEqual(a, b);
 }
 
-function setCommonHeaders(res, isApi = false) {
+function setSecurityHeaders(res) {
+  // 对齐 Magpie 官方 diagnostics 页响应头；严禁设置 X-Frame-Options: DENY，以便 Magpie iframe 正常展示
+  res.setHeader('Cache-Control', 'no-store');
   res.setHeader('X-Content-Type-Options', 'nosniff');
   res.setHeader('Referrer-Policy', 'no-referrer');
-  // 注意：不可设置 X-Frame-Options: DENY，以便 Magpie 客户端内嵌 iframe 正常渲染页面
-  if (isApi) {
-    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
-    res.setHeader('Pragma', 'no-cache');
-  } else {
-    res.setHeader('Cache-Control', 'no-cache');
-  }
+  res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
 }
 
 function sendJson(res, status, payload) {
-  setCommonHeaders(res, true);
+  setSecurityHeaders(res);
   res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8' });
   res.end(JSON.stringify(payload));
 }
@@ -135,22 +149,25 @@ function readJsonBody(req) {
 /**
  * 创建 HTTP 请求处理器（不依赖端口监听，便于复用）。
  * @param {import('./collector.mjs').Collector} collector
+ * @param {{ authToken?: string, getPort?: () => number | null }} [opts]
  */
-export function createRequestHandler(collector) {
-  return async (req, res) => {
-    const method = (req.method || 'GET').toUpperCase();
-    const cors = applyCorsHeaders(req, res);
+export function createRequestHandler(collector, opts = {}) {
+  const authToken = opts.authToken || crypto.randomBytes(24).toString('hex');
+  const getPort = typeof opts.getPort === 'function' ? opts.getPort : () => null;
 
-    // 统一处理本机 CORS 预检；非本机来源严格返回 403
+  const handler = async (req, res) => {
+    const method = (req.method || 'GET').toUpperCase();
+    const expectedPort = getPort();
+
+    // 1. 强制 Host 白名单校验（防 DNS Rebinding）
+    if (!isAllowedHostHeader(req.headers?.host, expectedPort)) {
+      sendError(res, 403, '禁止非本机 Host 访问本地插件服务');
+      return;
+    }
+
+    // 2. 不开放跨站 CORS 预检，确保仅同源页面可携带自定义令牌访问本地 API
     if (method === 'OPTIONS') {
-      setCommonHeaders(res, true);
-      if (!cors.allowed) {
-        res.writeHead(403, { 'Content-Type': 'application/json; charset=utf-8' });
-        res.end(JSON.stringify({ error: '禁止非本机来源跨域访问' }));
-        return;
-      }
-      res.writeHead(204);
-      res.end();
+      sendError(res, 403, '禁止跨站预检访问本地插件服务');
       return;
     }
 
@@ -165,70 +182,101 @@ export function createRequestHandler(collector) {
     const pathname = parsedUrl.pathname;
 
     try {
-      // 健康检查
+      // 健康探活（无需令牌，供 Magpie 或探活检查本地服务就绪）
       if (method === 'GET' && pathname === '/api/health') {
         sendJson(res, 200, { ok: true, id: 'agy-quota', version: PKG_VERSION });
         return;
       }
 
-      // 获取采集器状态、脱敏配置与本机扫描汇总
-      if (method === 'GET' && pathname === '/api/status') {
-        const w = parsedUrl.searchParams.get('window') || '7d';
-        const p = parsedUrl.searchParams.get('pool') || 'all';
-        sendJson(res, 200, collector.getStatus(w, p));
+      // 所有其他 /api/* 路由强制随机启动令牌鉴权
+      if (pathname.startsWith('/api/')) {
+        const providedToken = req.headers?.[TOKEN_HEADER_NAME];
+        if (!constantTimeTokenEquals(providedToken, authToken)) {
+          sendError(res, 403, '无效或缺失本地访问令牌，请刷新页面重试');
+          return;
+        }
+
+        // 获取采集器状态、脱敏配置与本机扫描汇总
+        if (method === 'GET' && pathname === '/api/status') {
+          const w = parsedUrl.searchParams.get('window') || '7d';
+          const p = parsedUrl.searchParams.get('pool') || 'all';
+          sendJson(res, 200, collector.getStatus(w, p));
+          return;
+        }
+
+        // 保存 3 参数配置并立即自动上车 + 扫描同步
+        if (method === 'POST' && pathname === '/api/config') {
+          const body = await readJsonBody(req);
+          const result = await collector.updateConfig(body);
+          sendJson(res, 200, result);
+          return;
+        }
+
+        // 暂停 / 恢复上报
+        if (method === 'POST' && pathname === '/api/pause') {
+          const body = await readJsonBody(req);
+          const result = await collector.togglePause(Boolean(body.paused));
+          sendJson(res, 200, result);
+          return;
+        }
+
+        // 立即扫描并同步
+        if (method === 'POST' && pathname === '/api/sync') {
+          const result = await collector.syncOnce();
+          sendJson(res, 200, result);
+          return;
+        }
+
+        // 全量重扫本机日志并重新归属账号
+        if (method === 'POST' && pathname === '/api/rescan') {
+          const result = await collector.rescanAll();
+          sendJson(res, 200, result);
+          return;
+        }
+
+        // 退出当前车队 / 清除设备 Token
+        if (method === 'POST' && pathname === '/api/disconnect') {
+          const result = await collector.disconnect();
+          sendJson(res, 200, result);
+          return;
+        }
+
+        // 代理拉取远端全队看板（规避浏览器跨域 CORS）
+        if (method === 'GET' && pathname === '/api/dashboard') {
+          const w = parsedUrl.searchParams.get('window') || '7d';
+          const p = parsedUrl.searchParams.get('pool') || 'all';
+          const result = await collector.fetchDashboard(w, p);
+          sendJson(res, 200, result);
+          return;
+        }
+
+        sendError(res, 404, '接口不存在');
         return;
       }
 
-      // 保存 3 参数配置并立即自动上车 + 扫描同步
-      if (method === 'POST' && pathname === '/api/config') {
-        const body = await readJsonBody(req);
-        const result = await collector.updateConfig(body);
-        sendJson(res, 200, result);
+      // 同源真实看板页（注入本次启动随机令牌）
+      if ((method === 'GET' || method === 'HEAD') && DASHBOARD_ROUTES.has(pathname)) {
+        const absPath = path.join(PAGE_DIR, 'dashboard.html');
+        const htmlTemplate = await fs.promises.readFile(absPath, 'utf8');
+        const rendered = htmlTemplate.replace(TOKEN_PLACEHOLDER, authToken);
+        const data = Buffer.from(rendered, 'utf8');
+        setSecurityHeaders(res);
+        res.writeHead(200, {
+          'Content-Type': 'text/html; charset=utf-8',
+          'Content-Length': data.length,
+        });
+        if (method === 'HEAD') {
+          res.end();
+        } else {
+          res.end(data);
+        }
         return;
       }
 
-      // 暂停 / 恢复上报
-      if (method === 'POST' && pathname === '/api/pause') {
-        const body = await readJsonBody(req);
-        const result = await collector.togglePause(Boolean(body.paused));
-        sendJson(res, 200, result);
-        return;
-      }
-
-      // 立即扫描并同步
-      if (method === 'POST' && pathname === '/api/sync') {
-        const result = await collector.syncOnce();
-        sendJson(res, 200, result);
-        return;
-      }
-
-      // 全量重扫本机日志并重新归属账号
-      if (method === 'POST' && pathname === '/api/rescan') {
-        const result = await collector.rescanAll();
-        sendJson(res, 200, result);
-        return;
-      }
-
-      // 退出当前车队 / 清除设备 Token
-      if (method === 'POST' && pathname === '/api/disconnect') {
-        const result = await collector.disconnect();
-        sendJson(res, 200, result);
-        return;
-      }
-
-      // 代理拉取远端全队看板（规避浏览器跨域 CORS）
-      if (method === 'GET' && pathname === '/api/dashboard') {
-        const w = parsedUrl.searchParams.get('window') || '7d';
-        const p = parsedUrl.searchParams.get('pool') || 'all';
-        const result = await collector.fetchDashboard(w, p);
-        sendJson(res, 200, result);
-        return;
-      }
-
-      // 独立浏览器直连 127.0.0.1:3498 时提供无害空桥接脚本，避免 _magpie/bridge.js 报 404
+      // 独立打开桥接页时提供无害空脚本，避免 _magpie/bridge.js 报 404
       if ((method === 'GET' || method === 'HEAD') && pathname === '/_magpie/bridge.js') {
         const data = Buffer.from(STANDALONE_BRIDGE_JS, 'utf8');
-        setCommonHeaders(res, false);
+        setSecurityHeaders(res);
         res.writeHead(200, {
           'Content-Type': 'application/javascript; charset=utf-8',
           'Content-Length': data.length,
@@ -246,7 +294,7 @@ export function createRequestHandler(collector) {
         const entry = STATIC_FILES.get(pathname);
         const absPath = path.join(PAGE_DIR, entry.file);
         const data = await fs.promises.readFile(absPath);
-        setCommonHeaders(res, false);
+        setSecurityHeaders(res);
         res.writeHead(200, {
           'Content-Type': entry.type,
           'Content-Length': data.length,
@@ -260,6 +308,7 @@ export function createRequestHandler(collector) {
       }
 
       if (method === 'GET' && pathname === '/favicon.ico') {
+        setSecurityHeaders(res);
         res.writeHead(204);
         res.end();
         return;
@@ -271,20 +320,28 @@ export function createRequestHandler(collector) {
       sendError(res, status, err?.message || '处理请求失败');
     }
   };
+
+  handler.authToken = authToken;
+  return handler;
 }
 
 /**
  * 监听本地 127.0.0.1 端口，并在遇到 EADDRINUSE 时按退避策略重试（适配 Magpie 热重启窗口）。
  * @param {import('./collector.mjs').Collector} collector
- * @param {{ host?: string, port?: number, maxBindRetries?: number, retryBaseMs?: number }} [opts]
+ * @param {{ host?: string, port?: number, maxBindRetries?: number, retryBaseMs?: number, authToken?: string }} [opts]
  */
 export async function startHttpServer(collector, opts = {}) {
   const host = opts.host || '127.0.0.1';
   const requestedPort = opts.port !== undefined ? Number(opts.port) : 3498;
   const maxRetries = opts.maxBindRetries !== undefined ? opts.maxBindRetries : 10;
   const retryBaseMs = opts.retryBaseMs !== undefined ? opts.retryBaseMs : 150;
+  const authToken = opts.authToken || crypto.randomBytes(24).toString('hex');
 
-  const handler = createRequestHandler(collector);
+  let boundPort = requestedPort > 0 ? requestedPort : null;
+  const handler = createRequestHandler(collector, {
+    authToken,
+    getPort: () => boundPort,
+  });
 
   let lastErr = null;
   for (let attempt = 0; attempt <= maxRetries; attempt++) {
@@ -306,6 +363,7 @@ export async function startHttpServer(collector, opts = {}) {
 
       const addr = server.address();
       const actualPort = typeof addr === 'object' && addr ? addr.port : requestedPort;
+      boundPort = actualPort;
       const url = `http://${host}:${actualPort}`;
 
       const close = () =>
@@ -318,7 +376,7 @@ export async function startHttpServer(collector, opts = {}) {
           server.close(() => resolve());
         });
 
-      return { server, host, port: actualPort, url, close };
+      return { server, host, port: actualPort, url, authToken, close };
     } catch (err) {
       lastErr = err;
       try {

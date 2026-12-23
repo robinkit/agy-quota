@@ -71,6 +71,7 @@ export async function startPluginServer(input = {}, options = {}) {
     id: 'agy-quota',
     port: httpHandle.port,
     url: httpHandle.url,
+    authToken: httpHandle.authToken,
     collector,
     paths,
     stop,
