@@ -152,11 +152,16 @@ export function roleLabel(role) {
   }
 }
 
-export function renderMemberCardHTML(m) {
+export function renderMemberCardHTML(m, opts = {}) {
   const fillCls = m.quota_status === 'over' ? 'fill-danger' : m.quota_status === 'warn' ? 'fill-warn' : 'fill-ok';
   const quotaBarWidth = Math.min(100, Math.max(0, Number(m.quota_usage_pct || 0)));
   const teamShareWidth = Math.min(100, Math.max(0, Number(m.team_share_pct || 0)));
   const benchPct = Math.min(96, Math.max(4, Number(m.share_pct || 25)));
+  const emailDisplay = m.email || m.email_mask || '';
+  const deviceCount = Number(m.device_count || 0);
+  const editSelfBtn = (opts.allowEditSelf && m.is_self)
+    ? '<button class="btn btn-sm btn-inline-edit" data-edit-self-name="1" type="button">改备注</button>'
+    : '';
   const modelsHTML = (m.models && m.models.length > 0)
     ? m.models.slice(0, 4).map((md) => `
       <span class="model-chip">
@@ -174,13 +179,16 @@ export function renderMemberCardHTML(m) {
         <div class="member-ident">
           <div class="member-name-row">
             <span class="member-name">${escapeHTML(m.name)}</span>
+            ${m.is_self ? '<span class="badge badge-ok">我</span>' : ''}
             ${m.role === 'captain' ? '<span class="badge badge-gemini">车主</span>' : ''}
             ${!m.enabled ? '<span class="badge badge-danger">已禁用</span>' : ''}
             ${renderHeartbeatBadge(m.heartbeat_status, m.last_heartbeat_at)}
             ${renderAccountMatchBadge(m)}
+            ${editSelfBtn}
           </div>
+          ${emailDisplay ? `<div class="member-email-line"><span class="account-email-code">${escapeHTML(emailDisplay)}</span>${deviceCount > 0 ? `<span class="badge badge-neutral">${deviceCount} 台设备</span>` : ''}</div>` : ''}
           <div class="card-subtitle" style="margin-top:4px">
-            均摊基准 ${fmtPct(m.share_pct)}${m.agent_os ? ' · ' + escapeHTML(m.agent_os) : ''}${Number(m.filtered_count || 0) > 0 ? ` · 已跳过 ${Number(m.filtered_count)} 笔非拼车调用` : ''}
+            均摊基准 ${fmtPct(m.share_pct)}${m.agent_os ? ' · ' + escapeHTML(m.agent_os) : ''}${Number(m.filtered_count || 0) > 0 ? ` · 已跳过 ${Number(m.filtered_count)} 笔其他账号` : ''}
           </div>
         </div>
         <div class="member-cost-box">

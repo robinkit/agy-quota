@@ -1196,13 +1196,39 @@ tr:last-child td {
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  padding: 4px 10px;
+  padding: 5px 11px;
   border-radius: 999px;
   background: var(--surface);
   border: 1px solid var(--border-strong);
   font-size: 12px;
   font-weight: 600;
   color: var(--text);
+  font-family: inherit;
+}
+
+.seat-pill-btn {
+  cursor: pointer;
+  transition: background 0.15s ease, border-color 0.15s ease, color 0.15s ease, transform 0.1s ease;
+}
+
+.seat-pill-btn:hover:not(:disabled) {
+  background: var(--primary-soft);
+  border-color: var(--primary);
+  color: var(--primary);
+}
+
+.seat-pill-btn:active:not(:disabled) {
+  transform: translateY(1px);
+}
+
+.seat-pill-btn:focus-visible {
+  outline: 2px solid var(--primary);
+  outline-offset: 2px;
+}
+
+.seat-pill-btn:disabled {
+  opacity: 0.6;
+  cursor: not-allowed;
 }
 
 .seat-pill-tag {
@@ -1271,18 +1297,17 @@ tr:last-child td {
   padding-top: 12px;
 }
 
-.welcome-token-card {
-  margin-bottom: 16px;
-  border-color: #93c5fd;
-  background: #eff6ff;
+.welcome-guide-body {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  flex: 1 1 240px;
 }
 
-.welcome-token-head {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 10px;
-  flex-wrap: wrap;
+.welcome-guide-desc {
+  font-size: 12px;
+  color: #1e40af;
 }
 
 /* 醒目未绑定拼车 Google 邮箱引导横幅 */
@@ -1335,6 +1360,45 @@ tr:last-child td {
   color: #92400e;
   font-size: 13px;
   font-weight: 600;
+}
+
+.bind-self-grid {
+  display: grid;
+  grid-template-columns: 1.2fr 1fr auto;
+  gap: 10px;
+  align-items: end;
+}
+
+.bind-self-submit-wrap {
+  min-width: 156px;
+}
+
+.identity-sync-tip {
+  font-size: 12px;
+  color: var(--ok-text);
+}
+
+.member-email-line {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  margin-top: 5px;
+}
+
+.btn-inline-edit {
+  padding: 2px 8px;
+  font-size: 11px;
+  border-radius: 6px;
+}
+
+@media (max-width: 820px) {
+  .bind-self-grid {
+    grid-template-columns: 1fr;
+  }
+  .bind-self-submit-wrap {
+    min-width: 0;
+  }
 }
 
 .account-filter-bar.bound-ok {

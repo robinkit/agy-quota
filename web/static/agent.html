@@ -35,16 +35,11 @@
     <!-- 状态提示条（暂停/错误） -->
     <div id="agent-alert" class="banner banner-warn hidden"></div>
 
-    <!-- 车队尚未绑定拼车 Google 邮箱的醒目提示 -->
-    <div id="agent-unbound-banner" class="banner banner-warn hidden">
-      <span><strong>提醒：当前所在车队尚未绑定拼车 Google 邮箱</strong> — 请先在网页端绑定拼车邮箱，再正式统计上报，避免把本机个人账号误计入车队账本。</span>
-    </div>
-
-    <!-- 顶部显眼展示：当前所在车队 + 当前识别到的 AGY 登录邮箱与过滤计数 -->
+    <!-- 顶部显眼展示：当前所在车队 + 我的邮箱与备注昵称 + 当前识别到的 AGY 登录邮箱与匹配状态 -->
     <section id="account-hero-card" class="card account-hero-card state-unfiltered">
       <div class="account-hero-info">
         <div class="account-hero-eyebrow">
-          <span>当前识别到的 AGY 登录账号</span>
+          <span>当前本机识别到的 AGY 登录邮箱</span>
           <span id="detected-account-source" class="badge badge-neutral">探测中</span>
           <span id="hero-carpool-tag" class="badge badge-gemini hidden">车队</span>
         </div>
@@ -146,10 +141,10 @@
         <article class="card">
           <div class="card-header">
             <h2 class="card-title" id="carpool-card-title">拼车码一键上车</h2>
-            <span class="card-subtitle" id="carpool-card-sub">本地仅存专属设备 Token，不存拼车码明文</span>
+            <span class="card-subtitle" id="carpool-card-sub">填「服务端地址 + 拼车码 + 我的 Google 邮箱」即可，无需复制 Token，多台电脑自动合并</span>
           </div>
 
-          <!-- 状态 A：未上车 -> 拼车码一键上车表单 -->
+          <!-- 状态 A：未上车 -> 拼车码 + 邮箱一键上车表单 -->
           <form id="agent-join-form">
             <div class="field">
               <label for="join-server-url">拼车服务端地址</label>
@@ -160,8 +155,13 @@
               <input id="join-carpool-code" class="input input-code" type="text" placeholder="AGY-XXXX-XXXX-XXXX" autocomplete="off" spellcheck="false" required />
             </div>
             <div class="field">
-              <label for="join-member-name">我的昵称（同车唯一）</label>
-              <input id="join-member-name" class="input" type="text" maxlength="32" placeholder="如：老王 / Alice" autocomplete="off" required />
+              <label for="join-member-email">我的 Google 邮箱（必填，用于身份识别与本机自动过滤）</label>
+              <input id="join-member-email" class="input" type="email" placeholder="例如：alice@gmail.com" autocomplete="email" required />
+            </div>
+            <div class="field">
+              <label for="join-member-name">显示昵称备注（选填，不填自动取邮箱前缀）</label>
+              <input id="join-member-name" class="input" type="text" maxlength="32" placeholder="例如：老王 / Alice（网页可随时修改）" autocomplete="off" />
+              <div class="hint">多台电脑填相同拼车码和你的 Google 邮箱即可自动合并统计，互不踢下线，本机也仅统计该邮箱用量。</div>
             </div>
             <button id="btn-agent-join" class="btn btn-primary btn-block" type="submit">一键上车</button>
             <div id="agent-join-error" class="error-text hidden"></div>
@@ -174,7 +174,11 @@
               <strong id="joined-carpool-name">-</strong>
             </div>
             <div class="joined-summary-row">
-              <span class="card-subtitle">我的昵称</span>
+              <span class="card-subtitle">我的 Google 邮箱</span>
+              <code id="joined-member-email">-</code>
+            </div>
+            <div class="joined-summary-row">
+              <span class="card-subtitle">显示昵称备注</span>
               <strong id="joined-member-name">-</strong>
             </div>
             <div class="joined-summary-row">
@@ -182,17 +186,18 @@
               <code id="joined-server-url">-</code>
             </div>
             <div class="joined-summary-row">
-              <span class="card-subtitle">本机设备 Token</span>
+              <span class="card-subtitle">本机设备凭据</span>
               <code id="joined-token-prefix">-</code>
             </div>
+            <div class="hint" style="margin-top:8px">在其他电脑填相同拼车码和邮箱即可自动合并统计，不会踢掉本机。</div>
             <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:12px;">
               <button id="btn-leave-carpool" class="btn btn-danger btn-sm" type="button">退出当前车队 / 切换车队</button>
             </div>
           </div>
 
-          <!-- 折叠高级配置：直接粘贴已有设备 Token + 自定义扫描目录 + 本机账号过滤覆盖 -->
+          <!-- 折叠高级配置：手动输入设备 Token + 自定义扫描目录 + 本地离线覆盖 -->
           <details id="agent-advanced-details" class="owner-fold">
-            <summary class="owner-fold-summary">高级：直接粘贴已有设备 Token / 扫描目录与本地覆盖</summary>
+            <summary class="owner-fold-summary">高级：手动输入设备 Token / 扫描目录与本地覆盖</summary>
             <form id="agent-config-form" class="owner-fold-body">
               <div class="field">
                 <label for="cfg-server-url">服务端地址</label>

@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"strings"
 
+	"github.com/agy-quota/agy-quota/internal/scanner"
 	"github.com/agy-quota/agy-quota/internal/storage"
 )
 
@@ -14,7 +15,8 @@ type carpoolCodeRequest struct {
 
 type carpoolJoinRequest struct {
 	Code   string `json:"code"`
-	Name   string `json:"name"`
+	Email  string `json:"email"`
+	Name   string `json:"name"`   // 可选显示昵称备注；兼容旧客户端仅传 name
 	Client string `json:"client"` // "web" 或 "agent"
 }
 
@@ -98,9 +100,21 @@ func (s *Server) handleCarpoolJoin(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "请输入拼车码")
 		return
 	}
-	name := strings.TrimSpace(req.Name)
-	if name == "" {
-		writeError(w, http.StatusBadRequest, "请输入你的昵称")
+	rawEmail := strings.TrimSpace(req.Email)
+	nickname := strings.TrimSpace(req.Name)
+	// 向下兼容：若旧版客户端仅传了 name 未传 email，且 name 本身是合法邮箱则自动识别为邮箱；否则提示升级并填写邮箱。
+	if rawEmail == "" {
+		if scanner.IsValidEmail(nickname) {
+			rawEmail = nickname
+			nickname = ""
+		} else {
+			writeError(w, http.StatusBadRequest, "请填写你的成员邮箱（如使用旧版客户端，请升级至 v0.4.0 并在客户端填写邮箱）")
+			return
+		}
+	}
+	email := scanner.NormalizeEmail(rawEmail)
+	if !scanner.IsValidEmail(email) {
+		writeError(w, http.StatusBadRequest, storage.ErrInvalidEmail.Error())
 		return
 	}
 
@@ -118,12 +132,13 @@ func (s *Server) handleCarpoolJoin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	member, deviceToken, err := s.store.JoinCarpool(cp.ID, name)
+	clientLabel := strings.ToLower(strings.TrimSpace(req.Client))
+	member, deviceToken, created, err := s.store.JoinCarpoolByEmail(cp.ID, email, nickname, clientLabel)
 	if err != nil {
 		switch {
-		case errors.Is(err, storage.ErrNicknameTaken):
+		case errors.Is(err, storage.ErrEmailTaken), errors.Is(err, storage.ErrNicknameTaken):
 			writeError(w, http.StatusConflict, err.Error())
-		case errors.Is(err, storage.ErrCarpoolLockedOrFull):
+		case errors.Is(err, storage.ErrCarpoolLockedOrFull), errors.Is(err, storage.ErrMemberDisabled):
 			writeError(w, http.StatusForbidden, err.Error())
 		default:
 			writeError(w, http.StatusBadRequest, err.Error())
@@ -132,8 +147,8 @@ func (s *Server) handleCarpoolJoin(w http.ResponseWriter, r *http.Request) {
 	}
 	s.limiter.Clear(ip)
 
-	// 若来自 Web 浏览器端上车，同时签发 HttpOnly Session Cookie（SameSite=Strict）。
-	if strings.EqualFold(strings.TrimSpace(req.Client), "web") {
+	// 若来自 Web 浏览器端上车/认领座位，同时签发当前成员身份的 HttpOnly Session Cookie（SameSite=Strict）。
+	if strings.EqualFold(clientLabel, "web") {
 		sessToken, exp, sessErr := s.store.CreateSession(storage.SessionTypeMember, cp.ID, member.ID, sessionTTL)
 		if sessErr != nil {
 			writeError(w, http.StatusInternalServerError, "签发登录会话失败")
@@ -147,19 +162,112 @@ func (s *Server) handleCarpoolJoin(w http.ResponseWriter, r *http.Request) {
 		updatedCP = cp
 	}
 
-	writeJSON(w, http.StatusCreated, map[string]any{
+	statusCode := http.StatusCreated
+	if !created {
+		statusCode = http.StatusOK
+	}
+
+	writeJSON(w, statusCode, map[string]any{
 		"carpool": map[string]any{
-			"id":                        updatedCP.ID,
-			"name":                      updatedCP.Name,
-			"code_hint":                 updatedCP.CodeHint,
-			"max_seats":                 updatedCP.MaxSeats,
-			"used_seats":                updatedCP.UsedSeats,
-			"remaining_seats":           updatedCP.RemainingSeats,
-			"bound_accounts_configured": updatedCP.BoundAccountsConfigured,
+			"id":                   updatedCP.ID,
+			"name":                 updatedCP.Name,
+			"code_hint":            updatedCP.CodeHint,
+			"max_seats":            updatedCP.MaxSeats,
+			"used_seats":           updatedCP.UsedSeats,
+			"remaining_seats":      updatedCP.RemainingSeats,
+			"strict_account_match": updatedCP.StrictAccountMatch,
 		},
 		"member":       member,
 		"device_token": deviceToken,
+		"token":        deviceToken,
 		"is_captain":   member.Role == storage.RoleCaptain,
+		"reclaimed":    !created,
+	})
+}
+
+// handleCarpoolBindSelf 允许已通过拼车码进入车队主页（viewer 或已登录成员）的浏览器，
+// 直接在主页顶部输入自己的家庭组 Google 邮箱（+ 可选昵称备注）绑定或认领成员身份，无需再次输入拼车码。
+func (s *Server) handleCarpoolBindSelf(w http.ResponseWriter, r *http.Request, auth *AuthContext) {
+	if auth.IsOwner {
+		writeError(w, http.StatusBadRequest, "站长会话无需绑定个人成员邮箱")
+		return
+	}
+	var req struct {
+		Email string `json:"email"`
+		Name  string `json:"name"`
+	}
+	if status, msg := decodeJSONWithLimit(w, r, maxJSONBodyBytes, &req); status != 0 {
+		writeError(w, status, msg)
+		return
+	}
+	email := scanner.NormalizeEmail(req.Email)
+	if !scanner.IsValidEmail(email) {
+		writeError(w, http.StatusBadRequest, storage.ErrInvalidEmail.Error())
+		return
+	}
+
+	member, _, created, err := s.store.JoinCarpoolByEmail(auth.CarpoolID, email, strings.TrimSpace(req.Name), "web")
+	if err != nil {
+		switch {
+		case errors.Is(err, storage.ErrEmailTaken), errors.Is(err, storage.ErrNicknameTaken):
+			writeError(w, http.StatusConflict, err.Error())
+		case errors.Is(err, storage.ErrCarpoolLockedOrFull), errors.Is(err, storage.ErrMemberDisabled):
+			writeError(w, http.StatusForbidden, err.Error())
+		default:
+			writeError(w, http.StatusBadRequest, err.Error())
+		}
+		return
+	}
+
+	// 升级当前浏览器会话为成员身份（HttpOnly + SameSite=Strict）并清理旧会话。
+	sessToken, exp, sessErr := s.store.CreateSession(storage.SessionTypeMember, auth.CarpoolID, member.ID, sessionTTL)
+	if sessErr != nil {
+		writeError(w, http.StatusInternalServerError, "签发登录会话失败")
+		return
+	}
+	if auth.SessionToken != "" {
+		_ = s.store.DeleteSession(auth.SessionToken)
+	}
+	s.setSessionCookie(w, r, sessToken, exp)
+
+	updatedCP, _ := s.store.GetCarpoolByID(auth.CarpoolID)
+	statusCode := http.StatusCreated
+	if !created {
+		statusCode = http.StatusOK
+	}
+	writeJSON(w, statusCode, map[string]any{
+		"ok":         true,
+		"carpool":    updatedCP,
+		"member":     member,
+		"is_captain": member.Role == storage.RoleCaptain,
+		"reclaimed":  !created,
+	})
+}
+
+func (s *Server) handleMemberUpdateProfile(w http.ResponseWriter, r *http.Request, auth *AuthContext) {
+	if auth.Member == nil {
+		writeError(w, http.StatusBadRequest, "当前会话未绑定成员身份")
+		return
+	}
+	var req struct {
+		Name string `json:"name"`
+	}
+	if status, msg := decodeJSONWithLimit(w, r, maxJSONBodyBytes, &req); status != 0 {
+		writeError(w, status, msg)
+		return
+	}
+	updated, err := s.store.UpdateMemberNickname(auth.CarpoolID, auth.Member.ID, req.Name)
+	if err != nil {
+		if errors.Is(err, storage.ErrNotFound) {
+			writeError(w, http.StatusNotFound, "成员不存在")
+			return
+		}
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":     true,
+		"member": updated,
 	})
 }
 
@@ -335,10 +443,6 @@ func sanitizeCarpoolForRole(cp *storage.Carpool, canManage bool) *storage.Carpoo
 		return nil
 	}
 	cpCopy := *cp
-	if !canManage {
-		// 非车主/站长不返回明文 bound_accounts（看板另行展示脱敏掩码）。
-		cpCopy.BoundAccounts = nil
-		cpCopy.BoundAccountsRaw = ""
-	}
+	_ = canManage
 	return &cpCopy
 }

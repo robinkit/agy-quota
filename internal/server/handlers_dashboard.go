@@ -24,10 +24,14 @@ type ModelBreakdown struct {
 	Unconfigured    bool    `json:"unconfigured"`
 }
 
-// MemberCard 描述看板中每位拼车成员的配额消耗进度与在线状态。
+// MemberCard 描述看板中每位拼车成员的配额消耗进度、邮箱与设备状态。
 type MemberCard struct {
 	ID                 int64            `json:"id"`
 	Name               string           `json:"name"`
+	Email              string           `json:"email,omitempty"`
+	EmailMask          string           `json:"email_mask,omitempty"`
+	DeviceCount        int              `json:"device_count"`
+	IsSelf             bool             `json:"is_self"`
 	Role               string           `json:"role"`
 	Enabled            bool             `json:"enabled"`
 	ShareWeight        float64          `json:"share_weight"`
@@ -92,13 +96,10 @@ type TeamSummary struct {
 	Pools           map[string]PoolSummary `json:"pools"`
 }
 
-// DashboardAccountFilter 描述展示在看板上的当前车队账号绑定过滤状态。
+// DashboardAccountFilter 描述展示在看板上的家庭组账号过滤策略（按各成员本人邮箱过滤 + 严格模式开关）。
 type DashboardAccountFilter struct {
-	Enabled            bool     `json:"enabled"`
-	BoundAccounts      []string `json:"bound_accounts"`
-	BoundAccountsMask  []string `json:"bound_accounts_mask"`
-	StrictAccountMatch bool     `json:"strict_account_match"`
-	UpdatedAt          string   `json:"updated_at"`
+	StrictAccountMatch bool   `json:"strict_account_match"`
+	UpdatedAt          string `json:"updated_at"`
 }
 
 // DashboardResponse 为主看板完整响应体。
@@ -386,9 +387,23 @@ func (s *Server) handleDashboard(w http.ResponseWriter, r *http.Request, auth *A
 			teamSharePct = acc.cost / teamCost * 100.0
 		}
 
+		isSelf := auth.Member != nil && auth.Member.ID == m.ID
+		visibleEmail := ""
+		emailMask := ""
+		if m.Email != "" {
+			emailMask = scanner.MaskEmail(m.Email)
+			if auth.CanManageCarpool || isSelf {
+				visibleEmail = m.Email
+			}
+		}
+
 		cards = append(cards, MemberCard{
 			ID:                 m.ID,
 			Name:               m.Name,
+			Email:              visibleEmail,
+			EmailMask:          emailMask,
+			DeviceCount:        m.DeviceCount,
+			IsSelf:             isSelf,
 			Role:               m.Role,
 			Enabled:            m.Enabled,
 			ShareWeight:        m.ShareWeight,
@@ -439,15 +454,6 @@ func (s *Server) handleDashboard(w http.ResponseWriter, r *http.Request, auth *A
 	recentCals, _ := s.store.ListRecentCalibrations(targetCarpoolID, 15)
 	accSettings, _ := s.store.GetCarpoolAccountFilter(targetCarpoolID)
 
-	boundMasks := make([]string, 0, len(accSettings.BoundAccounts))
-	for _, e := range accSettings.BoundAccounts {
-		boundMasks = append(boundMasks, scanner.MaskEmail(e))
-	}
-	visibleBound := boundMasks
-	if auth.CanManageCarpool {
-		visibleBound = accSettings.BoundAccounts
-	}
-
 	writeJSON(w, http.StatusOK, DashboardResponse{
 		Window:           window,
 		Pool:             poolFilter,
@@ -460,9 +466,6 @@ func (s *Server) handleDashboard(w http.ResponseWriter, r *http.Request, auth *A
 		Carpool:          sanitizeCarpoolForRole(targetCarpool, auth.CanManageCarpool),
 		CurrentMember:    auth.Member,
 		AccountFilter: DashboardAccountFilter{
-			Enabled:            len(accSettings.BoundAccounts) > 0,
-			BoundAccounts:      visibleBound,
-			BoundAccountsMask:  boundMasks,
 			StrictAccountMatch: accSettings.StrictAccountMatch,
 			UpdatedAt:          accSettings.UpdatedAt,
 		},

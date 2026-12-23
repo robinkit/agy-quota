@@ -53,17 +53,19 @@ type Agent struct {
 	lastSyncError         string
 	remoteConnected       bool
 	remoteMemberName      string
+	remoteMemberEmail     string
 	remoteCarpoolName     string
 	remoteBoundConfigured bool
 }
 
-// JoinResult 表示采集器通过拼车码一键上车后的结果（不含拼车码明文）。
+// JoinResult 表示采集器通过拼车码 + 邮箱一键上车后的结果（不含拼车码明文）。
 type JoinResult struct {
-	CarpoolName             string `json:"carpool_name"`
-	MemberName              string `json:"member_name"`
-	MemberRole              string `json:"member_role"`
-	DeviceTokenPrefix       string `json:"device_token_prefix"`
-	BoundAccountsConfigured bool   `json:"bound_accounts_configured"`
+	CarpoolName       string `json:"carpool_name"`
+	MemberName        string `json:"member_name"`
+	MemberEmail       string `json:"member_email"`
+	MemberRole        string `json:"member_role"`
+	DeviceTokenPrefix string `json:"device_token_prefix"`
+	Reclaimed         bool   `json:"reclaimed"`
 }
 
 const agentStrictCSPHeader = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; font-src 'self'; object-src 'none'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'"
@@ -96,6 +98,7 @@ func New(cfg *config.AgentConfig, store *storage.AgentStore, opts Options) *Agen
 		cfg:               cfg,
 		remoteCarpoolName: cfg.CarpoolName,
 		remoteMemberName:  cfg.MemberName,
+		remoteMemberEmail: cfg.MemberEmail,
 	}
 	a.registerRoutes()
 	return a
@@ -288,6 +291,7 @@ func (a *Agent) pullRemoteConfig(serverURL, token string) error {
 		StrictAccountMatch      bool     `json:"strict_account_match"`
 		UpdatedAt               string   `json:"updated_at"`
 		MemberName              string   `json:"member_name"`
+		MemberEmail             string   `json:"member_email"`
 	}
 	if err := json.Unmarshal(raw, &cfgResp); err != nil {
 		return fmt.Errorf("解析远端配置失败: %w", err)
@@ -296,13 +300,20 @@ func (a *Agent) pullRemoteConfig(serverURL, token string) error {
 	a.mu.Lock()
 	oldBound, oldStrict, _ := a.cfg.EffectiveAccountFilter()
 	remoteStrict := cfgResp.StrictAccountMatch
-	normalizedRemote := scanner.ParseBoundAccounts(strings.Join(cfgResp.BoundAccounts, ","))
+	memberEmail := scanner.NormalizeEmail(cfgResp.MemberEmail)
+	var normalizedRemote []string
+	if memberEmail != "" {
+		normalizedRemote = []string{memberEmail}
+	} else {
+		normalizedRemote = scanner.ParseBoundAccounts(strings.Join(cfgResp.BoundAccounts, ","))
+	}
 	remoteChanged := !stringSlicesEqual(a.cfg.RemoteBoundAccounts, normalizedRemote) ||
 		a.cfg.RemoteStrictAccountMatch == nil ||
 		*a.cfg.RemoteStrictAccountMatch != remoteStrict ||
 		a.cfg.RemoteConfigSyncedAt == "" ||
 		(cfgResp.CarpoolName != "" && a.cfg.CarpoolName != cfgResp.CarpoolName) ||
-		(cfgResp.MemberName != "" && a.cfg.MemberName != cfgResp.MemberName)
+		(cfgResp.MemberName != "" && a.cfg.MemberName != cfgResp.MemberName) ||
+		(memberEmail != "" && a.cfg.MemberEmail != memberEmail)
 
 	a.cfg.RemoteBoundAccounts = normalizedRemote
 	a.cfg.RemoteStrictAccountMatch = &remoteStrict
@@ -315,6 +326,10 @@ func (a *Agent) pullRemoteConfig(serverURL, token string) error {
 	if cfgResp.MemberName != "" {
 		a.remoteMemberName = cfgResp.MemberName
 		a.cfg.MemberName = cfgResp.MemberName
+	}
+	if memberEmail != "" {
+		a.remoteMemberEmail = memberEmail
+		a.cfg.MemberEmail = memberEmail
 	}
 	newBound, newStrict, _ := a.cfg.EffectiveAccountFilter()
 	effectiveChanged := !stringSlicesEqual(oldBound, newBound) || oldStrict != newStrict
@@ -330,10 +345,12 @@ func (a *Agent) pullRemoteConfig(serverURL, token string) error {
 	return nil
 }
 
-// JoinCarpool 使用拼车码与昵称向远端服务端一键上车，仅持久化返回的独立 device_token，绝不落盘拼车码明文。
-func (a *Agent) JoinCarpool(serverURL, carpoolCode, nickname string) (*JoinResult, int, error) {
+// JoinCarpool 使用拼车码 + 成员 Google 邮箱（+ 可选备注昵称）向远端服务端一键上车，
+// 仅持久化返回的独立 device_token，绝不落盘拼车码明文。
+func (a *Agent) JoinCarpool(serverURL, carpoolCode, email, nickname string) (*JoinResult, int, error) {
 	serverURL = strings.TrimRight(strings.TrimSpace(serverURL), "/")
 	carpoolCode = strings.TrimSpace(carpoolCode)
+	email = scanner.NormalizeEmail(email)
 	nickname = strings.TrimSpace(nickname)
 	if serverURL == "" {
 		return nil, http.StatusBadRequest, fmt.Errorf("请填写服务端地址")
@@ -341,12 +358,13 @@ func (a *Agent) JoinCarpool(serverURL, carpoolCode, nickname string) (*JoinResul
 	if carpoolCode == "" {
 		return nil, http.StatusBadRequest, fmt.Errorf("请填写拼车码")
 	}
-	if nickname == "" {
-		return nil, http.StatusBadRequest, fmt.Errorf("请填写你的昵称")
+	if !scanner.IsValidEmail(email) {
+		return nil, http.StatusBadRequest, fmt.Errorf("请填写有效的 Google 邮箱（例如 alice@gmail.com）")
 	}
 
 	reqBody, _ := json.Marshal(map[string]any{
 		"code":   carpoolCode,
+		"email":  email,
 		"name":   nickname,
 		"client": "agent",
 	})
@@ -376,30 +394,39 @@ func (a *Agent) JoinCarpool(serverURL, carpoolCode, nickname string) (*JoinResul
 
 	var joinResp struct {
 		Carpool struct {
-			Name                    string `json:"name"`
-			BoundAccountsConfigured bool   `json:"bound_accounts_configured"`
+			Name               string `json:"name"`
+			StrictAccountMatch bool   `json:"strict_account_match"`
 		} `json:"carpool"`
 		Member struct {
-			Name string `json:"name"`
-			Role string `json:"role"`
+			Email string `json:"email"`
+			Name  string `json:"name"`
+			Role  string `json:"role"`
 		} `json:"member"`
 		DeviceToken string `json:"device_token"`
+		Reclaimed   bool   `json:"reclaimed"`
 	}
 	if err := json.Unmarshal(raw, &joinResp); err != nil || strings.TrimSpace(joinResp.DeviceToken) == "" {
 		return nil, http.StatusBadGateway, fmt.Errorf("服务端返回的设备凭据格式异常")
+	}
+
+	boundEmail := scanner.NormalizeEmail(joinResp.Member.Email)
+	if boundEmail == "" {
+		boundEmail = email
 	}
 
 	a.mu.Lock()
 	a.cfg.ServerURL = serverURL
 	a.cfg.Token = strings.TrimSpace(joinResp.DeviceToken)
 	a.cfg.CarpoolName = joinResp.Carpool.Name
+	a.cfg.MemberEmail = boundEmail
 	a.cfg.MemberName = joinResp.Member.Name
-	a.cfg.RemoteBoundAccounts = []string{}
+	a.cfg.RemoteBoundAccounts = []string{boundEmail}
 	a.cfg.RemoteConfigSyncedAt = ""
 	a.cfg.Normalize()
 	a.remoteCarpoolName = joinResp.Carpool.Name
+	a.remoteMemberEmail = boundEmail
 	a.remoteMemberName = joinResp.Member.Name
-	a.remoteBoundConfigured = joinResp.Carpool.BoundAccountsConfigured
+	a.remoteBoundConfigured = boundEmail != ""
 	a.remoteConnected = true
 	a.lastSyncError = ""
 	var saveErr error
@@ -411,22 +438,19 @@ func (a *Agent) JoinCarpool(serverURL, carpoolCode, nickname string) (*JoinResul
 		return nil, http.StatusInternalServerError, fmt.Errorf("保存本地设备凭据失败: %w", saveErr)
 	}
 
-	// 立即拉取车队绑定规则并触发首次扫描同步。
+	// 立即拉取车队严格过滤规则并按本人邮箱触发首次扫描同步。
 	_ = a.pullRemoteConfig(serverURL, joinResp.DeviceToken)
 	_, _ = a.ScanOnce()
 	_ = a.SyncOnce()
 
-	a.mu.RLock()
-	boundConfigured := a.remoteBoundConfigured
-	a.mu.RUnlock()
-
 	return &JoinResult{
-		CarpoolName:             joinResp.Carpool.Name,
-		MemberName:              joinResp.Member.Name,
-		MemberRole:              joinResp.Member.Role,
-		DeviceTokenPrefix:       maskToken(joinResp.DeviceToken),
-		BoundAccountsConfigured: boundConfigured,
-	}, http.StatusCreated, nil
+		CarpoolName:       joinResp.Carpool.Name,
+		MemberName:        joinResp.Member.Name,
+		MemberEmail:       boundEmail,
+		MemberRole:        joinResp.Member.Role,
+		DeviceTokenPrefix: maskToken(joinResp.DeviceToken),
+		Reclaimed:         joinResp.Reclaimed,
+	}, resp.StatusCode, nil
 }
 
 // SyncOnce 先从服务端同步最新账号绑定规则，再将匹配当前规则的脱敏记录批量幂等上报，绝不上传非目标账号记录或隐私邮箱。
@@ -752,6 +776,7 @@ func (a *Agent) handleLocalStatus(w http.ResponseWriter, r *http.Request) {
 		"has_token":                   a.cfg.Token != "",
 		"token_prefix":                maskToken(a.cfg.Token),
 		"carpool_name":                a.cfg.CarpoolName,
+		"member_email":                a.cfg.MemberEmail,
 		"member_name":                 a.cfg.MemberName,
 		"paused":                      a.cfg.Paused,
 		"extra_dirs":                  a.cfg.ExtraDirs,
@@ -773,6 +798,7 @@ func (a *Agent) handleLocalStatus(w http.ResponseWriter, r *http.Request) {
 	lastSyncError := a.lastSyncError
 	remoteConnected := a.remoteConnected
 	remoteMemberName := a.remoteMemberName
+	remoteMemberEmail := a.remoteMemberEmail
 	remoteCarpoolName := a.remoteCarpoolName
 	remoteBoundConfigured := a.remoteBoundConfigured || len(a.cfg.RemoteBoundAccounts) > 0
 	a.mu.RUnlock()
@@ -863,6 +889,7 @@ func (a *Agent) handleLocalStatus(w http.ResponseWriter, r *http.Request) {
 			"last_sync_error":         lastSyncError,
 			"remote_connected":        remoteConnected,
 			"remote_member_name":      remoteMemberName,
+			"remote_member_email":     remoteMemberEmail,
 			"remote_carpool_name":     remoteCarpoolName,
 			"remote_bound_configured": remoteBoundConfigured,
 		},
@@ -956,18 +983,22 @@ func (a *Agent) handleLocalJoin(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		ServerURL   string `json:"server_url"`
 		CarpoolCode string `json:"carpool_code"`
+		Email       string `json:"email"`
 		Name        string `json:"name"`
 	}
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 64<<10)).Decode(&req); err != nil {
 		writeAgentError(w, http.StatusBadRequest, "上车参数格式无效")
 		return
 	}
-	res, status, err := a.JoinCarpool(req.ServerURL, req.CarpoolCode, req.Name)
+	res, status, err := a.JoinCarpool(req.ServerURL, req.CarpoolCode, req.Email, req.Name)
 	if err != nil {
 		writeAgentError(w, status, err.Error())
 		return
 	}
-	writeAgentJSON(w, http.StatusCreated, map[string]any{
+	if status == 0 {
+		status = http.StatusCreated
+	}
+	writeAgentJSON(w, status, map[string]any{
 		"ok":   true,
 		"join": res,
 	})
@@ -985,12 +1016,14 @@ func (a *Agent) handleLocalLeave(w http.ResponseWriter, r *http.Request) {
 	}
 	a.cfg.Token = ""
 	a.cfg.CarpoolName = ""
+	a.cfg.MemberEmail = ""
 	a.cfg.MemberName = ""
 	a.cfg.RemoteBoundAccounts = []string{}
 	a.cfg.RemoteConfigSyncedAt = ""
 	a.cfg.Normalize()
 	a.remoteConnected = false
 	a.remoteCarpoolName = ""
+	a.remoteMemberEmail = ""
 	a.remoteMemberName = ""
 	a.remoteBoundConfigured = false
 	a.lastSyncError = ""
@@ -1033,11 +1066,13 @@ func (a *Agent) handleUpdateConfig(w http.ResponseWriter, r *http.Request) {
 	if req.ClearToken {
 		a.cfg.Token = ""
 		a.cfg.CarpoolName = ""
+		a.cfg.MemberEmail = ""
 		a.cfg.MemberName = ""
 		a.cfg.RemoteBoundAccounts = []string{}
 		a.cfg.RemoteConfigSyncedAt = ""
 		a.remoteConnected = false
 		a.remoteCarpoolName = ""
+		a.remoteMemberEmail = ""
 		a.remoteMemberName = ""
 		a.remoteBoundConfigured = false
 	} else if strings.TrimSpace(req.Token) != "" {

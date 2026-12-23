@@ -13,6 +13,7 @@ type AgentConfig struct {
 	ServerURL                string   `json:"server_url"`
 	Token                    string   `json:"token"`
 	CarpoolName              string   `json:"carpool_name,omitempty"`
+	MemberEmail              string   `json:"member_email,omitempty"`
 	MemberName               string   `json:"member_name,omitempty"`
 	Paused                   bool     `json:"paused"`
 	ExtraDirs                []string `json:"extra_dirs"`
@@ -64,6 +65,7 @@ func DefaultAgentDBPath() string {
 func (c *AgentConfig) Normalize() {
 	c.ServerURL = strings.TrimRight(strings.TrimSpace(c.ServerURL), "/")
 	c.Token = strings.TrimSpace(c.Token)
+	c.MemberEmail = strings.ToLower(strings.TrimSpace(c.MemberEmail))
 	c.ListenAddr = strings.TrimSpace(c.ListenAddr)
 	if c.ListenAddr == "" {
 		c.ListenAddr = "127.0.0.1:17890"

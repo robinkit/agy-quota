@@ -29,7 +29,6 @@ func (s *Server) handleAdminGetSettings(w http.ResponseWriter, r *http.Request, 
 }
 
 type updateAdminSettingsRequest struct {
-	BoundAccounts      any    `json:"bound_accounts"`
 	StrictAccountMatch *bool  `json:"strict_account_match"`
 	Name               string `json:"name,omitempty"`
 	MaxSeats           *int   `json:"max_seats,omitempty"`
@@ -64,33 +63,10 @@ func (s *Server) handleAdminUpdateSettings(w http.ResponseWriter, r *http.Reques
 
 	var saved storage.AccountFilterSettings
 	var err error
-	if req.BoundAccounts != nil || req.StrictAccountMatch != nil {
-		var rawAccounts string
-		switch v := req.BoundAccounts.(type) {
-		case string:
-			rawAccounts = v
-		case []any:
-			parts := make([]string, 0, len(v))
-			for _, item := range v {
-				if str, ok := item.(string); ok && strings.TrimSpace(str) != "" {
-					parts = append(parts, str)
-				}
-			}
-			rawAccounts = strings.Join(parts, ",")
-		case nil:
-			cur, _ := s.store.GetCarpoolAccountFilter(auth.CarpoolID)
-			rawAccounts = cur.BoundAccountsRaw
-		default:
-			writeError(w, http.StatusBadRequest, "bound_accounts 必须为逗号分隔字符串或字符串数组")
-			return
-		}
-		strict := true
-		if req.StrictAccountMatch != nil {
-			strict = *req.StrictAccountMatch
-		}
-		saved, err = s.store.SaveCarpoolAccountFilter(auth.CarpoolID, rawAccounts, strict)
+	if req.StrictAccountMatch != nil {
+		saved, err = s.store.SaveCarpoolStrictMatch(auth.CarpoolID, *req.StrictAccountMatch)
 		if err != nil {
-			writeError(w, http.StatusInternalServerError, "保存账号绑定配置失败")
+			writeError(w, http.StatusBadRequest, err.Error())
 			return
 		}
 	} else {
@@ -147,6 +123,7 @@ func (s *Server) handleAdminListMembers(w http.ResponseWriter, r *http.Request, 
 }
 
 type createMemberRequest struct {
+	Email       string  `json:"email"`
 	Name        string  `json:"name"`
 	Role        string  `json:"role"`
 	ShareWeight float64 `json:"share_weight"`
@@ -158,9 +135,9 @@ func (s *Server) handleAdminCreateMember(w http.ResponseWriter, r *http.Request,
 		writeError(w, status, msg)
 		return
 	}
-	m, plainToken, err := s.store.CreateMemberInCarpool(auth.CarpoolID, req.Name, req.Role, req.ShareWeight)
+	m, plainToken, err := s.store.CreateMemberInCarpoolWithEmail(auth.CarpoolID, req.Email, req.Name, req.Role, req.ShareWeight)
 	if err != nil {
-		if errors.Is(err, storage.ErrNicknameTaken) {
+		if errors.Is(err, storage.ErrEmailTaken) || errors.Is(err, storage.ErrNicknameTaken) {
 			writeError(w, http.StatusConflict, err.Error())
 			return
 		}
@@ -175,6 +152,7 @@ func (s *Server) handleAdminCreateMember(w http.ResponseWriter, r *http.Request,
 }
 
 type updateMemberRequest struct {
+	Email       string  `json:"email"`
 	Name        string  `json:"name"`
 	Role        string  `json:"role"`
 	ShareWeight float64 `json:"share_weight"`
@@ -192,10 +170,14 @@ func (s *Server) handleAdminUpdateMember(w http.ResponseWriter, r *http.Request,
 		writeError(w, status, msg)
 		return
 	}
-	m, err := s.store.UpdateMemberInCarpool(auth.CarpoolID, id, req.Name, req.ShareWeight, req.Enabled, req.Role)
+	m, err := s.store.UpdateMemberInCarpool(auth.CarpoolID, id, req.Email, req.Name, req.ShareWeight, req.Enabled, req.Role)
 	if err != nil {
 		if errors.Is(err, storage.ErrNotFound) {
 			writeError(w, http.StatusNotFound, "成员不存在或不属于当前车队")
+			return
+		}
+		if errors.Is(err, storage.ErrEmailTaken) {
+			writeError(w, http.StatusConflict, err.Error())
 			return
 		}
 		writeError(w, http.StatusBadRequest, err.Error())

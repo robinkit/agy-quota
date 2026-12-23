@@ -18,10 +18,16 @@ import (
 var (
 	// ErrNotFound 表示目标记录不存在或不属于当前车队。
 	ErrNotFound = errors.New("目标记录不存在")
-	// ErrNicknameTaken 表示同车队内昵称已被占用，禁止覆盖已有成员设备 Token。
-	ErrNicknameTaken = errors.New("该昵称在车队中已被占用，如需换设备重绑请联系车主重置该成员设备 Token，或直接以队友身份只读进入看板")
-	// ErrCarpoolLockedOrFull 表示车队已被车主或站长手动锁车，拒绝新成员加入。
-	ErrCarpoolLockedOrFull = errors.New("该车队已由车主手动锁车，暂不接受新成员加入；已上车队友可直接以只读身份进入看板")
+	// ErrEmailTaken 表示同车队内该邮箱已存在。
+	ErrEmailTaken = errors.New("该邮箱在车队中已存在")
+	// ErrInvalidEmail 表示邮箱格式不合法。
+	ErrInvalidEmail = errors.New("请输入有效的邮箱地址（例如 alice@gmail.com）")
+	// ErrNicknameTaken 表示同车队内昵称已被占用。
+	ErrNicknameTaken = errors.New("该昵称在车队中已被占用")
+	// ErrCarpoolLockedOrFull 表示车队已被车主或站长手动锁车，拒绝新成员或新设备绑定。
+	ErrCarpoolLockedOrFull = errors.New("该车队已由车主手动锁车，暂不接受新成员或新设备绑定；已上车队友可直接以只读身份进入看板")
+	// ErrMemberDisabled 表示目标成员已被禁用，禁止认领座位或绑定新设备。
+	ErrMemberDisabled = errors.New("该成员已被车主或站长禁用，无法认领座位或绑定新设备")
 )
 
 const (
@@ -35,39 +41,39 @@ const (
 
 // Carpool 表示一个独立的拼车车队（所有用量/成员/限流/池子配置严格按 carpool_id 隔离）。
 type Carpool struct {
-	ID                      int64    `json:"id"`
-	Name                    string   `json:"name"`
-	CodeHash                string   `json:"-"`
-	CodeHint                string   `json:"code_hint"`
-	MaxSeats                int      `json:"max_seats"`
-	UsedSeats               int      `json:"used_seats"`
-	RemainingSeats          int      `json:"remaining_seats"`
-	Locked                  bool     `json:"locked"`
-	IsFull                  bool     `json:"is_full"`
-	EffectiveLocked         bool     `json:"effective_locked"`
-	BoundAccountsRaw        string   `json:"bound_accounts_raw"`
-	BoundAccounts           []string `json:"bound_accounts"`
-	BoundAccountsConfigured bool     `json:"bound_accounts_configured"`
-	StrictAccountMatch      bool     `json:"strict_account_match"`
-	CreatedAt               string   `json:"created_at"`
-	UpdatedAt               string   `json:"updated_at"`
+	ID                 int64  `json:"id"`
+	Name               string `json:"name"`
+	CodeHash           string `json:"-"`
+	CodeHint           string `json:"code_hint"`
+	MaxSeats           int    `json:"max_seats"`
+	UsedSeats          int    `json:"used_seats"`
+	RemainingSeats     int    `json:"remaining_seats"`
+	Locked             bool   `json:"locked"`
+	IsFull             bool   `json:"is_full"`
+	EffectiveLocked    bool   `json:"effective_locked"`
+	StrictAccountMatch bool   `json:"strict_account_match"`
+	CreatedAt          string `json:"created_at"`
+	UpdatedAt          string `json:"updated_at"`
 }
 
-// PublicSeat 表示输码验证后返回的最小公开座位信息（仅暴露昵称与角色，零邮箱/零用量泄露）。
+// PublicSeat 表示输码验证后返回的最小公开座位信息（仅暴露昵称、脱敏邮箱与角色，零完整邮箱/零用量泄露）。
 type PublicSeat struct {
-	Name string `json:"name"`
-	Role string `json:"role"`
+	Name      string `json:"name"`
+	EmailMask string `json:"email_mask,omitempty"`
+	Role      string `json:"role"`
 }
 
-// Member 表示车队内的同车成员记录（仅存 device_token SHA-256 哈希，不存明文）。
+// Member 表示车队内的同车成员记录（以 (carpool_id, email) 为唯一标识，name 为可选显示昵称备注，仅存凭据哈希）。
 type Member struct {
 	ID                  int64   `json:"id"`
 	CarpoolID           int64   `json:"carpool_id"`
+	Email               string  `json:"email"`
 	Name                string  `json:"name"`
 	Role                string  `json:"role"`
 	ShareWeight         float64 `json:"share_weight"`
 	DeviceTokenHash     string  `json:"-"`
 	DeviceTokenPrefix   string  `json:"device_token_prefix"`
+	DeviceCount         int     `json:"device_count"`
 	Enabled             bool    `json:"enabled"`
 	LastHeartbeatAt     string  `json:"last_heartbeat_at"`
 	AgentVersion        string  `json:"agent_version"`
@@ -76,6 +82,18 @@ type Member struct {
 	AccountMatchStatus  string  `json:"account_match_status"`
 	FilteredCount       int     `json:"filtered_count"`
 	CreatedAt           string  `json:"created_at"`
+}
+
+// MemberToken 表示成员名下的独立设备凭据记录（仅存 SHA-256 哈希，不存明文）。
+type MemberToken struct {
+	ID          int64  `json:"id"`
+	MemberID    int64  `json:"member_id"`
+	CarpoolID   int64  `json:"carpool_id"`
+	TokenHash   string `json:"-"`
+	TokenPrefix string `json:"token_prefix"`
+	Label       string `json:"label"`
+	CreatedAt   string `json:"created_at"`
+	LastUsedAt  string `json:"last_used_at"`
 }
 
 // Session 表示浏览器 HttpOnly 会话记录。
@@ -95,12 +113,10 @@ type BootstrapResult struct {
 	DefaultCarpoolCode string
 }
 
-// AccountFilterSettings 表示单个车队的 Google 账号绑定与过滤规则。
+// AccountFilterSettings 表示单个车队的严格过滤配置（家庭组模式按各成员自身 email 自动过滤）。
 type AccountFilterSettings struct {
-	BoundAccounts      []string `json:"bound_accounts"`
-	BoundAccountsRaw   string   `json:"bound_accounts_raw"`
-	StrictAccountMatch bool     `json:"strict_account_match"`
-	UpdatedAt          string   `json:"updated_at"`
+	StrictAccountMatch bool   `json:"strict_account_match"`
+	UpdatedAt          string `json:"updated_at"`
 }
 
 // UsageEventRow 表示服务端持久化的单条模型调用记录。
@@ -234,6 +250,7 @@ CREATE TABLE IF NOT EXISTS carpools (
 CREATE TABLE IF NOT EXISTS members (
 	id INTEGER PRIMARY KEY AUTOINCREMENT,
 	carpool_id INTEGER NOT NULL REFERENCES carpools(id) ON DELETE CASCADE,
+	email TEXT NOT NULL DEFAULT '',
 	name TEXT NOT NULL,
 	role TEXT NOT NULL DEFAULT 'member',
 	share_weight REAL NOT NULL DEFAULT 1.0,
@@ -246,10 +263,21 @@ CREATE TABLE IF NOT EXISTS members (
 	detected_account_mask TEXT NOT NULL DEFAULT '',
 	account_match_status TEXT NOT NULL DEFAULT '',
 	filtered_count INTEGER NOT NULL DEFAULT 0,
-	created_at TEXT NOT NULL,
-	UNIQUE(carpool_id, name)
+	created_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_members_carpool ON members(carpool_id);
+
+CREATE TABLE IF NOT EXISTS member_tokens (
+	id INTEGER PRIMARY KEY AUTOINCREMENT,
+	member_id INTEGER NOT NULL REFERENCES members(id) ON DELETE CASCADE,
+	carpool_id INTEGER NOT NULL REFERENCES carpools(id) ON DELETE CASCADE,
+	token_hash TEXT NOT NULL UNIQUE,
+	token_prefix TEXT NOT NULL,
+	label TEXT NOT NULL DEFAULT '',
+	created_at TEXT NOT NULL,
+	last_used_at TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS idx_member_tokens_member ON member_tokens(member_id);
 
 CREATE TABLE IF NOT EXISTS sessions (
 	token_hash TEXT PRIMARY KEY,
@@ -337,6 +365,13 @@ CREATE INDEX IF NOT EXISTS idx_pool_calibrations_carpool_time ON pool_calibratio
 `
 	if _, err := s.db.Exec(schema); err != nil {
 		return fmt.Errorf("数据库建表失败: %w", err)
+	}
+	// 无损自动迁移旧库表结构（v0.3.x -> v0.4.0）
+	if err := ensureTableColumn(s.db, "members", "email", "TEXT NOT NULL DEFAULT ''"); err != nil {
+		return fmt.Errorf("迁移 members.email 列失败: %w", err)
+	}
+	if _, err := s.db.Exec(`CREATE UNIQUE INDEX IF NOT EXISTS idx_members_carpool_email ON members(carpool_id, email) WHERE email != ''`); err != nil {
+		return fmt.Errorf("创建 members 邮箱唯一索引失败: %w", err)
 	}
 	return nil
 }
@@ -513,9 +548,6 @@ func (s *ServerStore) hydrateCarpool(cp *Carpool) error {
 	cp.RemainingSeats = -1
 	cp.IsFull = false
 	cp.EffectiveLocked = cp.Locked
-	cp.BoundAccounts = scanner.ParseBoundAccounts(cp.BoundAccountsRaw)
-	cp.BoundAccountsRaw = scanner.FormatBoundAccounts(cp.BoundAccounts)
-	cp.BoundAccountsConfigured = len(cp.BoundAccounts) > 0
 	return nil
 }
 
@@ -524,11 +556,11 @@ func (s *ServerStore) GetCarpoolByID(id int64) (*Carpool, error) {
 	var cp Carpool
 	var locked, strict int
 	err := s.db.QueryRow(`
-		SELECT id, name, code_hash, code_hint, max_seats, locked, bound_accounts, strict_account_match, created_at, updated_at
+		SELECT id, name, code_hash, code_hint, max_seats, locked, strict_account_match, created_at, updated_at
 		FROM carpools WHERE id=?
 	`, id).Scan(
 		&cp.ID, &cp.Name, &cp.CodeHash, &cp.CodeHint, &cp.MaxSeats,
-		&locked, &cp.BoundAccountsRaw, &strict, &cp.CreatedAt, &cp.UpdatedAt,
+		&locked, &strict, &cp.CreatedAt, &cp.UpdatedAt,
 	)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
@@ -554,11 +586,11 @@ func (s *ServerStore) GetCarpoolByCode(rawCode string) (*Carpool, error) {
 	var cp Carpool
 	var locked, strict int
 	err := s.db.QueryRow(`
-		SELECT id, name, code_hash, code_hint, max_seats, locked, bound_accounts, strict_account_match, created_at, updated_at
+		SELECT id, name, code_hash, code_hint, max_seats, locked, strict_account_match, created_at, updated_at
 		FROM carpools WHERE code_hash=?
 	`, wantHash).Scan(
 		&cp.ID, &cp.Name, &cp.CodeHash, &cp.CodeHint, &cp.MaxSeats,
-		&locked, &cp.BoundAccountsRaw, &strict, &cp.CreatedAt, &cp.UpdatedAt,
+		&locked, &strict, &cp.CreatedAt, &cp.UpdatedAt,
 	)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
@@ -580,7 +612,7 @@ func (s *ServerStore) GetCarpoolByCode(rawCode string) (*Carpool, error) {
 // ListCarpools 列出全部车队（仅站长接口调用）。
 func (s *ServerStore) ListCarpools() ([]Carpool, error) {
 	rows, err := s.db.Query(`
-		SELECT id, name, code_hash, code_hint, max_seats, locked, bound_accounts, strict_account_match, created_at, updated_at
+		SELECT id, name, code_hash, code_hint, max_seats, locked, strict_account_match, created_at, updated_at
 		FROM carpools ORDER BY id ASC
 	`)
 	if err != nil {
@@ -594,7 +626,7 @@ func (s *ServerStore) ListCarpools() ([]Carpool, error) {
 		var locked, strict int
 		if err := rows.Scan(
 			&cp.ID, &cp.Name, &cp.CodeHash, &cp.CodeHint, &cp.MaxSeats,
-			&locked, &cp.BoundAccountsRaw, &strict, &cp.CreatedAt, &cp.UpdatedAt,
+			&locked, &strict, &cp.CreatedAt, &cp.UpdatedAt,
 		); err != nil {
 			return nil, err
 		}
@@ -668,7 +700,7 @@ func (s *ServerStore) DeleteCarpool(carpoolID int64) error {
 	return nil
 }
 
-// GetCarpoolAccountFilter 读取指定车队的绑定 Google 账号过滤规则。
+// GetCarpoolAccountFilter 读取指定车队的严格过滤开关配置。
 func (s *ServerStore) GetCarpoolAccountFilter(carpoolID int64) (AccountFilterSettings, error) {
 	cp, err := s.GetCarpoolByID(carpoolID)
 	if err != nil {
@@ -678,37 +710,28 @@ func (s *ServerStore) GetCarpoolAccountFilter(carpoolID int64) (AccountFilterSet
 		return AccountFilterSettings{}, ErrNotFound
 	}
 	return AccountFilterSettings{
-		BoundAccounts:      cp.BoundAccounts,
-		BoundAccountsRaw:   cp.BoundAccountsRaw,
 		StrictAccountMatch: cp.StrictAccountMatch,
 		UpdatedAt:          cp.UpdatedAt,
 	}, nil
 }
 
-// SaveCarpoolAccountFilter 保存指定车队的拼车 Google 邮箱绑定与严格模式配置。
-func (s *ServerStore) SaveCarpoolAccountFilter(carpoolID int64, boundAccountsRaw string, strict bool) (AccountFilterSettings, error) {
-	parsed := scanner.ParseBoundAccounts(boundAccountsRaw)
-	formatted := scanner.FormatBoundAccounts(parsed)
+// SaveCarpoolStrictMatch 保存指定车队的严格账号匹配开关（家庭组模式默认按各成员本人邮箱过滤）。
+func (s *ServerStore) SaveCarpoolStrictMatch(carpoolID int64, strict bool) (AccountFilterSettings, error) {
 	strictInt := 0
 	if strict {
 		strictInt = 1
 	}
 	now := time.Now().UTC().Format(time.RFC3339)
 	res, err := s.db.Exec(`
-		UPDATE carpools SET bound_accounts=?, strict_account_match=?, updated_at=? WHERE id=?
-	`, formatted, strictInt, now, carpoolID)
+		UPDATE carpools SET strict_account_match=?, updated_at=? WHERE id=?
+	`, strictInt, now, carpoolID)
 	if err != nil {
 		return AccountFilterSettings{}, err
 	}
 	if n, _ := res.RowsAffected(); n == 0 {
 		return AccountFilterSettings{}, ErrNotFound
 	}
-	return AccountFilterSettings{
-		BoundAccounts:      parsed,
-		BoundAccountsRaw:   formatted,
-		StrictAccountMatch: strict,
-		UpdatedAt:          now,
-	}, nil
+	return s.GetCarpoolAccountFilter(carpoolID)
 }
 
 // UpdateCarpoolMeta 更新车队名称或座位数配置（0 表示不限人数）。
@@ -737,10 +760,10 @@ func (s *ServerStore) UpdateCarpoolMeta(carpoolID int64, name string, maxSeats i
 	return s.GetCarpoolByID(carpoolID)
 }
 
-// ListPublicSeatsByCarpool 返回输码验证页展示的最小座位列表（仅昵称和角色）。
+// ListPublicSeatsByCarpool 返回输码验证页展示的最小座位列表（仅昵称、脱敏邮箱和角色，绝不泄露完整邮箱）。
 func (s *ServerStore) ListPublicSeatsByCarpool(carpoolID int64) ([]PublicSeat, error) {
 	rows, err := s.db.Query(`
-		SELECT name, role FROM members
+		SELECT name, email, role FROM members
 		WHERE carpool_id=? AND enabled=1
 		ORDER BY CASE WHEN role='captain' THEN 0 ELSE 1 END, id ASC
 	`, carpoolID)
@@ -752,23 +775,28 @@ func (s *ServerStore) ListPublicSeatsByCarpool(carpoolID int64) ([]PublicSeat, e
 	seats := make([]PublicSeat, 0)
 	for rows.Next() {
 		var seat PublicSeat
-		if err := rows.Scan(&seat.Name, &seat.Role); err != nil {
+		var email string
+		if err := rows.Scan(&seat.Name, &email, &seat.Role); err != nil {
 			return nil, err
+		}
+		if strings.TrimSpace(email) != "" {
+			seat.EmailMask = scanner.MaskEmail(email)
 		}
 		seats = append(seats, seat)
 	}
 	return seats, rows.Err()
 }
 
-// ListMembersByCarpool 返回指定车队内的全部成员。
+// ListMembersByCarpool 返回指定车队内的全部成员（附带多设备数量统计）。
 func (s *ServerStore) ListMembersByCarpool(carpoolID int64) ([]Member, error) {
 	rows, err := s.db.Query(`
-		SELECT id, carpool_id, name, role, share_weight, device_token_hash, device_token_prefix, enabled,
-		       last_heartbeat_at, agent_version, agent_os,
-		       detected_account_mask, account_match_status, filtered_count, created_at
-		FROM members
-		WHERE carpool_id=?
-		ORDER BY CASE WHEN role='captain' THEN 0 ELSE 1 END, id ASC
+		SELECT m.id, m.carpool_id, m.email, m.name, m.role, m.share_weight, m.device_token_hash, m.device_token_prefix,
+		       (SELECT COUNT(1) FROM member_tokens mt WHERE mt.member_id = m.id) AS dev_cnt,
+		       m.enabled, m.last_heartbeat_at, m.agent_version, m.agent_os,
+		       m.detected_account_mask, m.account_match_status, m.filtered_count, m.created_at
+		FROM members m
+		WHERE m.carpool_id=?
+		ORDER BY CASE WHEN m.role='captain' THEN 0 ELSE 1 END, m.id ASC
 	`, carpoolID)
 	if err != nil {
 		return nil, err
@@ -779,67 +807,149 @@ func (s *ServerStore) ListMembersByCarpool(carpoolID int64) ([]Member, error) {
 	for rows.Next() {
 		var m Member
 		var enabled int
+		var devCnt int
 		if err := rows.Scan(
-			&m.ID, &m.CarpoolID, &m.Name, &m.Role, &m.ShareWeight, &m.DeviceTokenHash, &m.DeviceTokenPrefix,
-			&enabled, &m.LastHeartbeatAt, &m.AgentVersion, &m.AgentOS,
+			&m.ID, &m.CarpoolID, &m.Email, &m.Name, &m.Role, &m.ShareWeight, &m.DeviceTokenHash, &m.DeviceTokenPrefix,
+			&devCnt, &enabled, &m.LastHeartbeatAt, &m.AgentVersion, &m.AgentOS,
 			&m.DetectedAccountMask, &m.AccountMatchStatus, &m.FilteredCount, &m.CreatedAt,
 		); err != nil {
 			return nil, err
 		}
 		m.Enabled = enabled == 1
+		if devCnt == 0 && m.Enabled && strings.TrimSpace(m.DeviceTokenHash) != "" {
+			devCnt = 1
+		}
+		m.DeviceCount = devCnt
 		members = append(members, m)
 	}
 	return members, rows.Err()
 }
 
-// GetMemberByDeviceToken 根据成员独立设备 Token（agy_dev_...）的 SHA-256 哈希与恒定时间比对查找成员。
+// GetMemberByDeviceToken 根据设备 Token（agy_dev_...）的 SHA-256 哈希与恒定时间比对查找已启用成员。
+// 同时支持多设备表 member_tokens（命中时更新 last_used_at）与原有单设备字段 members.device_token_hash（100% 向下兼容）。
 func (s *ServerStore) GetMemberByDeviceToken(plainToken string) (*Member, error) {
 	plainToken = strings.TrimSpace(plainToken)
 	if plainToken == "" {
 		return nil, nil
 	}
 	wantHash := HashSecret(plainToken)
-	m, err := s.scanSingleMember(`
-		SELECT id, carpool_id, name, role, share_weight, device_token_hash, device_token_prefix, enabled,
-		       last_heartbeat_at, agent_version, agent_os,
-		       detected_account_mask, account_match_status, filtered_count, created_at
-		FROM members WHERE device_token_hash = ?
-	`, wantHash)
-	if err != nil || m == nil {
+
+	// 1. 优先查询多设备凭据表 member_tokens，命中且成员启用即更新 last_used_at。
+	var tokenID int64
+	var tokenHash string
+	var m Member
+	var enabled int
+	var devCnt int
+	err := s.db.QueryRow(`
+		SELECT mt.id, mt.token_hash,
+		       m.id, m.carpool_id, m.email, m.name, m.role, m.share_weight, m.device_token_hash, m.device_token_prefix,
+		       (SELECT COUNT(1) FROM member_tokens mt2 WHERE mt2.member_id = m.id) AS dev_cnt,
+		       m.enabled, m.last_heartbeat_at, m.agent_version, m.agent_os,
+		       m.detected_account_mask, m.account_match_status, m.filtered_count, m.created_at
+		FROM member_tokens mt
+		JOIN members m ON m.id = mt.member_id AND m.carpool_id = mt.carpool_id
+		WHERE mt.token_hash = ?
+	`, wantHash).Scan(
+		&tokenID, &tokenHash,
+		&m.ID, &m.CarpoolID, &m.Email, &m.Name, &m.Role, &m.ShareWeight, &m.DeviceTokenHash, &m.DeviceTokenPrefix,
+		&devCnt, &enabled, &m.LastHeartbeatAt, &m.AgentVersion, &m.AgentOS,
+		&m.DetectedAccountMask, &m.AccountMatchStatus, &m.FilteredCount, &m.CreatedAt,
+	)
+	if err == nil {
+		if !ConstantTimeHashEqual(wantHash, tokenHash) {
+			return nil, nil
+		}
+		m.Enabled = enabled == 1
+		if !m.Enabled {
+			return nil, nil
+		}
+		m.DeviceCount = devCnt
+		now := time.Now().UTC().Format(time.RFC3339)
+		_, _ = s.db.Exec(`UPDATE member_tokens SET last_used_at=? WHERE id=?`, now, tokenID)
+		return &m, nil
+	}
+	if !errors.Is(err, sql.ErrNoRows) {
 		return nil, err
 	}
-	if !ConstantTimeHashEqual(wantHash, m.DeviceTokenHash) {
+
+	// 2. 向下兼容原有单设备字段 members.device_token_hash（无损兼容既有 SQLite 数据库中的老成员）。
+	legacyMember, err := s.scanSingleMember(`
+		SELECT m.id, m.carpool_id, m.email, m.name, m.role, m.share_weight, m.device_token_hash, m.device_token_prefix,
+		       (SELECT COUNT(1) FROM member_tokens mt WHERE mt.member_id = m.id) AS dev_cnt,
+		       m.enabled, m.last_heartbeat_at, m.agent_version, m.agent_os,
+		       m.detected_account_mask, m.account_match_status, m.filtered_count, m.created_at
+		FROM members m WHERE m.device_token_hash = ?
+	`, wantHash)
+	if err != nil || legacyMember == nil {
+		return nil, err
+	}
+	if !ConstantTimeHashEqual(wantHash, legacyMember.DeviceTokenHash) || !legacyMember.Enabled {
 		return nil, nil
 	}
-	return m, nil
+	return legacyMember, nil
+}
+
+// FindMemberByToken 为 GetMemberByDeviceToken 的语义别名。
+func (s *ServerStore) FindMemberByToken(plainToken string) (*Member, error) {
+	return s.GetMemberByDeviceToken(plainToken)
+}
+
+// ListMemberTokens 列出指定成员名下的多设备凭据记录（仅脱敏前缀与时间，不含明文）。
+func (s *ServerStore) ListMemberTokens(carpoolID, memberID int64) ([]MemberToken, error) {
+	rows, err := s.db.Query(`
+		SELECT id, member_id, carpool_id, token_hash, token_prefix, label, created_at, last_used_at
+		FROM member_tokens
+		WHERE carpool_id=? AND member_id=?
+		ORDER BY id ASC
+	`, carpoolID, memberID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	list := make([]MemberToken, 0)
+	for rows.Next() {
+		var mt MemberToken
+		if err := rows.Scan(
+			&mt.ID, &mt.MemberID, &mt.CarpoolID, &mt.TokenHash, &mt.TokenPrefix,
+			&mt.Label, &mt.CreatedAt, &mt.LastUsedAt,
+		); err != nil {
+			return nil, err
+		}
+		list = append(list, mt)
+	}
+	return list, rows.Err()
 }
 
 // GetMemberByID 按 ID 查找成员（供会话恢复使用）。
 func (s *ServerStore) GetMemberByID(id int64) (*Member, error) {
 	return s.scanSingleMember(`
-		SELECT id, carpool_id, name, role, share_weight, device_token_hash, device_token_prefix, enabled,
-		       last_heartbeat_at, agent_version, agent_os,
-		       detected_account_mask, account_match_status, filtered_count, created_at
-		FROM members WHERE id = ?
+		SELECT m.id, m.carpool_id, m.email, m.name, m.role, m.share_weight, m.device_token_hash, m.device_token_prefix,
+		       (SELECT COUNT(1) FROM member_tokens mt WHERE mt.member_id = m.id) AS dev_cnt,
+		       m.enabled, m.last_heartbeat_at, m.agent_version, m.agent_os,
+		       m.detected_account_mask, m.account_match_status, m.filtered_count, m.created_at
+		FROM members m WHERE m.id = ?
 	`, id)
 }
 
 // GetMemberByIDInCarpool 严格按 carpool_id + member_id 查询成员，防止跨车越权。
 func (s *ServerStore) GetMemberByIDInCarpool(carpoolID, memberID int64) (*Member, error) {
 	return s.scanSingleMember(`
-		SELECT id, carpool_id, name, role, share_weight, device_token_hash, device_token_prefix, enabled,
-		       last_heartbeat_at, agent_version, agent_os,
-		       detected_account_mask, account_match_status, filtered_count, created_at
-		FROM members WHERE carpool_id = ? AND id = ?
+		SELECT m.id, m.carpool_id, m.email, m.name, m.role, m.share_weight, m.device_token_hash, m.device_token_prefix,
+		       (SELECT COUNT(1) FROM member_tokens mt WHERE mt.member_id = m.id) AS dev_cnt,
+		       m.enabled, m.last_heartbeat_at, m.agent_version, m.agent_os,
+		       m.detected_account_mask, m.account_match_status, m.filtered_count, m.created_at
+		FROM members m WHERE m.carpool_id = ? AND m.id = ?
 	`, carpoolID, memberID)
 }
 
 func (s *ServerStore) scanSingleMember(query string, args ...any) (*Member, error) {
 	var m Member
 	var enabled int
+	var devCnt int
 	err := s.db.QueryRow(query, args...).Scan(
-		&m.ID, &m.CarpoolID, &m.Name, &m.Role, &m.ShareWeight, &m.DeviceTokenHash, &m.DeviceTokenPrefix,
-		&enabled, &m.LastHeartbeatAt, &m.AgentVersion, &m.AgentOS,
+		&m.ID, &m.CarpoolID, &m.Email, &m.Name, &m.Role, &m.ShareWeight, &m.DeviceTokenHash, &m.DeviceTokenPrefix,
+		&devCnt, &enabled, &m.LastHeartbeatAt, &m.AgentVersion, &m.AgentOS,
 		&m.DetectedAccountMask, &m.AccountMatchStatus, &m.FilteredCount, &m.CreatedAt,
 	)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -849,29 +959,47 @@ func (s *ServerStore) scanSingleMember(query string, args ...any) (*Member, erro
 		return nil, err
 	}
 	m.Enabled = enabled == 1
+	if devCnt == 0 && m.Enabled && strings.TrimSpace(m.DeviceTokenHash) != "" {
+		devCnt = 1
+	}
+	m.DeviceCount = devCnt
 	return &m, nil
 }
 
-// JoinCarpool 在事务内校验防抢号（同名 409）与手动锁车（403），为新队友分配独立 device_token（不限人数）。
-// 首位上车的成员自动成为车主（captain），其余为乘客（member）。
-func (s *ServerStore) JoinCarpool(carpoolID int64, name string) (*Member, string, error) {
-	name = strings.TrimSpace(name)
-	if name == "" {
-		return nil, "", errors.New("请输入你的昵称")
+// JoinCarpool 使用邮箱上车或绑定新设备（昵称默认取邮箱 @ 前缀）。
+func (s *ServerStore) JoinCarpool(carpoolID int64, email string) (*Member, string, error) {
+	m, tok, _, err := s.JoinCarpoolByEmail(carpoolID, email, "", "")
+	return m, tok, err
+}
+
+// JoinCarpoolByEmail 以 (carpool_id, email) 作为成员唯一标识执行上车或同邮箱多设备认领：
+// - 车队已手动锁车（locked=true）时一律返回 ErrCarpoolLockedOrFull（403）；
+// - 邮箱尚不存在时创建新成员（首位自动为 captain，name 可选，默认取邮箱 @ 前缀），并签发独立 device_token；
+// - 邮箱已存在且启用时复用同一成员并向 member_tokens 追加签发独立新设备 Token，绝不踢掉已有设备；
+// - 邮箱对应成员已被禁用时返回 ErrMemberDisabled（403）。
+func (s *ServerStore) JoinCarpoolByEmail(carpoolID int64, rawEmail, rawNickname, label string) (*Member, string, bool, error) {
+	email := scanner.NormalizeEmail(rawEmail)
+	if !scanner.IsValidEmail(email) {
+		return nil, "", false, ErrInvalidEmail
 	}
-	if len([]rune(name)) > 32 {
-		return nil, "", errors.New("昵称长度不能超过 32 个字符")
+	nickname := strings.TrimSpace(rawNickname)
+	if len([]rune(nickname)) > 32 {
+		return nil, "", false, errors.New("昵称长度不能超过 32 个字符")
+	}
+	label = strings.TrimSpace(label)
+	if len([]rune(label)) > 32 {
+		label = string([]rune(label)[:32])
 	}
 
 	plainToken, tokenHash, displayPrefix, err := GenerateSecretToken("agy_dev_")
 	if err != nil {
-		return nil, "", err
+		return nil, "", false, err
 	}
 	now := time.Now().UTC().Format(time.RFC3339)
 
 	tx, err := s.db.Begin()
 	if err != nil {
-		return nil, "", err
+		return nil, "", false, err
 	}
 	defer func() {
 		if err != nil {
@@ -882,61 +1010,151 @@ func (s *ServerStore) JoinCarpool(carpoolID int64, name string) (*Member, string
 	var locked int
 	if err = tx.QueryRow(`SELECT locked FROM carpools WHERE id=?`, carpoolID).Scan(&locked); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
-			return nil, "", ErrNotFound
+			err = ErrNotFound
+			return nil, "", false, err
 		}
-		return nil, "", err
+		return nil, "", false, err
 	}
 
-	// 1. 严格防同名抢占：同车队内已存在该昵称（忽略大小写）一律返回 ErrNicknameTaken (409)，绝不覆盖已有 device_token。
-	var dupCount int
-	if err = tx.QueryRow(`SELECT COUNT(1) FROM members WHERE carpool_id=? AND LOWER(TRIM(name))=LOWER(?)`, carpoolID, name).Scan(&dupCount); err != nil {
-		return nil, "", err
-	}
-	if dupCount > 0 {
-		err = ErrNicknameTaken
-		return nil, "", err
-	}
-
-	// 2. 仅校验手动锁车（取消人数上限与满员自动锁车，保留手动锁车安全兜底）。
+	// 1. 优先校验手动锁车：locked=true 时统一拦截新加入与同邮箱新设备绑定（403）。
 	if locked == 1 {
 		err = ErrCarpoolLockedOrFull
-		return nil, "", err
+		return nil, "", false, err
 	}
 
-	// 3. 若该车队尚无车主，首位上车者自动成为车主（captain）。
+	// 2. 在同车队内按归一化邮箱查找已有成员。
+	var existingID int64
+	var existingName string
+	var existingEnabled int
+	err = tx.QueryRow(`
+		SELECT id, name, enabled FROM members
+		WHERE carpool_id=? AND LOWER(TRIM(email))=?
+		LIMIT 1
+	`, carpoolID, email).Scan(&existingID, &existingName, &existingEnabled)
+	if err == nil {
+		if existingEnabled != 1 {
+			err = ErrMemberDisabled
+			return nil, "", false, err
+		}
+		// 若已有成员尚未设置昵称且本次传入了昵称，补填默认显示昵称；已有昵称则保留不误覆盖。
+		if strings.TrimSpace(existingName) == "" && nickname != "" {
+			_, _ = tx.Exec(`UPDATE members SET name=? WHERE carpool_id=? AND id=?`, nickname, carpoolID, existingID)
+		}
+		if _, err = tx.Exec(`
+			INSERT INTO member_tokens(member_id, carpool_id, token_hash, token_prefix, label, created_at, last_used_at)
+			VALUES(?, ?, ?, ?, ?, ?, '')
+		`, existingID, carpoolID, tokenHash, displayPrefix, label, now); err != nil {
+			return nil, "", false, err
+		}
+		if err = tx.Commit(); err != nil {
+			return nil, "", false, err
+		}
+		m, getErr := s.GetMemberByIDInCarpool(carpoolID, existingID)
+		return m, plainToken, false, getErr
+	}
+	if !errors.Is(err, sql.ErrNoRows) {
+		return nil, "", false, err
+	}
+	err = nil
+
+	// 3. 新邮箱成员：未填昵称时默认取邮箱 @ 前缀，车队尚无车主时首位自动成为 captain。
+	if nickname == "" {
+		nickname = scanner.DefaultNicknameFromEmail(email)
+	}
 	var captainCount int
 	if err = tx.QueryRow(`SELECT COUNT(1) FROM members WHERE carpool_id=? AND role='captain' AND enabled=1`, carpoolID).Scan(&captainCount); err != nil {
-		return nil, "", err
+		return nil, "", false, err
 	}
 	role := RoleMember
 	if captainCount == 0 {
 		role = RoleCaptain
 	}
 
-	res, err := tx.Exec(`
-		INSERT INTO members(carpool_id, name, role, share_weight, device_token_hash, device_token_prefix, enabled, created_at)
-		VALUES(?, ?, ?, 1.0, ?, ?, 1, ?)
-	`, carpoolID, name, role, tokenHash, displayPrefix, now)
-	if err != nil {
-		if strings.Contains(strings.ToLower(err.Error()), "unique") {
-			err = ErrNicknameTaken
-			return nil, "", err
+	res, insertErr := tx.Exec(`
+		INSERT INTO members(carpool_id, email, name, role, share_weight, device_token_hash, device_token_prefix, enabled, created_at)
+		VALUES(?, ?, ?, ?, 1.0, ?, ?, 1, ?)
+	`, carpoolID, email, nickname, role, tokenHash, displayPrefix, now)
+	if insertErr != nil && strings.Contains(strings.ToLower(insertErr.Error()), "unique") && strings.Contains(strings.ToLower(insertErr.Error()), "name") {
+		// 兼容旧版数据库遗留的 UNIQUE(carpool_id, name) 约束：同名不同邮箱自动追加短后缀避免阻塞注册。
+		disamb := nickname
+		if at := strings.IndexByte(email, '@'); at >= 0 && at+1 < len(email) {
+			dom := email[at+1:]
+			if dot := strings.IndexByte(dom, '.'); dot > 0 {
+				dom = dom[:dot]
+			}
+			cand := nickname + " (" + dom + ")"
+			if len([]rune(cand)) <= 32 {
+				disamb = cand
+			}
 		}
-		return nil, "", err
+		res, insertErr = tx.Exec(`
+			INSERT INTO members(carpool_id, email, name, role, share_weight, device_token_hash, device_token_prefix, enabled, created_at)
+			VALUES(?, ?, ?, ?, 1.0, ?, ?, 1, ?)
+		`, carpoolID, email, disamb, role, tokenHash, displayPrefix, now)
+	}
+	if insertErr != nil {
+		err = insertErr
+		if strings.Contains(strings.ToLower(err.Error()), "unique") {
+			err = ErrEmailTaken
+		}
+		return nil, "", false, err
 	}
 	id, _ := res.LastInsertId()
-	if err = tx.Commit(); err != nil {
-		return nil, "", err
+	if _, err = tx.Exec(`
+		INSERT INTO member_tokens(member_id, carpool_id, token_hash, token_prefix, label, created_at, last_used_at)
+		VALUES(?, ?, ?, ?, ?, ?, '')
+	`, id, carpoolID, tokenHash, displayPrefix, label, now); err != nil {
+		return nil, "", false, err
 	}
-	m, err := s.GetMemberByIDInCarpool(carpoolID, id)
-	return m, plainToken, err
+	if err = tx.Commit(); err != nil {
+		return nil, "", false, err
+	}
+	m, getErr := s.GetMemberByIDInCarpool(carpoolID, id)
+	return m, plainToken, true, getErr
+}
+
+// UpdateMemberNickname 允许成员修改自己的显示昵称备注（不影响邮箱身份、多设备绑定与历史额度）。
+func (s *ServerStore) UpdateMemberNickname(carpoolID, memberID int64, nickname string) (*Member, error) {
+	nickname = strings.TrimSpace(nickname)
+	if nickname == "" {
+		return nil, errors.New("昵称备注不能为空")
+	}
+	if len([]rune(nickname)) > 32 {
+		return nil, errors.New("昵称长度不能超过 32 个字符")
+	}
+	res, err := s.db.Exec(
+		`UPDATE members SET name=? WHERE carpool_id=? AND id=?`,
+		nickname, carpoolID, memberID,
+	)
+	if err != nil {
+		if strings.Contains(strings.ToLower(err.Error()), "unique") {
+			return nil, fmt.Errorf("昵称 %q 已被同车其他成员使用", nickname)
+		}
+		return nil, err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return nil, ErrNotFound
+	}
+	return s.GetMemberByIDInCarpool(carpoolID, memberID)
 }
 
 // CreateMemberInCarpool 由站长或车主在车队管理后台直接新增成员并返回一次性 device_token。
 func (s *ServerStore) CreateMemberInCarpool(carpoolID int64, name, role string, shareWeight float64) (*Member, string, error) {
+	return s.CreateMemberInCarpoolWithEmail(carpoolID, "", name, role, shareWeight)
+}
+
+// CreateMemberInCarpoolWithEmail 由站长或车主在车队管理后台新增带邮箱的成员并返回一次性 device_token。
+func (s *ServerStore) CreateMemberInCarpoolWithEmail(carpoolID int64, rawEmail, name, role string, shareWeight float64) (*Member, string, error) {
+	email := scanner.NormalizeEmail(rawEmail)
+	if email != "" && !scanner.IsValidEmail(email) {
+		return nil, "", ErrInvalidEmail
+	}
 	name = strings.TrimSpace(name)
+	if name == "" && email != "" {
+		name = scanner.DefaultNicknameFromEmail(email)
+	}
 	if name == "" {
-		return nil, "", errors.New("成员昵称不能为空")
+		return nil, "", errors.New("请填写成员邮箱或昵称")
 	}
 	if len([]rune(name)) > 32 {
 		return nil, "", errors.New("昵称长度不能超过 32 个字符")
@@ -967,27 +1185,43 @@ func (s *ServerStore) CreateMemberInCarpool(carpoolID int64, name, role string, 
 	var existingID int64
 	if err = tx.QueryRow(`SELECT id FROM carpools WHERE id=?`, carpoolID).Scan(&existingID); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
-			return nil, "", ErrNotFound
+			err = ErrNotFound
+			return nil, "", err
 		}
 		return nil, "", err
 	}
-	var dupCount int
-	if err = tx.QueryRow(`SELECT COUNT(1) FROM members WHERE carpool_id=? AND LOWER(TRIM(name))=LOWER(?)`, carpoolID, name).Scan(&dupCount); err != nil {
-		return nil, "", err
-	}
-	if dupCount > 0 {
-		err = ErrNicknameTaken
-		return nil, "", err
+	if email != "" {
+		var dupEmail int
+		if err = tx.QueryRow(`SELECT COUNT(1) FROM members WHERE carpool_id=? AND LOWER(TRIM(email))=?`, carpoolID, email).Scan(&dupEmail); err != nil {
+			return nil, "", err
+		}
+		if dupEmail > 0 {
+			err = ErrEmailTaken
+			return nil, "", err
+		}
 	}
 
 	res, err := tx.Exec(`
-		INSERT INTO members(carpool_id, name, role, share_weight, device_token_hash, device_token_prefix, enabled, created_at)
-		VALUES(?, ?, ?, ?, ?, ?, 1, ?)
-	`, carpoolID, name, role, shareWeight, hash, displayPrefix, now)
+		INSERT INTO members(carpool_id, email, name, role, share_weight, device_token_hash, device_token_prefix, enabled, created_at)
+		VALUES(?, ?, ?, ?, ?, ?, ?, 1, ?)
+	`, carpoolID, email, name, role, shareWeight, hash, displayPrefix, now)
 	if err != nil {
+		if strings.Contains(strings.ToLower(err.Error()), "unique") {
+			if strings.Contains(strings.ToLower(err.Error()), "email") {
+				err = ErrEmailTaken
+			} else {
+				err = ErrNicknameTaken
+			}
+		}
 		return nil, "", err
 	}
 	id, _ := res.LastInsertId()
+	if _, err = tx.Exec(`
+		INSERT INTO member_tokens(member_id, carpool_id, token_hash, token_prefix, label, created_at, last_used_at)
+		VALUES(?, ?, ?, ?, 'admin', ?, '')
+	`, id, carpoolID, hash, displayPrefix, now); err != nil {
+		return nil, "", err
+	}
 	if err = tx.Commit(); err != nil {
 		return nil, "", err
 	}
@@ -995,14 +1229,23 @@ func (s *ServerStore) CreateMemberInCarpool(carpoolID int64, name, role string, 
 	return m, plain, err
 }
 
-// UpdateMemberInCarpool 修改车队内成员信息（严格校验 carpool_id 归属）。
-func (s *ServerStore) UpdateMemberInCarpool(carpoolID, memberID int64, name string, shareWeight float64, enabled bool, role string) (*Member, error) {
+// UpdateMemberInCarpool 修改车队内成员信息（兼容仅改昵称/权重/状态，或补填/修改邮箱；严格校验 carpool_id 归属）。
+// 禁用成员时同步清空 member_tokens 并轮换 members.device_token_hash，确保该成员所有设备立刻失效。
+func (s *ServerStore) UpdateMemberInCarpool(carpoolID, memberID int64, email, name string, shareWeight float64, enabled bool, role string) (*Member, error) {
 	existing, err := s.GetMemberByIDInCarpool(carpoolID, memberID)
 	if err != nil {
 		return nil, err
 	}
 	if existing == nil {
 		return nil, ErrNotFound
+	}
+	nextEmail := existing.Email
+	if strings.TrimSpace(email) != "" {
+		normEmail := scanner.NormalizeEmail(email)
+		if !scanner.IsValidEmail(normEmail) {
+			return nil, ErrInvalidEmail
+		}
+		nextEmail = normEmail
 	}
 	name = strings.TrimSpace(name)
 	if name == "" {
@@ -1022,36 +1265,100 @@ func (s *ServerStore) UpdateMemberInCarpool(carpoolID, memberID int64, name stri
 	if enabled {
 		enabledInt = 1
 	}
-	_, err = s.db.Exec(
-		`UPDATE members SET name=?, role=?, share_weight=?, enabled=? WHERE carpool_id=? AND id=?`,
-		name, role, shareWeight, enabledInt, carpoolID, memberID,
-	)
+
+	tx, err := s.db.Begin()
 	if err != nil {
-		if strings.Contains(strings.ToLower(err.Error()), "unique") {
-			return nil, fmt.Errorf("成员昵称 %q 已被占用", name)
-		}
 		return nil, err
 	}
+	defer func() {
+		if err != nil {
+			_ = tx.Rollback()
+		}
+	}()
+
+	if nextEmail != "" {
+		var dup int
+		if err = tx.QueryRow(`SELECT COUNT(1) FROM members WHERE carpool_id=? AND LOWER(TRIM(email))=? AND id!=?`, carpoolID, nextEmail, memberID).Scan(&dup); err != nil {
+			return nil, err
+		}
+		if dup > 0 {
+			err = ErrEmailTaken
+			return nil, err
+		}
+	}
+
 	if !enabled {
-		_, _ = s.db.Exec(`DELETE FROM sessions WHERE member_id=?`, memberID)
+		_, rotatedHash, rotatedPrefix, genErr := GenerateSecretToken("agy_dev_")
+		if genErr != nil {
+			err = genErr
+			return nil, err
+		}
+		if _, err = tx.Exec(
+			`UPDATE members SET email=?, name=?, role=?, share_weight=?, enabled=?, device_token_hash=?, device_token_prefix=? WHERE carpool_id=? AND id=?`,
+			nextEmail, name, role, shareWeight, enabledInt, rotatedHash, rotatedPrefix, carpoolID, memberID,
+		); err != nil {
+			if strings.Contains(strings.ToLower(err.Error()), "unique") {
+				err = fmt.Errorf("邮箱或昵称已被占用")
+				return nil, err
+			}
+			return nil, err
+		}
+		if _, err = tx.Exec(`DELETE FROM member_tokens WHERE member_id=?`, memberID); err != nil {
+			return nil, err
+		}
+		if _, err = tx.Exec(`DELETE FROM sessions WHERE member_id=?`, memberID); err != nil {
+			return nil, err
+		}
+	} else {
+		if _, err = tx.Exec(
+			`UPDATE members SET email=?, name=?, role=?, share_weight=?, enabled=? WHERE carpool_id=? AND id=?`,
+			nextEmail, name, role, shareWeight, enabledInt, carpoolID, memberID,
+		); err != nil {
+			if strings.Contains(strings.ToLower(err.Error()), "unique") {
+				err = fmt.Errorf("邮箱或昵称已被占用")
+				return nil, err
+			}
+			return nil, err
+		}
+	}
+
+	if err = tx.Commit(); err != nil {
+		return nil, err
 	}
 	return s.GetMemberByIDInCarpool(carpoolID, memberID)
 }
 
-// DeleteMemberInCarpool 删除车队内指定成员（严格校验 carpool_id）。
+// DeleteMemberInCarpool 删除车队内指定成员并清空其全部设备 Token 与会话（严格校验 carpool_id）。
 func (s *ServerStore) DeleteMemberInCarpool(carpoolID, memberID int64) error {
-	res, err := s.db.Exec(`DELETE FROM members WHERE carpool_id=? AND id=?`, carpoolID, memberID)
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer func() {
+		if err != nil {
+			_ = tx.Rollback()
+		}
+	}()
+
+	if _, err = tx.Exec(`DELETE FROM member_tokens WHERE carpool_id=? AND member_id=?`, carpoolID, memberID); err != nil {
+		return err
+	}
+	res, err := tx.Exec(`DELETE FROM members WHERE carpool_id=? AND id=?`, carpoolID, memberID)
 	if err != nil {
 		return err
 	}
 	if n, _ := res.RowsAffected(); n == 0 {
-		return ErrNotFound
+		err = ErrNotFound
+		return err
 	}
-	_, _ = s.db.Exec(`DELETE FROM sessions WHERE member_id=?`, memberID)
-	return nil
+	if _, err = tx.Exec(`DELETE FROM sessions WHERE member_id=?`, memberID); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
-// ResetMemberDeviceTokenInCarpool 重置车队内指定成员的设备 Token，并作废旧会话，返回一次性明文。
+// ResetMemberDeviceTokenInCarpool 吊销并重置车队内指定成员的全部设备 Token（清空 member_tokens 并轮换 members.device_token_hash），
+// 同步作废旧会话，返回一次性明文新 Token。
 func (s *ServerStore) ResetMemberDeviceTokenInCarpool(carpoolID, memberID int64) (*Member, string, error) {
 	existing, err := s.GetMemberByIDInCarpool(carpoolID, memberID)
 	if err != nil {
@@ -1064,13 +1371,39 @@ func (s *ServerStore) ResetMemberDeviceTokenInCarpool(carpoolID, memberID int64)
 	if err != nil {
 		return nil, "", err
 	}
-	if _, err := s.db.Exec(
+	now := time.Now().UTC().Format(time.RFC3339)
+
+	tx, err := s.db.Begin()
+	if err != nil {
+		return nil, "", err
+	}
+	defer func() {
+		if err != nil {
+			_ = tx.Rollback()
+		}
+	}()
+
+	if _, err = tx.Exec(`DELETE FROM member_tokens WHERE member_id=?`, memberID); err != nil {
+		return nil, "", err
+	}
+	if _, err = tx.Exec(
 		`UPDATE members SET device_token_hash=?, device_token_prefix=? WHERE carpool_id=? AND id=?`,
 		hash, displayPrefix, carpoolID, memberID,
 	); err != nil {
 		return nil, "", err
 	}
-	_, _ = s.db.Exec(`DELETE FROM sessions WHERE member_id=?`, memberID)
+	if _, err = tx.Exec(`
+		INSERT INTO member_tokens(member_id, carpool_id, token_hash, token_prefix, label, created_at, last_used_at)
+		VALUES(?, ?, ?, ?, 'reset', ?, '')
+	`, memberID, carpoolID, hash, displayPrefix, now); err != nil {
+		return nil, "", err
+	}
+	if _, err = tx.Exec(`DELETE FROM sessions WHERE member_id=?`, memberID); err != nil {
+		return nil, "", err
+	}
+	if err = tx.Commit(); err != nil {
+		return nil, "", err
+	}
 	updated, err := s.GetMemberByIDInCarpool(carpoolID, memberID)
 	return updated, plain, err
 }

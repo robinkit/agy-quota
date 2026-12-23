@@ -8,61 +8,26 @@
   <link rel="stylesheet" href="/static/css/style.css" />
 </head>
 <body>
-  <!-- 首屏：输入拼车码上车 -->
+  <!-- 首屏：输入拼车码进入车队主页 -->
   <main id="login-view" class="login-shell hidden">
     <section class="card login-card">
       <div class="login-header">
         <div class="brand-mark">AQ</div>
         <div>
           <div class="brand-title">AGY 拼车额度监控</div>
-          <div class="brand-sub">Ultra 20x 自由拼车透明记账 · 输入拼车码一键上车</div>
+          <div class="brand-sub">Google 家庭组 Ultra 20x 透明账本 · 输入拼车码进入</div>
         </div>
       </div>
 
-      <!-- 第一步：输入拼车码验证 -->
-      <form id="peek-form">
+      <form id="enter-form">
         <div class="field">
           <label for="carpool-code-input">拼车码</label>
           <input id="carpool-code-input" class="input input-code" type="text" placeholder="AGY-XXXX-XXXX-XXXX" autocomplete="off" spellcheck="false" required />
-          <div class="hint">自动去除空格并转大写，输入同车拼车码即可查看座位并上车。</div>
+          <div class="hint">自动去除空格并转大写。进入车队主页后，绑定你自己的 Google 邮箱即可开始归属统计与多设备合并。</div>
         </div>
-        <button id="peek-submit" class="btn btn-primary btn-block" type="submit">验证拼车码</button>
+        <button id="enter-submit" class="btn btn-primary btn-block" type="submit">进入车队</button>
         <div id="login-error" class="error-text hidden"></div>
       </form>
-
-      <!-- 第二步：验证成功后的座位确认与上车/进入 -->
-      <div id="peek-result" class="peek-panel hidden">
-        <div class="peek-head">
-          <div>
-            <div class="peek-name" id="peek-carpool-name">默认拼车车队</div>
-            <div class="card-subtitle" id="peek-seat-summary">当前 0 人在车 · 不限人数</div>
-          </div>
-          <span id="peek-lock-badge" class="badge badge-ok">可上车</span>
-        </div>
-
-        <div id="peek-seats-list" class="seat-pills"></div>
-
-        <!-- 情况 A：未手动锁车，可输入昵称首次上车（不限人数） -->
-        <form id="join-form" class="peek-join-box">
-          <div class="field" style="margin-bottom:10px">
-            <label for="join-nickname">首次上车 · 输入我的昵称（不限人数，随时加入）</label>
-            <input id="join-nickname" class="input" type="text" maxlength="32" placeholder="如：老王 / Alice" autocomplete="off" required />
-          </div>
-          <button id="join-submit" class="btn btn-primary btn-block" type="submit">加入车队并进入</button>
-        </form>
-
-        <!-- 手动锁车说明 -->
-        <div id="peek-locked-note" class="banner banner-warn hidden" style="margin:10px 0 0;">
-          <span>车主已手动锁车，暂不接受新成员加入；已上车队友请点击下方只读进入看板。</span>
-        </div>
-
-        <!-- 情况 B：已上车队友换设备/手机只读进入看板 -->
-        <div class="peek-secondary-actions">
-          <button id="btn-enter-readonly" class="btn btn-block" type="button">以队友身份进入看板（只读，不占新座）</button>
-          <button id="btn-reset-peek" class="btn btn-sm" type="button">更换拼车码</button>
-        </div>
-        <div id="join-error" class="error-text hidden"></div>
-      </div>
 
       <!-- 底部折叠：站长入口 -->
       <details id="owner-details" class="owner-fold">
@@ -78,7 +43,7 @@
       </details>
 
       <div class="hint" style="margin-top:16px;padding-top:12px;border-top:1px solid var(--border)">
-        隐私与安全：仅统计脱敏后的 Token 计数与模型名称，绝不读取对话正文、代码路径或非拼车账号；所有凭据仅以 SHA-256 哈希保存。
+        隐私与安全：每人仅统计自己绑定的家庭组 Google 邮箱用量，绝不读取对话正文、代码路径或个人小号；所有凭据仅以 SHA-256 哈希保存。
       </div>
     </section>
   </main>
@@ -94,11 +59,12 @@
               <span class="brand-title" id="topbar-carpool-name">AGY 拼车额度监控</span>
               <span class="badge badge-gemini" id="topbar-role-badge">成员</span>
             </div>
-            <div class="brand-sub" id="topbar-user-info">Ultra 20x · 自由拼车透明账本</div>
+            <div class="brand-sub" id="topbar-user-info">Google 家庭组 Ultra 20x 透明账本</div>
           </div>
         </div>
         <div class="topbar-actions">
           <select id="owner-carpool-switcher" class="select select-compact hidden" aria-label="切换车队"></select>
+          <button id="btn-topbar-profile" class="btn hidden" type="button">修改昵称备注</button>
           <button id="btn-open-calibrate" class="btn btn-warn" type="button">刚刚撞限流了（校准）</button>
           <button id="btn-open-admin" class="btn hidden" type="button">车队管理</button>
           <button id="btn-refresh" class="btn" type="button">刷新</button>
@@ -108,53 +74,56 @@
     </header>
 
     <main class="container">
-      <!-- 新成员首次网页上车后的一次性设备 Token 提示卡 -->
-      <section id="welcome-token-banner" class="card welcome-token-card hidden">
-        <div class="welcome-token-head">
-          <div>
-            <strong id="welcome-token-title">上车成功！欢迎加入车队</strong>
-            <div class="card-subtitle">复制下方设备 Token 粘贴到本机采集器，或直接在本机采集器「高级」入口粘贴即可同步上报（仅展示一次）。</div>
-          </div>
-          <div style="display:flex;gap:8px;flex-wrap:wrap">
-            <button id="btn-copy-welcome-token" class="btn btn-sm btn-primary" type="button">复制设备 Token</button>
-            <button id="btn-dismiss-welcome-token" class="btn btn-sm" type="button">我已保存</button>
-          </div>
-        </div>
-        <div id="welcome-token-value" class="token-reveal-box"></div>
-      </section>
-
-      <!-- 未绑定拼车 Google 邮箱时的醒目黄色/橙色引导横幅卡片（不可忽略） -->
-      <section id="unbound-account-hero" class="unbound-hero hidden" aria-live="polite">
+      <!-- 未绑定个人 Google 邮箱时的醒目顶部引导横幅（输拼车码进主页后立即可见） -->
+      <section id="bind-self-hero" class="unbound-hero hidden" aria-live="polite">
         <div class="unbound-hero-top">
-          <span class="badge badge-warn">必做引导 · 尚未绑定拼车账号</span>
-          <h2 class="unbound-hero-title">尚未绑定拼车 Google 邮箱</h2>
+          <span class="badge badge-warn">第一步 · 绑定你的家庭组 Google 邮箱</span>
+          <h2 class="unbound-hero-title">输入你的 Google 邮箱，一键认领身份</h2>
           <p class="unbound-hero-desc">
-            请绑定车队共用的 Google One Ultra 账号邮箱，所有队友的客户端将自动仅统计该账号用量并跳过个人账号，彻底杜绝私人号误算。
+            每位家庭组成员使用各自独立的 Google 邮箱：绑定后，本机客户端只需填相同拼车码和你的邮箱，即可自动仅统计该邮箱的 AGY 用量，并把多台电脑的数据自动合并到你的名下（老成员填同一个邮箱直接回到自己的视角，不会重复建人）。
           </p>
         </div>
 
-        <!-- 车主 / 站长视角：直接内嵌一步绑定表单 -->
-        <form id="inline-bind-form" class="unbound-hero-form hidden">
-          <div class="unbound-input-group">
-            <input id="inline-bind-email" class="input" type="text" placeholder="输入拼车 Google 邮箱，例如：ultra-team@gmail.com（多个用逗号分隔）" required />
-            <button id="inline-bind-submit" class="btn btn-primary" type="submit">立即绑定</button>
+        <form id="bind-self-form" class="unbound-hero-form">
+          <div class="bind-self-grid">
+            <div class="field" style="margin-bottom:0">
+              <label for="bind-self-email">我的 Google 邮箱（必填，成员唯一标识）</label>
+              <input id="bind-self-email" class="input" type="email" placeholder="例如：alice@gmail.com" autocomplete="email" required />
+            </div>
+            <div class="field" style="margin-bottom:0">
+              <label for="bind-self-name">显示昵称备注（选填，随时可改）</label>
+              <input id="bind-self-name" class="input" type="text" maxlength="32" placeholder="默认取邮箱前缀，如：老王 / Alice" autocomplete="off" />
+            </div>
+            <div class="bind-self-submit-wrap">
+              <button id="bind-self-submit" class="btn btn-primary btn-block" type="submit">绑定邮箱并进入</button>
+            </div>
           </div>
-          <label class="checkbox-row" style="margin-top:8px">
-            <input id="inline-bind-strict" type="checkbox" checked />
-            <span>开启严格模式（推荐：跳过未识别到归属账号的历史旧记录，仅统计明确命中该邮箱的调用）</span>
-          </label>
+          <div id="bind-self-error" class="error-text hidden"></div>
         </form>
 
-        <!-- 普通乘客 / 只读队友视角 -->
-        <div id="unbound-member-notice" class="unbound-member-notice hidden">
-          车主尚未绑定拼车 Google 邮箱，请提醒车主绑定后再正式记账。
+        <div id="bind-self-locked-notice" class="unbound-member-notice hidden">
+          车主已手动锁车，当前为只读查看模式，暂不接受新成员或新设备绑定。
         </div>
       </section>
 
-      <!-- 已绑定拼车 Google 邮箱后的顶部绿色状态徽章条 -->
-      <div id="account-filter-bar" class="account-filter-bar bound-ok hidden">
-        <div class="account-filter-left" id="account-filter-summary"></div>
-        <button id="btn-open-account-setting" class="btn btn-sm hidden" type="button">调整绑定</button>
+      <!-- 已绑定个人邮箱后的清爽身份与同步引导条（彻底移除 70 位 Token 复制弹窗） -->
+      <section id="member-identity-bar" class="account-filter-bar bound-ok hidden" aria-live="polite">
+        <div class="account-filter-left">
+          <span class="badge badge-ok"><span class="dot dot-ok"></span>我的身份</span>
+          <strong id="identity-member-name">-</strong>
+          <span id="identity-member-email" class="account-email-code">-</span>
+          <span id="identity-device-badge" class="badge badge-neutral">1 台设备</span>
+          <span class="identity-sync-tip">本机客户端填相同拼车码和你的邮箱即可同步（支持多台电脑自动合并）</span>
+        </div>
+        <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">
+          <button id="btn-edit-self-profile" class="btn btn-sm" type="button">修改昵称备注</button>
+        </div>
+      </section>
+
+      <!-- 站长视角顶部状态条 -->
+      <div id="owner-filter-bar" class="account-filter-bar hidden">
+        <div class="account-filter-left" id="owner-filter-summary"></div>
+        <button id="btn-owner-carpool-setting" class="btn btn-sm" type="button">车队设置</button>
       </div>
 
       <!-- 时间窗口与池子筛选 -->
@@ -239,6 +208,30 @@
     </main>
   </div>
 
+  <!-- 修改自己显示昵称备注弹窗 -->
+  <div id="profile-modal" class="modal-backdrop hidden">
+    <div class="modal">
+      <div class="modal-header">
+        <h3 class="modal-title">修改显示昵称备注</h3>
+        <button class="btn btn-sm" data-close-modal="profile-modal" type="button">关闭</button>
+      </div>
+      <form id="profile-form">
+        <div class="modal-body">
+          <div class="field">
+            <label for="profile-nickname-input">我的显示昵称备注</label>
+            <input id="profile-nickname-input" class="input" type="text" maxlength="32" placeholder="例如：老王 / Alice" autocomplete="off" required />
+            <div class="hint">昵称仅作页面展示备注，随时可修改，完全不影响你的邮箱身份、多设备合并与历史额度统计。</div>
+          </div>
+          <div id="profile-error" class="error-text hidden"></div>
+        </div>
+        <div class="modal-footer">
+          <button class="btn" data-close-modal="profile-modal" type="button">取消</button>
+          <button id="profile-submit" class="btn btn-primary" type="submit">保存昵称</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
   <!-- 撞限流校准弹窗 -->
   <div id="calibrate-modal" class="modal-backdrop hidden">
     <div class="modal">
@@ -294,14 +287,13 @@
       </div>
       <div class="modal-body">
         <div class="tabs" id="admin-tabs">
-          <button class="tab-btn active" data-tab="carpool" type="button">车队与拼车码</button>
-          <button class="tab-btn" data-tab="members" type="button">成员与设备 Token</button>
-          <button class="tab-btn" data-tab="account" type="button">拼车邮箱绑定</button>
+          <button class="tab-btn active" data-tab="carpool" type="button">车队与过滤设置</button>
+          <button class="tab-btn" data-tab="members" type="button">成员与设备</button>
           <button class="tab-btn" data-tab="pricing" type="button">模型单价表</button>
           <button class="tab-btn" data-tab="pools" type="button">20x 池子容量</button>
         </div>
 
-        <!-- 一次性凭据/拼车码展示区 -->
+        <!-- 一次性凭据/拼车码展示区（仅限管理员操作如建新车/重设拼车码/重置成员凭据） -->
         <div id="one-time-token-box" class="banner banner-info hidden" style="flex-direction:column;align-items:stretch;">
           <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
             <strong id="one-time-token-title">一次性凭据（仅展示一次，请立即保存）</strong>
@@ -310,7 +302,7 @@
           <div id="one-time-token-value" class="token-reveal-box"></div>
         </div>
 
-        <!-- Tab 1: 车队与拼车码（+ 站长建新车/多车切换） -->
+        <!-- Tab 1: 车队与过滤设置（+ 站长建新车/多车切换） -->
         <div id="tab-carpool">
           <div class="card" style="box-shadow:none;background:var(--surface-subtle);margin-bottom:14px;">
             <div class="card-header" style="margin-bottom:10px">
@@ -318,12 +310,26 @@
                 <h4 style="margin:0;font-size:15px" id="mgmt-carpool-name">当前车队</h4>
                 <div class="card-subtitle" id="mgmt-carpool-meta">拼车码尾号：AGY-****-XXXX</div>
               </div>
-              <span id="mgmt-carpool-lock-badge" class="badge badge-ok">未锁车</span>
+              <span id="mgmt-carpool-lock-badge" class="badge badge-ok">开放上车中</span>
             </div>
-            <div style="display:flex;gap:8px;flex-wrap:wrap;">
-              <button id="btn-toggle-lock" class="btn" type="button">手动锁车</button>
-              <button id="btn-rotate-code" class="btn btn-warn" type="button">重设拼车码（旧码立即失效）</button>
-            </div>
+
+            <form id="carpool-settings-form" style="margin-bottom:12px">
+              <div class="field">
+                <label for="setting-carpool-name">车队名称</label>
+                <input id="setting-carpool-name" class="input" type="text" maxlength="40" placeholder="如：默认拼车车队" required />
+              </div>
+              <div class="field" style="margin-bottom:12px">
+                <label class="checkbox-row">
+                  <input id="setting-strict-match" type="checkbox" checked />
+                  <span>严格过滤模式（默认开启：每个成员的采集器仅统计明确识别为本人绑定邮箱的调用，跳过未识别账号的早期孤儿记录）</span>
+                </label>
+              </div>
+              <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">
+                <button class="btn btn-primary" type="submit">保存车队设置</button>
+                <button id="btn-toggle-lock" class="btn" type="button">手动锁车</button>
+                <button id="btn-rotate-code" class="btn btn-warn" type="button">重设拼车码（旧码立即失效）</button>
+              </div>
+            </form>
           </div>
 
           <!-- 仅站长可见：创建新车队 + 全部车队列表 -->
@@ -336,7 +342,7 @@
               <div class="field" style="margin-bottom:0">
                 <label for="new-carpool-name">新车队名称</label>
                 <div class="input-row">
-                  <input id="new-carpool-name" class="input" type="text" maxlength="40" placeholder="如：二号车队 / 工作室车队" required />
+                  <input id="new-carpool-name" class="input" type="text" maxlength="40" placeholder="如：二号家庭组 / 工作室车队" required />
                   <button class="btn btn-primary" type="submit">创建并生成拼车码</button>
                 </div>
                 <div class="hint">不限人数自由拼车，按在车人数动态均摊；车主可按需手动锁车。</div>
@@ -350,7 +356,7 @@
                     <th>车队名称</th>
                     <th>拼车码尾号</th>
                     <th>在车人数</th>
-                    <th>邮箱绑定</th>
+                    <th>过滤模式</th>
                     <th>状态</th>
                     <th class="text-right">操作</th>
                   </tr>
@@ -361,14 +367,20 @@
           </div>
         </div>
 
-        <!-- Tab 2: 成员与设备 Token 管理 -->
+        <!-- Tab 2: 成员与设备管理 -->
         <div id="tab-members" class="hidden">
           <form id="add-member-form" class="card" style="box-shadow:none;background:var(--surface-subtle);margin-bottom:14px;">
-            <div class="form-grid-3">
+            <div class="form-grid-2" style="margin-bottom:10px">
               <div class="field" style="margin-bottom:0">
-                <label for="new-member-name">新增成员昵称</label>
-                <input id="new-member-name" class="input" type="text" maxlength="32" placeholder="如：老王 / Alice" required />
+                <label for="new-member-email">成员 Google 邮箱（必填）</label>
+                <input id="new-member-email" class="input" type="email" placeholder="例如：member@gmail.com" required />
               </div>
+              <div class="field" style="margin-bottom:0">
+                <label for="new-member-name">显示昵称备注（选填）</label>
+                <input id="new-member-name" class="input" type="text" maxlength="32" placeholder="留空默认取邮箱前缀" />
+              </div>
+            </div>
+            <div class="form-grid-2">
               <div class="field" style="margin-bottom:0">
                 <label for="new-member-weight">分摊权重（默认 1.0）</label>
                 <input id="new-member-weight" class="input" type="number" step="0.1" min="0.1" value="1.0" required />
@@ -377,10 +389,10 @@
                 <label for="new-member-role">角色</label>
                 <div class="input-row">
                   <select id="new-member-role" class="select">
-                    <option value="member">乘客</option>
+                    <option value="member">成员</option>
                     <option value="captain">车主</option>
                   </select>
-                  <button class="btn btn-primary" type="submit">新增</button>
+                  <button class="btn btn-primary" type="submit">新增成员</button>
                 </div>
               </div>
             </div>
@@ -389,10 +401,10 @@
             <table>
               <thead>
                 <tr>
-                  <th>成员</th>
+                  <th>成员（备注 / 邮箱）</th>
                   <th>角色</th>
                   <th>权重</th>
-                  <th>设备 Token 前缀</th>
+                  <th>已绑设备</th>
                   <th>状态</th>
                   <th class="text-right">操作</th>
                 </tr>
@@ -402,37 +414,7 @@
           </div>
         </div>
 
-        <!-- Tab 3: 拼车 Google 邮箱绑定 -->
-        <div id="tab-account" class="hidden">
-          <form id="account-settings-form" class="card" style="box-shadow:none;background:var(--surface-subtle);">
-            <div class="card-header" style="margin-bottom:10px">
-              <div>
-                <h4 style="margin:0;font-size:15px">拼车 Google 邮箱绑定</h4>
-                <div class="card-subtitle">仅统计指定拼车 Google 账号的调用，队友本机其他个人账号会自动跳过不上报</div>
-              </div>
-              <span id="setting-account-badge" class="badge badge-neutral">未配置</span>
-            </div>
-            <div class="field">
-              <label for="setting-bound-accounts">目标 Google 邮箱（支持逗号分隔多个，留空即不过滤）</label>
-              <input id="setting-bound-accounts" class="input" type="text" placeholder="例如：ultra@gmail.com 或 a@gmail.com,b@gmail.com" />
-            </div>
-            <div class="field">
-              <label class="checkbox-row">
-                <input id="setting-strict-match" type="checkbox" checked />
-                <span>严格模式（推荐：未识别到归属账号的历史孤儿记录不计入，避免混入个人号旧记录）</span>
-              </label>
-            </div>
-            <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;margin-top:12px;">
-              <button class="btn btn-primary" type="submit">保存账号绑定设置</button>
-              <span id="setting-account-updated" class="card-subtitle"></span>
-            </div>
-            <div class="banner banner-info" style="margin-top:14px;margin-bottom:0;">
-              <span>提示：保存后所有在线队友的采集器会在 15 秒内自动同步，仅统计该账号用量；非绑定账号会在队友本机直接过滤，绝不上传任何其他私人邮箱。</span>
-            </div>
-          </form>
-        </div>
-
-        <!-- Tab 4: 模型单价 -->
+        <!-- Tab 3: 模型单价 -->
         <div id="tab-pricing" class="hidden">
           <p class="card-subtitle" style="margin:0 0 12px">单位：USD / 1M tokens（优先精确匹配，其次最长前缀匹配）。修改后仅影响当前车队，历史统计立即按新价格重算。</p>
           <form id="upsert-pricing-form" class="card" style="box-shadow:none;background:var(--surface-subtle);margin-bottom:14px;">
@@ -488,7 +470,7 @@
           </div>
         </div>
 
-        <!-- Tab 5: 池子容量设置 -->
+        <!-- Tab 4: 池子容量设置 -->
         <div id="tab-pools" class="hidden">
           <p class="card-subtitle" style="margin:0 0 12px">可在此手动设定当前车队两个 20x 配额池的 5 小时短窗与 7 天周容量基准（等值美元），成员个人上限按在车权重自动动态折算。</p>
           <div class="form-grid-2">

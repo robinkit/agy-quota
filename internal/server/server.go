@@ -98,8 +98,10 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("POST /api/auth/logout", s.handleLogout)
 	s.mux.HandleFunc("GET /api/auth/me", s.handleMe)
 
-	// 看板与校准（严格按 carpool_id 隔离）
+	// 看板、网页绑定个人邮箱、成员备注与校准（严格按 carpool_id 隔离）
 	s.mux.HandleFunc("GET /api/dashboard", s.requireAuth(s.handleDashboard))
+	s.mux.HandleFunc("POST /api/carpool/bind-self", s.requireAuth(s.handleCarpoolBindSelf))
+	s.mux.HandleFunc("PUT /api/member/profile", s.requireWritableMember(s.handleMemberUpdateProfile))
 	s.mux.HandleFunc("POST /api/calibrations", s.requireWritableMember(s.handleCreateCalibration))
 	s.mux.HandleFunc("POST /api/rate-limits/{id}/adopt", s.requireWritableMember(s.handleAdoptRateLimit))
 

@@ -112,6 +112,58 @@ func NormalizeEmail(email string) string {
 	return strings.ToLower(strings.TrimSpace(email))
 }
 
+// IsValidEmail 校验邮箱格式是否合法（含单一 @、有效域名且无空白或危险字符）。
+func IsValidEmail(raw string) bool {
+	e := NormalizeEmail(raw)
+	if len(e) < 5 || len(e) > 254 {
+		return false
+	}
+	if strings.Count(e, "@") != 1 {
+		return false
+	}
+	at := strings.IndexByte(e, '@')
+	if at <= 0 || at >= len(e)-3 {
+		return false
+	}
+	local := e[:at]
+	domain := e[at+1:]
+	if strings.ContainsAny(e, " \t\r\n<>\"'\\") {
+		return false
+	}
+	if strings.HasPrefix(local, ".") || strings.HasSuffix(local, ".") {
+		return false
+	}
+	if !strings.Contains(domain, ".") || strings.HasPrefix(domain, ".") || strings.HasSuffix(domain, ".") || strings.HasPrefix(domain, "-") || strings.HasSuffix(domain, "-") {
+		return false
+	}
+	parts := strings.Split(domain, ".")
+	if len(parts) < 2 || len(parts[len(parts)-1]) < 2 {
+		return false
+	}
+	for _, p := range parts {
+		if p == "" {
+			return false
+		}
+	}
+	return true
+}
+
+// DefaultNicknameFromEmail 从邮箱提取 @ 前缀作为默认显示昵称（最多 32 个字符）。
+func DefaultNicknameFromEmail(raw string) string {
+	e := NormalizeEmail(raw)
+	if at := strings.IndexByte(e, '@'); at > 0 {
+		e = e[:at]
+	}
+	runes := []rune(strings.TrimSpace(e))
+	if len(runes) > 32 {
+		runes = runes[:32]
+	}
+	if len(runes) == 0 {
+		return "成员"
+	}
+	return string(runes)
+}
+
 // ParseBoundAccounts 将逗号/分号/换行分隔的绑定账号列表规范化为去重小写切片。
 func ParseBoundAccounts(raw string) []string {
 	parts := strings.FieldsFunc(raw, func(r rune) bool {

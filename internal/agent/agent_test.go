@@ -32,8 +32,9 @@ func TestAgentOneClickCarpoolJoinScanSyncAndPauseIsolation(t *testing.T) {
 	ts := httptest.NewServer(server.New(srvStore))
 	defer ts.Close()
 
-	// 准备模拟 AGY 目录与日志
-	brainRoot := filepath.Join(t.TempDir(), "brain")
+	// 准备模拟 AGY 目录与日志（模拟桌面端已登录 laowang@gmail.com）
+	baseDir := t.TempDir()
+	brainRoot := filepath.Join(baseDir, "brain")
 	logDir := filepath.Join(brainRoot, "conv-001", ".system_generated", "logs")
 	if err := os.MkdirAll(logDir, 0o755); err != nil {
 		t.Fatal(err)
@@ -42,6 +43,10 @@ func TestAgentOneClickCarpoolJoinScanSyncAndPauseIsolation(t *testing.T) {
 	nowISO := time.Now().UTC().Format(time.RFC3339)
 	line1 := `{"step_index":1,"type":"PLANNER_RESPONSE","created_at":"` + nowISO + `","model":"gemini-4-neon-high","input_tokens":10000,"cache_read_tokens":20000,"output_tokens":500}` + "\n"
 	if err := os.WriteFile(logFile, []byte(line1), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	appStorage := filepath.Join(baseDir, "app_storage.json")
+	if err := os.WriteFile(appStorage, []byte(`{"agy.onboarding.lastLoginUsername":"laowang@gmail.com"}`), 0o644); err != nil {
 		t.Fatal(err)
 	}
 
@@ -55,16 +60,18 @@ func TestAgentOneClickCarpoolJoinScanSyncAndPauseIsolation(t *testing.T) {
 	cfg := config.DefaultAgentConfig()
 
 	ag := New(cfg, agentStore, Options{
-		ConfigPath: cfgPath,
+		ConfigPath:     cfgPath,
+		AppStoragePath: appStorage,
 		DefaultRoots: []scanner.SourceRoot{
 			{Kind: "agy_desktop", Label: "测试桌面端", Path: brainRoot},
 		},
 	})
 
-	// 1. 通过本地 HTTP 接口 POST /api/local/join 一键拼车码上车
+	// 1. 通过本地 HTTP 接口 POST /api/local/join 一键拼车码 + 邮箱上车
 	joinBody, _ := json.Marshal(map[string]any{
 		"server_url":   ts.URL,
 		"carpool_code": boot.DefaultCarpoolCode,
+		"email":        "LaoWang@Gmail.com",
 		"name":         "老王",
 	})
 	rec := httptest.NewRecorder()
@@ -73,13 +80,13 @@ func TestAgentOneClickCarpoolJoinScanSyncAndPauseIsolation(t *testing.T) {
 		t.Fatalf("POST /api/local/join want 201, got %d body=%s", rec.Code, rec.Body.String())
 	}
 
-	// 2. 验证本地 config.json 存有 agy_dev_ 设备 Token，且绝不存拼车码明文！
+	// 2. 验证本地 config.json 存有 agy_dev_ 设备 Token 与 member_email，且绝不存拼车码明文！
 	cfgRaw, err := os.ReadFile(cfgPath)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(string(cfgRaw), "agy_dev_") {
-		t.Fatalf("expected agy_dev_ token persisted in config.json, got: %s", string(cfgRaw))
+	if !strings.Contains(string(cfgRaw), "agy_dev_") || !strings.Contains(string(cfgRaw), "laowang@gmail.com") {
+		t.Fatalf("expected agy_dev_ token and member_email persisted in config.json, got: %s", string(cfgRaw))
 	}
 	if strings.Contains(string(cfgRaw), boot.DefaultCarpoolCode) {
 		t.Fatalf("carpool code MUST NEVER be persisted in plaintext in local config.json!")
@@ -91,11 +98,21 @@ func TestAgentOneClickCarpoolJoinScanSyncAndPauseIsolation(t *testing.T) {
 		t.Fatalf("server want 1 usage event after join+sync, got %d err=%v", len(ev1), err)
 	}
 
-	// 4. 重复用同名上车应透传 409 Conflict
+	// 4. 同一邮箱再次上车（模拟第二台设备或网页上车后再用客户端上车）返回 200 并签发独立新设备 Token，原 Token 仍有效
+	firstToken := ag.cfg.Token
 	recDup := httptest.NewRecorder()
 	ag.ServeHTTP(recDup, httptest.NewRequest(http.MethodPost, "/api/local/join", bytes.NewReader(joinBody)))
-	if recDup.Code != http.StatusConflict {
-		t.Fatalf("duplicate join via agent want 409, got %d", recDup.Code)
+	if recDup.Code != http.StatusOK {
+		t.Fatalf("same-email multi-device join via agent want 200, got %d body=%s", recDup.Code, recDup.Body.String())
+	}
+	if ag.cfg.Token == "" || ag.cfg.Token == firstToken {
+		t.Fatalf("second device join should receive a distinct new device token")
+	}
+	if m1, err := srvStore.GetMemberByDeviceToken(firstToken); err != nil || m1 == nil || m1.Email != "laowang@gmail.com" {
+		t.Fatalf("first device token must remain valid after second device join: m=%+v err=%v", m1, err)
+	}
+	if m2, err := srvStore.GetMemberByDeviceToken(ag.cfg.Token); err != nil || m2 == nil || m2.Email != "laowang@gmail.com" {
+		t.Fatalf("second device token must be valid: m=%+v err=%v", m2, err)
 	}
 
 	// 5. 切换至暂停上报（个人号模式），追加新记录并扫描 -> 恢复上报后该记录绝不上传
@@ -211,11 +228,7 @@ func TestAgentAccountFilterSyncPrivacyAndReevaluation(t *testing.T) {
 	}
 	defer agentStore.Close()
 
-	// 先在服务端绑定车队拼车邮箱（严格模式）
-	if _, err := srvStore.SaveCarpoolAccountFilter(cpID, "team_ultra@example.com", true); err != nil {
-		t.Fatal(err)
-	}
-
+	// 家庭组模式无需配置车队全局邮箱：成员以自己邮箱 team_ultra@example.com 上车，采集器自动仅过滤该邮箱！
 	cfg := config.DefaultAgentConfig()
 	ag := New(cfg, agentStore, Options{
 		ConfigPath:     filepath.Join(t.TempDir(), "config.json"),
@@ -226,8 +239,8 @@ func TestAgentAccountFilterSyncPrivacyAndReevaluation(t *testing.T) {
 		},
 	})
 
-	// 通过拼车码一键上车 -> 自动拉取车队绑定邮箱规则 -> 仅上传 step 3（team_ultra）！
-	if _, _, err := ag.JoinCarpool(proxy.URL, boot.DefaultCarpoolCode, "测试队友"); err != nil {
+	// 通过拼车码 + 自己邮箱一键上车 -> 自动按本人邮箱过滤（默认严格模式）-> 仅上传 step 3（team_ultra）！
+	if _, _, err := ag.JoinCarpool(proxy.URL, boot.DefaultCarpoolCode, "team_ultra@example.com", "测试队友"); err != nil {
 		t.Fatalf("JoinCarpool failed: %v", err)
 	}
 
@@ -289,7 +302,7 @@ func TestAgentAccountFilterSyncPrivacyAndReevaluation(t *testing.T) {
 	}
 
 	// 车队切换为宽松模式（strict=false），再次 SyncOnce：孤儿 step 1 放行，但 secret_personal step 2 仍被拦截！
-	if _, err := srvStore.SaveCarpoolAccountFilter(cpID, "team_ultra@example.com", false); err != nil {
+	if _, err := srvStore.SaveCarpoolStrictMatch(cpID, false); err != nil {
 		t.Fatal(err)
 	}
 	if err := ag.SyncOnce(); err != nil {

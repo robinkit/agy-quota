@@ -20,20 +20,34 @@ type ingestRequest struct {
 	Paused               bool                      `json:"paused,omitempty"`
 }
 
+// resolveMemberFilterAccounts 纯家庭组模式：每个成员的采集器自动以自己的 member.Email 作为本地 AGY 过滤白名单。
+func resolveMemberFilterAccounts(member *storage.Member) []string {
+	if member != nil {
+		if email := scanner.NormalizeEmail(member.Email); email != "" {
+			return []string{email}
+		}
+	}
+	return []string{}
+}
+
 func (s *Server) handleAgentConfig(w http.ResponseWriter, r *http.Request, member *storage.Member, cp *storage.Carpool) {
 	settings, err := s.store.GetCarpoolAccountFilter(cp.ID)
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, "读取车队账号绑定配置失败")
+		writeError(w, http.StatusInternalServerError, "读取车队配置失败")
 		return
 	}
+	effectiveAccounts := resolveMemberFilterAccounts(member)
+	effectiveRaw := scanner.FormatBoundAccounts(effectiveAccounts)
+
 	writeJSON(w, http.StatusOK, map[string]any{
 		"carpool_id":                cp.ID,
 		"carpool_name":              cp.Name,
 		"member_name":               member.Name,
+		"member_email":              member.Email,
 		"member_role":               member.Role,
-		"bound_accounts":            settings.BoundAccounts,
-		"bound_accounts_raw":        settings.BoundAccountsRaw,
-		"bound_accounts_configured": len(settings.BoundAccounts) > 0,
+		"bound_accounts":            effectiveAccounts,
+		"bound_accounts_raw":        effectiveRaw,
+		"bound_accounts_configured": len(effectiveAccounts) > 0,
 		"strict_account_match":      settings.StrictAccountMatch,
 		"updated_at":                settings.UpdatedAt,
 	})
@@ -51,11 +65,14 @@ func (s *Server) handleIngest(w http.ResponseWriter, r *http.Request, member *st
 	}
 
 	accSettings, _ := s.store.GetCarpoolAccountFilter(cp.ID)
+	effectiveAccounts := resolveMemberFilterAccounts(member)
+	effectiveRaw := scanner.FormatBoundAccounts(effectiveAccounts)
+
 	matchStatus := ""
 	switch {
 	case req.Paused:
 		matchStatus = "paused"
-	case len(accSettings.BoundAccounts) == 0:
+	case len(effectiveAccounts) == 0:
 		matchStatus = "unfiltered"
 	case req.DetectedAccountMatch != nil && *req.DetectedAccountMatch:
 		matchStatus = "matched"
@@ -92,12 +109,14 @@ func (s *Server) handleIngest(w http.ResponseWriter, r *http.Request, member *st
 		"ok":                   true,
 		"carpool_name":         cp.Name,
 		"member_name":          member.Name,
+		"member_email":         member.Email,
 		"usage_inserted":       usageInserted,
 		"rate_limits_inserted": rlInserted,
 		"agent_config": map[string]any{
-			"bound_accounts":            accSettings.BoundAccounts,
-			"bound_accounts_raw":        accSettings.BoundAccountsRaw,
-			"bound_accounts_configured": len(accSettings.BoundAccounts) > 0,
+			"member_email":              member.Email,
+			"bound_accounts":            effectiveAccounts,
+			"bound_accounts_raw":        effectiveRaw,
+			"bound_accounts_configured": len(effectiveAccounts) > 0,
 			"strict_account_match":      accSettings.StrictAccountMatch,
 			"updated_at":                accSettings.UpdatedAt,
 		},

@@ -1,26 +1,27 @@
 # agy-quota
 
-开源、零侵入、单二进制的 **Antigravity (AGY) 拼车额度透明监控与限流校准工具**（MIT 协议）。
+开源、零侵入、单二进制的 **Antigravity (AGY) Google 家庭组拼车额度透明监控与限流校准工具**（MIT 协议）。
 
-专为「**1 个 Google One Ultra 20x 账号由多人熟人自由拼车，按在车人数动态均摊额度**」的场景打造：输入高熵拼车码一键上车、不限人数自由加入、进主页一步绑定拼车 Google 邮箱、多车完全隔离、双池进度条与真实限流容量标定。
+专为「**Google One Ultra 20x 家庭组多人各自用自己的 Google 邮箱共享同一配额池，按在车人数动态均摊额度**」的场景打造：输入高熵拼车码进入车队主页、绑定自己的 Google 邮箱即可认领身份与多设备自动合并统计、本机采集器自动仅统计该邮箱用量、双池进度条与真实限流容量标定。
 
 ---
 
-## v0.3.1 核心特性
+## v0.4.0 核心特性
 
-- **拼车码一键上车（不限人数自由拼车，多车完全隔离）**：
-  - 首次启动自动生成高熵站长口令 `AGY_QUOTA_OWNER_KEY`（`agy_own_...`）与默认拼车车队的高熵拼车码（`AGY-XXXX-XXXX-XXXX`，60 bit 熵、剔除 `0/O/1/I` 防输错），**仅打印一次、数据库仅存 SHA-256 哈希**。
-  - 网站打开即「输入拼车码上车」：首次上车填昵称即可加入车队（首位自动成为车主 `captain`）并获发独立设备 Token（`agy_dev_...`）；**几人车均可自由上车**（2 人各 50%、4 人各 25%、5 人各 20% 按在车权重实时动态均摊），不再自动满员锁车；车主/站长可随时手动锁车作为安全兜底；老队友换手机/电脑可直接「以队友身份只读进入看板」，不占新名额。
-  - **仅站长（Owner）可创建新车队**，不同车队的成员、用量、限流、单价与池容量按 `carpool_id` 严格隔离；服务端 `v0.3.1` 与已发布的 `v0.3.0` 客户端完全兼容。
-- **进主页醒目引导绑定拼车 Google 邮箱**：
-  - 车队未绑定 `bound_accounts` 时，进入主页顶部即展示不可忽略的醒目引导横幅，车主/站长可直接内嵌输入拼车 Google 邮箱并开启严格模式一键保存；保存后所有在线队友的采集器 15 秒内自动同步，仅统计绑定账号并自动跳过本机其他个人账号。
+- **纯家庭组极简模型：「拼车码 + 个人 Google 邮箱」一身两用，告别手动复制 Token**：
+  - **拼车码**（`AGY-XXXX-XXXX-XXXX`，60 bit 熵、剔除 `0/O/1/I` 防输错）：把同一个 Google 家庭组的所有成员聚在同一个车队看板里（不限人数、按在车权重实时动态均摊，保留站长/车主手动锁车安全防线）；首次启动自动生成高熵站长口令 `AGY_QUOTA_OWNER_KEY` 与默认车队拼车码，**仅打印一次、数据库仅存 SHA-256 哈希**。
+  - **成员自己的 Google 邮箱**（`members.email`，同车队唯一）：
+    1. **唯一身份 + 原生多设备合并**：同一个人在公司 Win、家里 Mac、Linux 服务器只需填「同一个拼车码 + 自己的 Google 邮箱」，服务端通过 `member_tokens` 为每台设备静默签发独立设备凭据（**绝不踢掉已有设备，也无需用户手动复制任何 `agy_dev_...` Token**），多台电脑用量自动合并到同一名下并天然幂等去重。
+    2. **本机自动只统计这个邮箱**：本机采集器自动以自己的绑定邮箱作为过滤白名单（默认开启严格过滤模式），切到其他个人号/免费号自动跳过不上报，绝不泄露其他账号邮箱。
+  - **昵称改为网页可选备注**：未填时默认取邮箱 `@` 前缀，成员在网页看板上随时可点「修改昵称备注」，修改备注完全不影响邮箱身份、多设备归属与历史额度统计。
+  - **无损兼容迁移**：启动自动迁移 `members.email` 与 `member_tokens` 表，向下兼容既有单设备 `members.device_token_hash` 存量数据；管理后台禁用/移出成员或吊销设备时，同步清空该成员名下全部设备 Token 并轮换主凭据，确保所有设备立刻失效。
 - **单二进制，两种模式，零侵入隐私脱敏**：
   - 同一份 Go 可执行文件（零 CGO、纯 Go SQLite、`embed.FS` 内嵌前端），既可运行团队中心服务端（`agy-quota serve`），也可运行本机采集器（`agy-quota agent`）。
-  - **仅读取并上传脱敏后的计费元数据**（会话哈希 16 位 hex、步骤序号、时间戳、模型 ID、Token 数与脱敏限流类型），绝不读取对话正文、思维链、代码路径或非拼车私人邮箱。
+  - **仅读取并上传脱敏后的计费元数据**（会话哈希 16 位 hex、步骤序号、时间戳、模型 ID、Token 数与脱敏限流类型），绝不读取对话正文、思维链、代码路径或非目标账号邮箱。
 - **全面安全防入侵加固**：
-  - **零明文落库 + 恒定时间比对**：拼车码、站长口令、设备 Token 与会话 Cookie 均使用 `crypto/rand` 生成，数据库仅存 SHA-256 哈希并以 `crypto/subtle.ConstantTimeCompare` 校验；本地采集器仅存独立 `agy_dev_...` 设备 Token，绝不落盘拼车码明文。
-  - **可信代理感知的真实 IP 限流**：通过 `AGY_QUOTA_TRUST_PROXY`（默认 `127.0.0.1,::1`）防御伪造 `X-Forwarded-For` / `X-Real-IP` / `CF-Connecting-IP`；试拼车码/登录 15 分钟内失败 5 次自动封禁该 IP 15 分钟（`429` + `Retry-After`），并叠加全局突发限流与内存定期清理。
-  - **严格安全头 + CSRF + 权限隔离 + 防 DoS**：全站启用无内联脚本的严格 `Content-Security-Policy`、`X-Frame-Options: DENY`、`X-Content-Type-Options: nosniff`、`Referrer-Policy: no-referrer`、`Permissions-Policy`；Session Cookie 强制 `HttpOnly` + `SameSite=Strict` + HTTPS 自动 `Secure`；所有 Cookie 写请求校验同源 `Origin/Referer` 与 `X-Requested-With: agy-quota`；HTTP 请求体限流（普通 JSON ≤ 64 KiB、上报 ≤ 1 MiB 且单批 ≤ 500 条）与完整服务端超时；SQLite 文件权限 `0600`。
+  - **零明文落库 + 恒定时间比对**：拼车码、站长口令、设备凭据与会话 Cookie 均使用 `crypto/rand` 生成，数据库仅存 SHA-256 哈希并以 `crypto/subtle.ConstantTimeCompare` 校验；本地采集器仅保存独立设备 Token，绝不落盘拼车码明文。
+  - **可信代理感知的真实 IP 限流**：通过 `AGY_QUOTA_TRUST_PROXY`（默认 `127.0.0.1,::1`）防御伪造 `X-Forwarded-For` / `X-Real-IP` / `CF-Connecting-IP`；试拼车码/登录 15 分钟内失败 5 次自动封禁该 IP 15 分钟（`429` + `Retry-After`）。
+  - **严格安全头 + CSRF + 多车严格隔离 + 防 DoS**：全站启用无内联脚本的严格 `Content-Security-Policy`（`script-src 'self'`）、`X-Frame-Options: DENY`、`X-Content-Type-Options: nosniff`、`Referrer-Policy: no-referrer`、`Permissions-Policy`；Session Cookie 强制 `HttpOnly` + `SameSite=Strict` + HTTPS 自动 `Secure`；所有 Cookie 写请求校验同源 `Origin/Referer` 与 `X-Requested-With: agy-quota`；HTTP 请求体限流（普通 JSON ≤ 64 KiB、上报 ≤ 1 MiB 且单批 ≤ 500 条）；**仅站长口令可创建新车队**，不同车队按 `carpool_id` 严格隔离；SQLite 文件权限 `0600`。
 - **双池分离 + 动态改价重算 + 撞限流 20x 校准**：
   - 自动区分 **Gemini 池** 与 **Claude & GPT 池**，支持 **5 小时**、**7 天滚动**、**今日（东八区）**、**近 30 天** 视图与 **动态均摊基准线**；支持自动 429 采集与一键撞限流校准。
 
@@ -42,12 +43,12 @@ chmod +x ./agy-quota-darwin-arm64 && xattr -d com.apple.quarantine ./agy-quota-d
 
 ```powershell
 # Windows PowerShell（打包 5 平台到 dist/）
-.\scripts\build-release.ps1 -Version 0.3.1
+.\scripts\build-release.ps1 -Version 0.4.0
 ```
 
 ```bash
 # macOS / Linux
-VERSION=0.3.1 ./scripts/build-release.sh
+VERSION=0.4.0 ./scripts/build-release.sh
 ```
 
 ### 2. 启动团队服务端（1 台 VPS 或内网机）
@@ -57,19 +58,23 @@ VERSION=0.3.1 ./scripts/build-release.sh
 ```
 
 - 首次启动会自动初始化 **站长口令 `AGY_QUOTA_OWNER_KEY`** 与 **默认车队拼车码 `AGY-XXXX-XXXX-XXXX`**，并仅在日志中打印一次。
-- 将拼车码发给同车队友（不限人数）：
-  1. 首位在网页端输入拼车码并填写昵称上车的队友自动成为 **车主（`captain`）**，进入主页后在顶部醒目横幅一步绑定车队共用的 Google One Ultra 邮箱即可开始记账。
-  2. 站长随时可点首屏底部「站长入口」用站长口令登录，创建多辆独立车队、切换查看、手动锁车、重设拼车码或重置队友设备 Token。
+- 将拼车码发给 Google 家庭组成员（不限人数）：
+  1. 打开网站首屏输入拼车码进入车队主页，在页面顶部输入**自己的家庭组 Google 邮箱**（及可选显示昵称备注）即可一键绑定身份（首位绑定的成员自动成为车主 `captain`；老成员输入同一个邮箱自动回到自己视角，不会重复建人）。
+  2. 进入后可在顶部或自己的成员卡片随时点击 **「修改昵称备注」**，不影响邮箱身份与历史额度。
+  3. 站长随时可点首屏底部「站长入口」用站长口令登录，创建多辆独立车队、切换查看、调整严格过滤模式、手动锁车、重设拼车码或吊销成员全部设备凭据。
 
-### 3. 启动成员本机采集器（拼车码一键上车）
+### 3. 启动成员本机采集器（拼车码 + 邮箱一键上车）
 
 ```bash
 ./agy-quota agent
 ```
 
 - 打开本机看板 `http://127.0.0.1:17890`。
-- 在右侧 **「拼车码一键上车」** 填写服务端地址、拼车码与自己的昵称，点击 **「一键上车」** 即可自动占座并获取专属 `agy_dev_...` 设备 Token 持久化保存到 `~/.agy-quota/config.json`（本地不存拼车码明文，自动同步车队绑定的拼车 Google 邮箱）。
-- 换电脑或车主重置 Token 后，可在折叠的「高级」入口直接粘贴新的 `agy_dev_...` 设备 Token。
+- 在右侧 **「拼车码一键上车」** 填写 **服务端地址 + 拼车码 + 我的 Google 邮箱**（外加可选备注昵称），点击 **「一键上车」**：
+  - 采集器会自动获取独立设备凭据持久化至 `~/.agy-quota/config.json`（本地不存拼车码明文）；
+  - 自动仅统计本机 AGY 登录为该邮箱的调用，切到其他个人号自动跳过不上报；
+  - 在公司、家里等多台电脑填相同的拼车码和邮箱，用量会自动合并到同一名下且互不踢下线。
+- 纯本地离线模式或紧急手动填入设备凭据，可展开折叠的「高级：手动输入设备 Token / 扫描目录与本地覆盖」。
 
 ---
 

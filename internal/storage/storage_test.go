@@ -93,28 +93,77 @@ func TestServerStoreBootstrapZeroPlaintextAndMultiCarpoolIsolation(t *testing.T)
 		t.Fatalf("VerifyOwnerKey must reject invalid owner key")
 	}
 
-	// 不限人数拼车上车测试 + 同名防抢占 + 兼容旧库 max_seats=4 仍可 5 人、6 人顺利上车 + 手动锁车拦截
+	// 不限人数拼车上车测试 + (carpool_id, email) 唯一标识与同邮箱多设备无损认领 + 改昵称备注 + 兼容旧库
 	cpA := boot.DefaultCarpool
-	m1, tok1, err := store.JoinCarpool(cpA.ID, "老王")
-	if err != nil || m1.Role != RoleCaptain || !strings.HasPrefix(tok1, "agy_dev_") {
-		t.Fatalf("first join should be captain with agy_dev_ token: m=%+v tok=%q err=%v", m1, tok1, err)
+	m1, tok1, created1, err := store.JoinCarpoolByEmail(cpA.ID, "Wang@Gmail.com", "老王", "web")
+	if err != nil || !created1 || m1.Role != RoleCaptain || m1.Email != "wang@gmail.com" || m1.Name != "老王" || !strings.HasPrefix(tok1, "agy_dev_") {
+		t.Fatalf("first join should create captain with normalized email: m=%+v created=%v tok=%q err=%v", m1, created1, tok1, err)
 	}
-	// 同名（含大小写与空白变体）必须返回 ErrNicknameTaken，绝不覆盖原 Token
-	if _, _, err := store.JoinCarpool(cpA.ID, " 老王 "); !errors.Is(err, ErrNicknameTaken) {
-		t.Fatalf("duplicate nickname want ErrNicknameTaken, got %v", err)
+	// 同邮箱（含大小写与空白变体）复用已有成员并追加签发独立多设备 Token，绝不覆盖原 Token
+	m1Device2, tok2, created2, err := store.JoinCarpoolByEmail(cpA.ID, "  wang@gmail.com ", "", "agent")
+	if err != nil || created2 || m1Device2.ID != m1.ID || m1Device2.Name != "老王" || tok2 == tok1 || !strings.HasPrefix(tok2, "agy_dev_") {
+		t.Fatalf("same-email multi-device join should reuse member and issue distinct token: m=%+v created=%v err=%v", m1Device2, created2, err)
 	}
 	if checkM1, _ := store.GetMemberByDeviceToken(tok1); checkM1 == nil || checkM1.ID != m1.ID {
-		t.Fatalf("original device token must remain valid after duplicate join attempt")
+		t.Fatalf("original device token must remain valid after second device join")
+	}
+	if checkM2, _ := store.FindMemberByToken(tok2); checkM2 == nil || checkM2.ID != m1.ID || checkM2.DeviceCount != 2 {
+		t.Fatalf("second device token must authenticate same member with device_count=2, got %+v", checkM2)
+	}
+	// 验证 member_tokens 表记录了 2 条凭据且 last_used_at 已更新
+	m1Tokens, err := store.ListMemberTokens(cpA.ID, m1.ID)
+	if err != nil || len(m1Tokens) != 2 || m1Tokens[0].LastUsedAt == "" || m1Tokens[1].LastUsedAt == "" {
+		t.Fatalf("expected 2 member_tokens with updated last_used_at, got %+v err=%v", m1Tokens, err)
+	}
+	// 修改昵称备注完全不影响邮箱身份与多设备凭据
+	renamedM1, err := store.UpdateMemberNickname(cpA.ID, m1.ID, "王老板")
+	if err != nil || renamedM1.Name != "王老板" || renamedM1.Email != "wang@gmail.com" {
+		t.Fatalf("UpdateMemberNickname failed: m=%+v err=%v", renamedM1, err)
+	}
+	// 无效邮箱格式拒绝
+	if _, _, _, err := store.JoinCarpoolByEmail(cpA.ID, "not-an-email", "测试", "web"); !errors.Is(err, ErrInvalidEmail) {
+		t.Fatalf("invalid email want ErrInvalidEmail, got %v", err)
 	}
 
-	// 模拟旧数据库遗留 max_seats=4 的车队，验证 5 人、6 人依旧可以无缝上车不触发满员自动锁车
+	// 兼容旧数据库直存 members.device_token_hash（email='' 且无 member_tokens 记录，模拟存量升级前老成员）
+	legacyPlain, legacyHash, legacyPrefix, err := GenerateSecretToken("agy_dev_")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.db.Exec(`
+		INSERT INTO members(carpool_id, email, name, role, share_weight, device_token_hash, device_token_prefix, enabled, created_at)
+		VALUES(?, '', '老成员', 'member', 1.0, ?, ?, 1, ?)
+	`, cpA.ID, legacyHash, legacyPrefix, time.Now().UTC().Format(time.RFC3339)); err != nil {
+		t.Fatalf("insert legacy member failed: %v", err)
+	}
+	legacyMember, err := store.GetMemberByDeviceToken(legacyPlain)
+	if err != nil || legacyMember == nil || legacyMember.Name != "老成员" {
+		t.Fatalf("legacy members.device_token_hash lookup failed: m=%+v err=%v", legacyMember, err)
+	}
+	// 管理后台为存量老成员补填邮箱后，新电脑用拼车码+邮箱认领 -> 复用同一成员，新旧两台设备 Token 同时有效
+	legacyMember, err = store.UpdateMemberInCarpool(cpA.ID, legacyMember.ID, "legacy@example.com", "老成员", 1.0, true, RoleMember)
+	if err != nil || legacyMember.Email != "legacy@example.com" {
+		t.Fatalf("backfill legacy member email failed: m=%+v err=%v", legacyMember, err)
+	}
+	legacyDev2, legacyTok2, createdLegacy, err := store.JoinCarpoolByEmail(cpA.ID, "Legacy@Example.com", "", "agent")
+	if err != nil || createdLegacy || legacyDev2.ID != legacyMember.ID {
+		t.Fatalf("legacy second device claim failed: m=%+v created=%v err=%v", legacyDev2, createdLegacy, err)
+	}
+	if checkLegacy, _ := store.GetMemberByDeviceToken(legacyPlain); checkLegacy == nil || checkLegacy.ID != legacyMember.ID {
+		t.Fatalf("legacy token must remain valid after binding second device")
+	}
+	if checkNew, _ := store.GetMemberByDeviceToken(legacyTok2); checkNew == nil || checkNew.ID != legacyMember.ID {
+		t.Fatalf("new device token must be valid")
+	}
+
+	// 模拟旧数据库遗留 max_seats=4 的车队，验证 5 人、6 人依旧可以无缝上车不触发满员自动锁车；未填昵称自动取邮箱 @ 前缀
 	if _, err := store.db.Exec(`UPDATE carpools SET max_seats=4 WHERE id=?`, cpA.ID); err != nil {
 		t.Fatalf("simulate legacy max_seats=4 failed: %v", err)
 	}
-	for _, name := range []string{"Alice", "Bob", "Charlie", "David", "Eve"} {
-		m, tok, jErr := store.JoinCarpool(cpA.ID, name)
-		if jErr != nil || m.Role != RoleMember || !strings.HasPrefix(tok, "agy_dev_") {
-			t.Fatalf("join %s failed (unlimited seats expected): m=%+v err=%v", name, m, jErr)
+	for _, em := range []string{"alice@gmail.com", "bob@gmail.com", "charlie@gmail.com", "david@gmail.com"} {
+		m, tok, jErr := store.JoinCarpool(cpA.ID, em)
+		if jErr != nil || m.Role != RoleMember || m.Email != em || m.Name != strings.Split(em, "@")[0] || !strings.HasPrefix(tok, "agy_dev_") {
+			t.Fatalf("join %s failed (unlimited seats expected): m=%+v err=%v", em, m, jErr)
 		}
 	}
 	refreshedA, err := store.GetCarpoolByID(cpA.ID)
@@ -122,22 +171,51 @@ func TestServerStoreBootstrapZeroPlaintextAndMultiCarpoolIsolation(t *testing.T)
 		t.Fatalf("legacy max_seats=4 carpool with 6 members should remain unlimited and unlocked: %+v err=%v", refreshedA, err)
 	}
 
-	// 仅当车主/站长显式手动锁车（locked=true）后，才拒绝第 7 人加入
+	// 仅当车主/站长显式手动锁车（locked=true）后，拒绝新邮箱与同邮箱新设备绑定
 	if _, err := store.SetCarpoolLocked(cpA.ID, true); err != nil {
 		t.Fatalf("SetCarpoolLocked(true) failed: %v", err)
 	}
-	if _, _, err := store.JoinCarpool(cpA.ID, "Frank"); !errors.Is(err, ErrCarpoolLockedOrFull) {
-		t.Fatalf("join while manually locked want ErrCarpoolLockedOrFull, got %v", err)
+	if _, _, err := store.JoinCarpool(cpA.ID, "frank@gmail.com"); !errors.Is(err, ErrCarpoolLockedOrFull) {
+		t.Fatalf("new email join while manually locked want ErrCarpoolLockedOrFull, got %v", err)
+	}
+	if _, _, err := store.JoinCarpool(cpA.ID, "wang@gmail.com"); !errors.Is(err, ErrCarpoolLockedOrFull) {
+		t.Fatalf("existing email join while manually locked want ErrCarpoolLockedOrFull, got %v", err)
 	}
 	// 手动解锁后第 7 人可重新顺利加入，且管理员后台新增第 8 人也不受人数上限阻拦
 	if _, err := store.SetCarpoolLocked(cpA.ID, false); err != nil {
 		t.Fatalf("SetCarpoolLocked(false) failed: %v", err)
 	}
-	if _, _, err := store.JoinCarpool(cpA.ID, "Frank"); err != nil {
+	if _, _, err := store.JoinCarpool(cpA.ID, "frank@gmail.com"); err != nil {
 		t.Fatalf("join after manual unlock failed: %v", err)
 	}
-	if _, _, err := store.CreateMemberInCarpool(cpA.ID, "Grace", RoleMember, 1.0); err != nil {
-		t.Fatalf("CreateMemberInCarpool beyond legacy max_seats=4 failed: %v", err)
+	if _, _, err := store.CreateMemberInCarpoolWithEmail(cpA.ID, "grace@gmail.com", "Grace", RoleMember, 1.0); err != nil {
+		t.Fatalf("CreateMemberInCarpoolWithEmail beyond legacy max_seats=4 failed: %v", err)
+	}
+
+	// 重置成员设备凭据 -> 原有全部设备 Token（含 legacy + member_tokens）立刻失效，仅新 Token 有效
+	_, resetJPPlain, err := store.ResetMemberDeviceTokenInCarpool(cpA.ID, legacyMember.ID)
+	if err != nil {
+		t.Fatalf("ResetMemberDeviceTokenInCarpool failed: %v", err)
+	}
+	if mCheck, _ := store.GetMemberByDeviceToken(legacyPlain); mCheck != nil {
+		t.Fatalf("legacy token must be invalidated after reset")
+	}
+	if mCheck, _ := store.GetMemberByDeviceToken(legacyTok2); mCheck != nil {
+		t.Fatalf("member_tokens entry must be invalidated after reset")
+	}
+	if mCheck, _ := store.GetMemberByDeviceToken(resetJPPlain); mCheck == nil || mCheck.ID != legacyMember.ID {
+		t.Fatalf("new reset token must be valid")
+	}
+
+	// 禁用成员 -> 清空 member_tokens 且轮换 members.device_token_hash，同时拒绝同邮箱重新认领（ErrMemberDisabled）
+	if _, err := store.UpdateMemberInCarpool(cpA.ID, legacyMember.ID, legacyMember.Email, legacyMember.Name, legacyMember.ShareWeight, false, legacyMember.Role); err != nil {
+		t.Fatalf("disable member failed: %v", err)
+	}
+	if mCheck, _ := store.GetMemberByDeviceToken(resetJPPlain); mCheck != nil {
+		t.Fatalf("disabled member token must be invalidated")
+	}
+	if _, _, err := store.JoinCarpool(cpA.ID, "legacy@example.com"); !errors.Is(err, ErrMemberDisabled) {
+		t.Fatalf("disabled member reclaim want ErrMemberDisabled, got %v", err)
 	}
 
 	// 确认 SQLite 数据库文件中绝不存在任何明文凭据（站长口令、拼车码、设备 Token）。
@@ -146,7 +224,7 @@ func TestServerStoreBootstrapZeroPlaintextAndMultiCarpoolIsolation(t *testing.T)
 		t.Fatal(err)
 	}
 	rawStr := string(rawDB)
-	for _, secret := range []string{boot.GeneratedOwnerKey, boot.DefaultCarpoolCode, tok1} {
+	for _, secret := range []string{boot.GeneratedOwnerKey, boot.DefaultCarpoolCode, tok1, tok2, legacyPlain, legacyTok2, resetJPPlain} {
 		if strings.Contains(rawStr, secret) {
 			t.Fatalf("plaintext secret %q must NEVER be stored in SQLite!", secret)
 		}
@@ -157,7 +235,7 @@ func TestServerStoreBootstrapZeroPlaintextAndMultiCarpoolIsolation(t *testing.T)
 	if err != nil || cpB == nil || codeB == "" || cpB.MaxSeats != 0 {
 		t.Fatalf("CreateCarpool B failed: cp=%+v err=%v", cpB, err)
 	}
-	mB1, _, err := store.JoinCarpool(cpB.ID, "老王") // 车队 B 可重名，互不冲突
+	mB1, _, err := store.JoinCarpool(cpB.ID, "wang@gmail.com") // 同邮箱可加入不同车队，互不冲突
 	if err != nil || mB1.Role != RoleCaptain {
 		t.Fatalf("carpool B join failed: %+v err=%v", mB1, err)
 	}
@@ -250,16 +328,16 @@ func TestCarpoolAccountSettingsAndAgentReevaluation(t *testing.T) {
 	cpID := boot.DefaultCarpool.ID
 
 	def, err := srvStore.GetCarpoolAccountFilter(cpID)
-	if err != nil || len(def.BoundAccounts) != 0 || !def.StrictAccountMatch {
+	if err != nil || !def.StrictAccountMatch {
 		t.Fatalf("unexpected default settings: %+v err=%v", def, err)
 	}
 
-	saved, err := srvStore.SaveCarpoolAccountFilter(cpID, " Ultra@Gmail.com, admin@example.com ", true)
-	if err != nil || len(saved.BoundAccounts) != 2 || saved.BoundAccountsRaw != "ultra@gmail.com,admin@example.com" {
-		t.Fatalf("unexpected saved settings: %+v err=%v", saved, err)
+	saved, err := srvStore.SaveCarpoolStrictMatch(cpID, false)
+	if err != nil || saved.StrictAccountMatch {
+		t.Fatalf("unexpected saved strict settings: %+v err=%v", saved, err)
 	}
 
-	m, _, err := srvStore.JoinCarpool(cpID, "车主")
+	m, _, err := srvStore.JoinCarpool(cpID, "owner@gmail.com")
 	if err != nil {
 		t.Fatal(err)
 	}
