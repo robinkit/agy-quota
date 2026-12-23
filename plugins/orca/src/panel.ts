@@ -516,14 +516,15 @@ function renderDashboardArea(snap: WorkerStatusSnapshot): string {
         ? formatUsd(p.implied_pool_usd)
         : hasOfficial
           ? '待≥1%'
-          : '待同步'
+          : '待校准'
     const topRight = hasOfficial
       ? `剩余 ${formatPercent(remPct)}`
       : formatPercent(p.usage_pct_of_cap)
+    const sourceTag = p.quota_source === 'manual_official' ? '手填' : 'CLI'
     const subLine = hasOfficial
       ? resetShort
-        ? `已用 ${formatPercent(usedPct)} · 重置 ${resetShort}`
-        : `已用 ${formatPercent(usedPct)} · 满额待启`
+        ? `已用 ${formatPercent(usedPct)} · 重置 ${resetShort} · ${sourceTag}`
+        : `已用 ${formatPercent(usedPct)} · ${sourceTag}校准`
       : `已报 ${formatUsd(p.cost_usd)} · 静态参考`
 
     return `
@@ -555,6 +556,10 @@ function renderDashboardArea(snap: WorkerStatusSnapshot): string {
   const teamTone = resolveProgressTone(overviewPct)
   const teamBarWidth = clampProgressPct(overviewPct)
   const anyOfficial = Boolean(geminiPool?.official_available || claudePool?.official_available)
+  const anyManualOnly =
+    anyOfficial &&
+    geminiPool?.quota_source !== 'official_agy_usage' &&
+    claudePool?.quota_source !== 'official_agy_usage'
 
   return `
     ${filtersHtml}
@@ -564,7 +569,7 @@ function renderDashboardArea(snap: WorkerStatusSnapshot): string {
       <div class="aq-overview-top">
         <span class="aq-overview-title">${esc(pool === 'all' ? '全队已上报消耗（双池独立计额）' : (team.cap_label || '20x 池子概览'))}</span>
         <span class="aq-pct-badge tone-${singleOfficial ? teamTone : anyOfficial ? 'ok' : teamTone}">
-          ${esc(singleOfficial ? `剩余 ${formatPercent(Number(singlePool?.official_remaining_pct ?? 100))}` : anyOfficial ? '官方同步' : formatPercent(team.usage_pct_of_cap))}
+          ${esc(singleOfficial ? `剩余 ${formatPercent(Number(singlePool?.official_remaining_pct ?? 100))}` : anyOfficial ? (anyManualOnly ? '手填校准' : '官方校准') : formatPercent(team.usage_pct_of_cap))}
         </span>
       </div>
       <div class="aq-cost-row">
@@ -577,7 +582,9 @@ function renderDashboardArea(snap: WorkerStatusSnapshot): string {
             singleOfficial && singlePool?.implied_pool_usd
               ? `计算 ${formatUsd(singlePool.implied_pool_usd)}`
               : anyOfficial
-                ? 'agy usage 校准'
+                ? anyManualOnly
+                  ? '网页手填校准'
+                  : 'agy CLI 校准'
                 : '静态参考值'
           )}
         </span>

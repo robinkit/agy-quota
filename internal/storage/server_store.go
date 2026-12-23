@@ -176,15 +176,26 @@ type PoolCalibration struct {
 	CreatedAt      string  `json:"created_at"`
 }
 
-// OfficialQuotaSnapshot 表示通过 `agy usage --json` 采集到的官方共享池配额快照。
+// OfficialQuotaSnapshot 表示官方共享池配额快照（来源可为手动单次 `agy-quota sync-official`/CLI 或网页手动填入）。
 type OfficialQuotaSnapshot struct {
 	CarpoolID          int64   `json:"carpool_id,omitempty"`
 	BucketID           string  `json:"bucket_id"`
 	RemainingFraction  float64 `json:"remaining_fraction"`
 	ResetTime          string  `json:"reset_time,omitempty"`
 	ObservedAt         string  `json:"observed_at"`
+	Source             string  `json:"source,omitempty"` // cli | manual
 	ReportedByMemberID int64   `json:"reported_by_member_id,omitempty"`
 	UpdatedAt          string  `json:"updated_at,omitempty"`
+}
+
+// NormalizeOfficialQuotaSource 规范化官方配额快照来源（仅允许 cli 或 manual，默认 cli）。
+func NormalizeOfficialQuotaSource(src string) string {
+	switch strings.ToLower(strings.TrimSpace(src)) {
+	case "manual":
+		return "manual"
+	default:
+		return "cli"
+	}
 }
 
 // IsValidOfficialQuotaBucket 校验官方配额桶 ID 是否在严格白名单内。
@@ -391,6 +402,7 @@ CREATE TABLE IF NOT EXISTS carpool_quota_snapshots (
 	remaining_fraction REAL NOT NULL,
 	reset_time TEXT NOT NULL DEFAULT '',
 	observed_at TEXT NOT NULL,
+	source TEXT NOT NULL DEFAULT 'cli',
 	reported_by_member_id INTEGER NOT NULL DEFAULT 0,
 	updated_at TEXT NOT NULL,
 	PRIMARY KEY(carpool_id, bucket_id)
@@ -399,9 +411,12 @@ CREATE TABLE IF NOT EXISTS carpool_quota_snapshots (
 	if _, err := s.db.Exec(schema); err != nil {
 		return fmt.Errorf("数据库建表失败: %w", err)
 	}
-	// 无损自动迁移旧库表结构（v0.3.x -> v0.4.0）
+	// 无损自动迁移旧库表结构（v0.3.x -> v0.4.0 / v0.5.0 -> v0.5.1）
 	if err := ensureTableColumn(s.db, "members", "email", "TEXT NOT NULL DEFAULT ''"); err != nil {
 		return fmt.Errorf("迁移 members.email 列失败: %w", err)
+	}
+	if err := ensureTableColumn(s.db, "carpool_quota_snapshots", "source", "TEXT NOT NULL DEFAULT 'cli'"); err != nil {
+		return fmt.Errorf("迁移 carpool_quota_snapshots.source 列失败: %w", err)
 	}
 	if _, err := s.db.Exec(`CREATE UNIQUE INDEX IF NOT EXISTS idx_members_carpool_email ON members(carpool_id, email) WHERE email != ''`); err != nil {
 		return fmt.Errorf("创建 members 邮箱唯一索引失败: %w", err)
@@ -1990,17 +2005,20 @@ func (s *ServerStore) UpsertOfficialQuotaSnapshots(carpoolID, memberID int64, sn
 			return updated, err
 		}
 
+		src := NormalizeOfficialQuotaSource(snap.Source)
+
 		if _, err = tx.Exec(`
 			INSERT INTO carpool_quota_snapshots(
-				carpool_id, bucket_id, remaining_fraction, reset_time, observed_at, reported_by_member_id, updated_at
-			) VALUES(?, ?, ?, ?, ?, ?, ?)
+				carpool_id, bucket_id, remaining_fraction, reset_time, observed_at, source, reported_by_member_id, updated_at
+			) VALUES(?, ?, ?, ?, ?, ?, ?, ?)
 			ON CONFLICT(carpool_id, bucket_id) DO UPDATE SET
 				remaining_fraction=excluded.remaining_fraction,
 				reset_time=excluded.reset_time,
 				observed_at=excluded.observed_at,
+				source=excluded.source,
 				reported_by_member_id=excluded.reported_by_member_id,
 				updated_at=excluded.updated_at
-		`, carpoolID, bucketID, rf, resetStr, obsTime.Format(time.RFC3339), memberID, nowStr); err != nil {
+		`, carpoolID, bucketID, rf, resetStr, obsTime.Format(time.RFC3339), src, memberID, nowStr); err != nil {
 			return updated, err
 		}
 		updated++
@@ -2015,7 +2033,7 @@ func (s *ServerStore) UpsertOfficialQuotaSnapshots(carpoolID, memberID int64, sn
 // ListOfficialQuotaSnapshots 返回指定车队各官方配额桶的最新快照。
 func (s *ServerStore) ListOfficialQuotaSnapshots(carpoolID int64) (map[string]OfficialQuotaSnapshot, error) {
 	rows, err := s.db.Query(`
-		SELECT carpool_id, bucket_id, remaining_fraction, reset_time, observed_at, reported_by_member_id, updated_at
+		SELECT carpool_id, bucket_id, remaining_fraction, reset_time, observed_at, source, reported_by_member_id, updated_at
 		FROM carpool_quota_snapshots
 		WHERE carpool_id=?
 	`, carpoolID)
@@ -2029,10 +2047,11 @@ func (s *ServerStore) ListOfficialQuotaSnapshots(carpoolID int64) (map[string]Of
 		var snap OfficialQuotaSnapshot
 		if err := rows.Scan(
 			&snap.CarpoolID, &snap.BucketID, &snap.RemainingFraction,
-			&snap.ResetTime, &snap.ObservedAt, &snap.ReportedByMemberID, &snap.UpdatedAt,
+			&snap.ResetTime, &snap.ObservedAt, &snap.Source, &snap.ReportedByMemberID, &snap.UpdatedAt,
 		); err != nil {
 			return nil, err
 		}
+		snap.Source = NormalizeOfficialQuotaSource(snap.Source)
 		out[snap.BucketID] = snap
 	}
 	return out, rows.Err()

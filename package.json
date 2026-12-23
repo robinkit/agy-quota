@@ -1,7 +1,7 @@
 {
   "name": "agy-quota",
   "version": "0.5.1",
-  "description": "AGY Quota unified package: read-only local Antigravity usage collector, official shared-pool quota sync, and team dashboard plugin for Magpie.",
+  "description": "AGY Quota unified package: read-only local Antigravity usage collector (zero default CLI calls) and team dashboard plugin for Magpie.",
   "type": "module",
   "main": "./plugins/magpie/index.mjs",
   "files": [
@@ -29,8 +29,8 @@
   "magpie": {
     "name": "AGY Quota",
     "summary": {
-      "en": "Read-only Antigravity usage collector, official shared-pool quota sync & carpool dashboard for agy-quota.",
-      "zh": "只读增量扫描本机 AGY 用量、同步官方共享池剩余比例并静默上报至 agy-quota 拼车看板。"
+      "en": "Read-only Antigravity local log collector (zero default CLI calls) & carpool dashboard for agy-quota.",
+      "zh": "纯只读增量扫描本机 AGY 日志（默认 0 次 CLI 调用）并静默上报至 agy-quota 拼车看板。"
     },
     "page": {
       "title": "AGY Quota",
@@ -50,7 +50,8 @@
       "carpoolCode": "",
       "email": "",
       "syncIntervalSec": 15,
-      "paused": false
+      "paused": false,
+      "syncOfficialQuota": false
     },
     "permissions": []
   }

@@ -386,8 +386,18 @@ function renderDashboard(resp) {
   metaEl.textContent = `${d.carpool?.name || '车队'} · ${d.timezone || 'UTC+8'}`;
 
   const anyOfficial = Boolean(gPool.official_available || cPool.official_available);
+  const anyManualOnly =
+    anyOfficial &&
+    gPool.quota_source !== 'official_agy_usage' &&
+    cPool.quota_source !== 'official_agy_usage';
   const calBadge = byId('team-cal-badge');
-  calBadge.textContent = anyOfficial ? '官方 agy usage 同步' : team.cap_calibrated ? '实测校准' : '静态参考池';
+  calBadge.textContent = anyOfficial
+    ? anyManualOnly
+      ? '手动填入官方 %'
+      : '官方 agy 同步'
+    : team.cap_calibrated
+      ? '实测校准'
+      : '静态参考池';
   calBadge.className = anyOfficial || team.cap_calibrated ? 'badge badge-ok' : 'badge badge-neutral';
 
   byId('team-total-cost').textContent = fmtUSD(team.total_cost_usd);
@@ -422,11 +432,12 @@ function renderDashboard(resp) {
         ? `计算 ${fmtUSD(poolData.implied_pool_usd)}`
         : hasOfficial
           ? '计算 待≥1%'
-          : '计算 待同步';
+          : '计算 待校准';
+    const srcTxt = hasOfficial ? (poolData.quota_source === 'manual_official' ? ' · 手填' : ' · CLI') : '';
     const resetTxt = hasOfficial && poolData.official_reset_at ? ` · 重置 ${fmtResetShort(poolData.official_reset_at)}` : '';
     const metaEl = byId(metaId);
     if (metaEl) {
-      metaEl.textContent = `已报 ${fmtUSD(poolData.cost_usd)} · 参考 ${fmtUSD(poolData.cap_usd)} · ${impliedTxt}${resetTxt}`;
+      metaEl.textContent = `已报 ${fmtUSD(poolData.cost_usd)} · 参考 ${fmtUSD(poolData.cap_usd)} · ${impliedTxt}${resetTxt}${srcTxt}`;
     }
   };
 

@@ -61,7 +61,7 @@ const MAX_RATE_LIMIT_BATCH = 50;
 const MAX_SYNCED_HISTORY = 12000;
 const SYNCED_RETENTION_MS = 35 * 24 * 3600 * 1000;
 const HTTP_TIMEOUT_MS = 15000;
-const DEFAULT_OFFICIAL_QUOTA_INTERVAL_MS = 5 * 60 * 1000;
+const DEFAULT_OFFICIAL_QUOTA_INTERVAL_MS = 30 * 60 * 1000;
 
 function computeBindKey(serverUrl, carpoolCode, email) {
   if (!serverUrl || !carpoolCode || !email) return '';
@@ -132,6 +132,7 @@ export class Collector {
         ? opts.officialQuotaIntervalMs
         : DEFAULT_OFFICIAL_QUOTA_INTERVAL_MS;
     this._lastOfficialQuotaAttemptMs = 0;
+    this._officialHasNewUsage = false;
 
     this.accountResolver = new AccountResolver({
       appStoragePath: opts.appStoragePath,
@@ -653,6 +654,9 @@ export class Collector {
 
     this.sourceStatuses = statuses;
     this.lastScanAt = new Date(this.nowFn()).toISOString();
+    if (summary.usage_included > 0 || summary.usage_added > 0) {
+      this._officialHasNewUsage = true;
+    }
 
     if (stateDirty) {
       this._saveState();
@@ -857,17 +861,25 @@ export class Collector {
   }
 
   async _collectOfficialQuotasIfDueLocked(boundAccounts) {
+    // 默认关闭（对 Google 0 次额外请求）；仅在用户显式开启 syncOfficialQuota=true 时才于首次或有新增本地用量时低频（≥30m）采集
+    if (!this.config.syncOfficialQuota) {
+      return [];
+    }
     if (!Array.isArray(boundAccounts) || boundAccounts.length === 0) {
       return [];
     }
     const nowMs = this.nowFn();
-    if (
-      this._lastOfficialQuotaAttemptMs > 0 &&
-      nowMs - this._lastOfficialQuotaAttemptMs < this.officialQuotaIntervalMs
-    ) {
-      return [];
+    const isFirst = !this._lastOfficialQuotaAttemptMs;
+    if (!isFirst) {
+      if (nowMs - this._lastOfficialQuotaAttemptMs < this.officialQuotaIntervalMs) {
+        return [];
+      }
+      if (!this._officialHasNewUsage) {
+        return [];
+      }
     }
     this._lastOfficialQuotaAttemptMs = nowMs;
+    this._officialHasNewUsage = false;
 
     // 防串号快检：若已检测到 CLI 账号且与绑定邮箱不一致，直接跳过
     const preCli = this.accountResolver.cliAccountEmail();

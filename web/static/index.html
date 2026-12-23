@@ -132,6 +132,7 @@
           <button class="seg-btn" data-pool="gemini" type="button">Gemini 池</button>
           <button class="seg-btn" data-pool="claude_gpt" type="button">Claude &amp; GPT 池</button>
         </div>
+        <button id="btn-open-official-manual" class="btn btn-sm btn-official-manual" type="button">填入官方剩余 %</button>
       </div>
 
       <!-- 未配置模型提醒 -->
@@ -199,6 +200,54 @@
         </div>
       </section>
     </main>
+  </div>
+
+  <!-- 手动填入官方剩余百分比弹窗（零 CLI 调用按需校准） -->
+  <div id="official-manual-modal" class="modal-backdrop hidden">
+    <div class="modal">
+      <div class="modal-header">
+        <h3 class="modal-title">填入当前官方剩余 %</h3>
+        <button class="btn btn-sm" data-close-modal="official-manual-modal" type="button">关闭</button>
+      </div>
+      <form id="official-manual-form">
+        <div class="modal-body">
+          <p class="card-subtitle" style="margin:0 0 14px">
+            顺手把 AGY 界面中看到的官方剩余百分比填入此处（0 次调用 CLI），系统将立即反推全车「实时计算额度 = 全车已上报 ÷ 官方已用%」供全队对照。
+          </p>
+          <div class="form-grid-2">
+            <div class="field">
+              <label for="om-pool">配额池</label>
+              <select id="om-pool" class="select">
+                <option value="gemini">Gemini 池</option>
+                <option value="claude_gpt">Claude &amp; GPT 池</option>
+              </select>
+            </div>
+            <div class="field">
+              <label for="om-window">周期窗口</label>
+              <select id="om-window" class="select">
+                <option value="7d">7 天周池</option>
+                <option value="5h">5 小时池</option>
+              </select>
+            </div>
+          </div>
+          <div class="field">
+            <label for="om-remaining-pct">当前官方剩余百分比（0 ~ 100）</label>
+            <input id="om-remaining-pct" class="input" type="number" min="0" max="100" step="0.1" placeholder="例如：88.3" required />
+            <div class="hint">填写剩余百分比（如官方显示剩余 80.5%，直接填 80.5；当已用 ≥ 1% 且全车有上报时自动反推实时计算额度）。</div>
+          </div>
+          <div class="field">
+            <label for="om-reset-time">官方重置时间（选填，东八区本地时间）</label>
+            <input id="om-reset-time" class="input" type="datetime-local" />
+            <div class="hint">选填。填入后将精确对齐 [重置时间 - 周期, 重置时间]；留空也可立即保存并按常规窗口估算。</div>
+          </div>
+          <div id="om-error" class="error-text hidden"></div>
+        </div>
+        <div class="modal-footer">
+          <button class="btn" data-close-modal="official-manual-modal" type="button">取消</button>
+          <button id="om-submit" class="btn btn-primary" type="submit">保存官方剩余 %</button>
+        </div>
+      </form>
+    </div>
   </div>
 
   <!-- 修改自己显示昵称备注弹窗 -->

@@ -39,6 +39,8 @@ func main() {
 		runAgent(os.Args[2:])
 	case "status":
 		runStatus(os.Args[2:])
+	case "sync-official":
+		runSyncOfficial(os.Args[2:])
 	case "autostart":
 		runAutostart(os.Args[2:])
 	case "version", "-v", "--version":
@@ -56,16 +58,18 @@ func printUsage() {
 	fmt.Println(`agy-quota - 开源 Antigravity (AGY) 拼车额度透明记账与限流校准工具
 
 用法:
-  agy-quota init      [选项]   快速生成极简 3 参数客户端配置文件（域名、拼车码、邮箱）
-  agy-quota agent     [选项]   启动纯后台只读采集器（零本地端口占用，看板请访问云端网页）
-  agy-quota status    [选项]   只读查看当前配置、绑定状态、本机识别邮箱与本地同步统计
+  agy-quota init          [选项]   快速生成极简 3 参数客户端配置文件（域名、拼车码、邮箱）
+  agy-quota agent         [选项]   启动纯后台只读采集器（默认 0 CLI 调用，纯读本地日志，零本地端口占用）
+  agy-quota sync-official [选项]   手动单次只读同步官方 agy usage --json 剩余比例并立刻退出（不常驻轮询）
+  agy-quota status        [选项]   只读查看当前配置、绑定状态、本机识别邮箱与本地同步统计
   agy-quota autostart <install|uninstall|status> [选项]  管理跨平台开机自启
-  agy-quota serve     [选项]   启动团队拼车服务端与云端 Web 看板（默认 127.0.0.1:8096）
-  agy-quota version            查看构建版本信息
+  agy-quota serve         [选项]   启动团队拼车服务端与云端 Web 看板（默认 127.0.0.1:8096）
+  agy-quota version                查看构建版本信息
 
 常用示例:
   agy-quota init --server https://quota.example.com --code AGY-XXXX-XXXX-XXXX --email your-email@gmail.com
   agy-quota agent
+  agy-quota sync-official
   agy-quota status
   agy-quota autostart install
   agy-quota serve --addr 127.0.0.1:8096 --db ./data/agy-quota.db`)
@@ -481,12 +485,20 @@ func runStatus(args []string) {
 	if rep.AgyCLIPath != "" {
 		fmt.Printf("agy CLI 路径:  %s\n", rep.AgyCLIPath)
 	} else {
-		fmt.Println("agy CLI 路径:  未发现（不影响常规 Token 上报，安装 agy CLI 后可自动校准官方百分比）")
+		fmt.Println("agy CLI 路径:  未发现（不影响常规本地日志上报；需要对齐官方剩余%时可在网页手动填入）")
 	}
-	if rep.LastOfficialQuotaStatus != "" {
-		fmt.Printf("官方配额同步:  %s（时间：%s）\n", rep.LastOfficialQuotaDetail, rep.LastOfficialQuotaAt)
+	if rep.SyncOfficialQuotaEnabled {
+		if rep.LastOfficialQuotaStatus != "" {
+			fmt.Printf("官方配额同步:  已显式开启（≥30m 低频，有新用量时触发）· %s（时间：%s）\n", rep.LastOfficialQuotaDetail, rep.LastOfficialQuotaAt)
+		} else {
+			fmt.Println("官方配额同步:  已显式开启（≥30m 低频，仅在首次或有新用量时触发，尚无记录）")
+		}
 	} else {
-		fmt.Println("官方配额同步:  尚未执行（启动 agent 后每 5 分钟异步采集一次）")
+		if rep.LastOfficialQuotaStatus != "" {
+			fmt.Printf("官方配额同步:  默认关闭（0 自动 CLI 调用；按需可网页手填或执行 agy-quota sync-official）· 上次：%s（%s）\n", rep.LastOfficialQuotaDetail, rep.LastOfficialQuotaAt)
+		} else {
+			fmt.Println("官方配额同步:  默认关闭（0 自动 CLI 调用；按需可网页手填或执行 agy-quota sync-official）")
+		}
 	}
 
 	fmt.Println("------------------------------------------------------------------")
@@ -511,6 +523,83 @@ func runStatus(args []string) {
 		autoText = "已安装（" + autoSt.Method + "）"
 	}
 	fmt.Printf("开机自启:   %s\n", autoText)
+}
+
+func runSyncOfficial(args []string) {
+	fs := flag.NewFlagSet("sync-official", flag.ExitOnError)
+	cfgFlag := fs.String("config", "", "指定配置文件路径（留空按默认优先级自动发现）")
+	statePath := fs.String("state", config.DefaultAgentStatePath(), "内部运行态凭据文件路径")
+	dbPath := fs.String("db", config.DefaultAgentDBPath(), "本地 SQLite 缓存数据库路径")
+	logPath := fs.String("log", config.DefaultAgentLogPath(), "日志文件路径")
+	noDefaultRoots := fs.Bool("no-default-roots", false, "不扫描默认 AGY/Orca 目录")
+	extraDir := fs.String("extra-dir", "", "追加自定义扫描目录（逗号分隔）")
+	_ = fs.Parse(args)
+
+	res := config.ResolveAgentConfigPath(*cfgFlag)
+	if !res.Exists {
+		log.Fatalf("未找到配置文件（%s），请先运行 agy-quota init 或创建 agy-quota.json", res.Path)
+	}
+	cfg, err := config.LoadAgentConfig(res.Path)
+	if err != nil {
+		log.Fatalf("解析配置文件失败（%s）: %v", res.Path, err)
+	}
+	if cfg.IsPlaceholderTemplate() {
+		log.Fatalf("配置文件仍为默认占位模板，请先填入真实 server_url / carpool_code / email")
+	}
+
+	var extraDirs []string
+	if strings.TrimSpace(*extraDir) != "" {
+		for _, d := range strings.Split(*extraDir, ",") {
+			d = strings.TrimSpace(d)
+			if d != "" {
+				extraDirs = append(extraDirs, d)
+			}
+		}
+	}
+
+	store, err := storage.OpenAgentStore(*dbPath)
+	if err != nil {
+		log.Fatalf("初始化本地缓存数据库失败: %v", err)
+	}
+	defer store.Close()
+
+	var roots []scanner.SourceRoot
+	if *noDefaultRoots {
+		roots = []scanner.SourceRoot{}
+	}
+
+	logger, logCloser, _ := agent.NewAgentLogger(*logPath, false)
+	if logCloser != nil {
+		defer logCloser.Close()
+	}
+
+	ag := agent.New(cfg, store, agent.Options{
+		ConfigPath:        res.Path,
+		StatePath:         *statePath,
+		DBPath:            *dbPath,
+		DefaultRoots:      roots,
+		Logger:            logger,
+		OverrideExtraDirs: extraDirs,
+	})
+
+	fmt.Printf("正在执行单次只读官方配额同步（agy usage --json，最长等待 %ds）...\n", int(scanner.DefaultOfficialQuotaTimeout.Seconds()))
+	ctx, cancel := context.WithTimeout(context.Background(), scanner.DefaultOfficialQuotaTimeout+15*time.Second)
+	defer cancel()
+
+	syncRes, err := ag.SyncOfficialOnce(ctx)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "同步失败: %v\n", err)
+		os.Exit(1)
+	}
+
+	fmt.Printf("同步成功（agy 路径: %s）！已上报 %d 个配额桶（服务端更新 %d 个）：\n", syncRes.AgyCLIPath, len(syncRes.Records), syncRes.ServerUpdated)
+	for _, r := range syncRes.Records {
+		resetInfo := "未设定（满额待启）"
+		if r.ResetTime != "" {
+			resetInfo = r.ResetTime
+		}
+		fmt.Printf("  - %-14s 剩余 %6.2f%%  重置时间: %s\n", r.BucketID, r.RemainingFraction*100.0, resetInfo)
+	}
 }
 
 func runAutostart(args []string) {

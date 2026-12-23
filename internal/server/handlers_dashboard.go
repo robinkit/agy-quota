@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"sort"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/agy-quota/agy-quota/internal/pricing"
@@ -220,7 +221,7 @@ func (s *Server) handleDashboard(w http.ResponseWriter, r *http.Request, auth *A
 		return
 	}
 
-	// 计算每个配额池的实际统计窗口与官方快照状态（有新鲜官方快照且 reset_time 有效时直接对齐官方周期）。
+	// 计算每个配额池的实际统计窗口与官方快照状态（有新鲜官方快照且 reset_time 有效时直接对齐官方周期；手填无 reset_time 时回退常规窗口但仍展示官方剩余与实时计算额度）。
 	type poolEffectiveWindow struct {
 		start            time.Time
 		end              time.Time
@@ -229,6 +230,7 @@ func (s *Server) handleDashboard(w http.ResponseWriter, r *http.Request, auth *A
 		usedFrac         float64
 		officialResetAt  string
 		officialObserved string
+		quotaSource      string
 		aligned          bool
 	}
 	poolWindows := make(map[string]poolEffectiveWindow, 2)
@@ -237,8 +239,9 @@ func (s *Server) handleDashboard(w http.ResponseWriter, r *http.Request, auth *A
 
 	for _, pKey := range []string{pricing.PoolGemini, pricing.PoolClaudeGPT} {
 		pw := poolEffectiveWindow{
-			start: startUTC,
-			end:   endUTC,
+			start:       startUTC,
+			end:         endUTC,
+			quotaSource: "static_reference",
 		}
 		if bucketID, winDur, ok := resolveOfficialBucketForPool(pKey, window); ok {
 			if snap, exists := officialSnapshots[bucketID]; exists {
@@ -252,6 +255,10 @@ func (s *Server) handleDashboard(w http.ResponseWriter, r *http.Request, auth *A
 						} else if rf > 1 {
 							rf = 1
 						}
+						qSource := "official_agy_usage"
+						if strings.EqualFold(strings.TrimSpace(snap.Source), "manual") {
+							qSource = "manual_official"
+						}
 						if snap.ResetTime != "" {
 							if resetTime, rErr := parseDashboardRFC3339(snap.ResetTime); rErr == nil {
 								resetUTC := resetTime.UTC()
@@ -261,17 +268,20 @@ func (s *Server) handleDashboard(w http.ResponseWriter, r *http.Request, auth *A
 									pw.usedFrac = 1.0 - rf
 									pw.officialResetAt = resetUTC.Format(time.RFC3339)
 									pw.officialObserved = obsUTC.Format(time.RFC3339)
+									pw.quotaSource = qSource
 									pw.start = resetUTC.Add(-winDur)
 									pw.end = resetUTC
 									pw.aligned = true
 								}
 							}
-						} else if rf >= 1.0-1e-9 {
-							// 尚未消耗（remaining_fraction == 1 且无 reset_time）：官方剩余 100%，窗口回退常规 7d/5h。
+						} else if rf >= 1.0-1e-9 || qSource == "manual_official" {
+							// 尚未消耗（remaining_fraction == 1 且无 reset_time）或网页手填未指定重置时间：
+							// 窗口回退常规 7d/5h，同时展示官方剩余百分比并在已用≥1%时反推实时计算额度。
 							pw.officialAvail = true
-							pw.remainingFrac = 1.0
-							pw.usedFrac = 0.0
+							pw.remainingFrac = rf
+							pw.usedFrac = 1.0 - rf
 							pw.officialObserved = obsUTC.Format(time.RFC3339)
+							pw.quotaSource = qSource
 						}
 					}
 				}
@@ -358,7 +368,11 @@ func (s *Server) handleDashboard(w http.ResponseWriter, r *http.Request, auth *A
 			summary.OfficialUsedPct = &usedPct
 			summary.OfficialResetAt = pw.officialResetAt
 			summary.OfficialObservedAt = pw.officialObserved
-			summary.QuotaSource = "official_agy_usage"
+			if pw.quotaSource != "" {
+				summary.QuotaSource = pw.quotaSource
+			} else {
+				summary.QuotaSource = "official_agy_usage"
+			}
 		}
 		poolSummaries[pKey] = summary
 	}
@@ -528,7 +542,12 @@ func (s *Server) handleDashboard(w http.ResponseWriter, r *http.Request, auth *A
 		selectedCalibrated = g.CapCalibrated && c.CapCalibrated
 		teamOfficialAvail = g.OfficialAvailable || c.OfficialAvailable
 		if teamOfficialAvail {
-			teamQuotaSource = "official_agy_usage"
+			if (g.OfficialAvailable && g.QuotaSource == "official_agy_usage") ||
+				(c.OfficialAvailable && c.QuotaSource == "official_agy_usage") {
+				teamQuotaSource = "official_agy_usage"
+			} else {
+				teamQuotaSource = "manual_official"
+			}
 		}
 	}
 

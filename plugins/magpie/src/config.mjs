@@ -147,6 +147,7 @@ export function createDefaultConfig() {
     syncIntervalSec: DEFAULT_SYNC_INTERVAL_SEC,
     scanIntervalSec: DEFAULT_SCAN_INTERVAL_SEC,
     paused: false,
+    syncOfficialQuota: false,
     extraDirs: [],
     lastAppliedOptions: null,
     updatedAt: '',
@@ -171,6 +172,7 @@ export function loadAndMergeConfig(configPath, rawOptions = {}) {
   cfg.syncIntervalSec = normalizeSyncIntervalSec(cfg.syncIntervalSec);
   cfg.scanIntervalSec = normalizeScanIntervalSec(cfg.scanIntervalSec);
   cfg.paused = Boolean(cfg.paused);
+  cfg.syncOfficialQuota = Boolean(cfg.syncOfficialQuota);
   cfg.extraDirs = Array.isArray(cfg.extraDirs)
     ? [...new Set(cfg.extraDirs.map((d) => String(d ?? '').trim()).filter(Boolean))]
     : [];
@@ -182,6 +184,7 @@ export function loadAndMergeConfig(configPath, rawOptions = {}) {
     syncIntervalSec:
       rawOptions.syncIntervalSec !== undefined ? normalizeSyncIntervalSec(rawOptions.syncIntervalSec) : DEFAULT_SYNC_INTERVAL_SEC,
     paused: rawOptions.paused !== undefined ? Boolean(rawOptions.paused) : false,
+    syncOfficialQuota: rawOptions.syncOfficialQuota !== undefined ? Boolean(rawOptions.syncOfficialQuota) : false,
   };
 
   const prevOpt = stored?.lastAppliedOptions || null;
@@ -236,6 +239,12 @@ export function loadAndMergeConfig(configPath, rawOptions = {}) {
       dirty = true;
     }
   }
+  if (rawOptions.syncOfficialQuota !== undefined && (!prevOpt || prevOpt.syncOfficialQuota !== optSnap.syncOfficialQuota)) {
+    if (!stored || prevOpt) {
+      cfg.syncOfficialQuota = optSnap.syncOfficialQuota;
+      dirty = true;
+    }
+  }
 
   const snapChanged = JSON.stringify(prevOpt) !== JSON.stringify(optSnap);
   if (snapChanged) {
@@ -263,6 +272,7 @@ export function saveConfig(configPath, cfg) {
     syncIntervalSec: normalizeSyncIntervalSec(cfg.syncIntervalSec),
     scanIntervalSec: normalizeScanIntervalSec(cfg.scanIntervalSec),
     paused: Boolean(cfg.paused),
+    syncOfficialQuota: Boolean(cfg.syncOfficialQuota),
     extraDirs: Array.isArray(cfg.extraDirs)
       ? [...new Set(cfg.extraDirs.map((d) => String(d ?? '').trim()).filter(Boolean))]
       : [],

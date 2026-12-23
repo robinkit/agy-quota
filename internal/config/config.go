@@ -38,6 +38,7 @@ type AgentConfig struct {
 
 	// 可选高级配置项（默认不写入极简模板）
 	Paused                  bool     `json:"paused,omitempty"`
+	SyncOfficialQuota       bool     `json:"sync_official_quota,omitempty"` // 默认 false（0 次调用 agy CLI，显式开启后仅在有新用量时低频 ≥30 分钟同步）
 	ExtraDirs               []string `json:"extra_dirs,omitempty"`
 	ScanIntervalSec         int      `json:"scan_interval_sec,omitempty"`
 	SyncIntervalSec         int      `json:"sync_interval_sec,omitempty"`

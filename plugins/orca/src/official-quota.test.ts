@@ -92,7 +92,7 @@ test('resolveAgyBinaryPath 在 PATH 缺失时自动回退至跨平台常见安�
   assert.equal(macResolved, '/opt/homebrew/bin/agy')
 })
 
-test('Orca Worker 防串号保护：仅当 CLI 活跃账号与绑定邮箱一致时上报 official_quotas', async () => {
+test('Orca Worker 默认 0 次调用 agy CLI；仅在显式开启 syncOfficialQuota 后执行防串号与低频节流', async () => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'orca-official-quota-'))
   try {
     const cliRoot = path.join(tmp, 'antigravity-cli')
@@ -179,7 +179,52 @@ test('Orca Worker 防串号保护：仅当 CLI 活跃账号与绑定邮箱一致
     let currentNow = Date.parse('2026-12-23T16:00:00Z')
     let runnerCalls = 0
 
-    // 1. CLI 日志为私人小号 -> 绝不拉起或上报 official_quotas
+    // 0. 默认 syncOfficialQuota=false 时，即使 CLI 邮箱匹配也绝不调用 agy CLI（0 次请求）
+    fs.writeFileSync(
+      logPath,
+      'I1223 15:59:00.000000 100 auth.go:1] applyAuthResult: email=alice@gmail.com\n',
+      'utf8'
+    )
+    const defaultHost = mockHost({
+      capabilities: ['storage:own', 'settings:own'],
+      settings: {
+        serverUrl: 'https://quota.example.com',
+        carpoolCode: 'AGY-2345-6789-ABCD',
+        email: 'alice@gmail.com',
+        syncIntervalSec: 15,
+        paused: false,
+        statusBarEnabled: false
+      }
+    })
+    const defaultWorker = await mountWorker(
+      {
+        default: createWorkerActivation({
+          transport,
+          sourceRoots: [{ kind: 'agy_cli', label: 'AGY CLI', path: cliBrain }],
+          appStoragePath: path.join(tmp, 'missing-app-storage.json'),
+          stateFilePath: path.join(tmp, 'state-default.json'),
+          tzOffsetMinutes: 0,
+          nowMs: () => currentNow,
+          officialQuotaIntervalMs: 30 * 60 * 1000,
+          officialQuotaRunner: async () => {
+            runnerCalls += 1
+            return SAMPLE_AGY_USAGE
+          },
+          autoStartBackground: false
+        }),
+        deactivate
+      },
+      { host: defaultHost }
+    )
+    try {
+      await defaultWorker.request('quota.syncNow')
+      assert.equal(runnerCalls, 0)
+      assert.equal(ingestedPayloads[0].official_quotas, undefined)
+    } finally {
+      await defaultWorker.deactivate()
+    }
+
+    // 1. 显式开启 syncOfficialQuota=true，CLI 登录为私人小号 -> 绝不拉起或上报 official_quotas
     fs.writeFileSync(
       logPath,
       'I1223 15:59:00.000000 100 auth.go:1] applyAuthResult: email=personal-alt@gmail.com\n',
@@ -194,7 +239,8 @@ test('Orca Worker 防串号保护：仅当 CLI 活跃账号与绑定邮箱一致
         email: 'alice@gmail.com',
         syncIntervalSec: 15,
         paused: false,
-        statusBarEnabled: false
+        statusBarEnabled: false,
+        syncOfficialQuota: true
       }
     })
 
@@ -207,7 +253,7 @@ test('Orca Worker 防串号保护：仅当 CLI 活跃账号与绑定邮箱一致
           stateFilePath: path.join(tmp, 'state.json'),
           tzOffsetMinutes: 0,
           nowMs: () => currentNow,
-          officialQuotaIntervalMs: 5 * 60 * 1000,
+          officialQuotaIntervalMs: 30 * 60 * 1000,
           officialQuotaRunner: async () => {
             runnerCalls += 1
             return SAMPLE_AGY_USAGE
@@ -222,29 +268,49 @@ test('Orca Worker 防串号保护：仅当 CLI 活跃账号与绑定邮箱一致
     try {
       await worker.request('quota.syncNow')
       assert.equal(runnerCalls, 0)
-      assert.equal(ingestedPayloads.length, 1)
-      assert.equal(ingestedPayloads[0].official_quotas, undefined)
+      assert.equal(ingestedPayloads.length, 2)
+      assert.equal(ingestedPayloads[1].official_quotas, undefined)
 
-      // 2. 6 分钟后切回绑定邮箱 -> 正常采集并上报 4 条白名单快照
-      currentNow += 6 * 60 * 1000
+      // 2. 35 分钟后切回绑定邮箱且无新增本地用量 -> 不空转轮询
+      currentNow += 35 * 60 * 1000
       fs.writeFileSync(
         logPath,
-        'I1223 16:05:00.000000 100 auth.go:1] applyAuthResult: email=alice@gmail.com\n',
+        'I1223 16:35:00.000000 100 auth.go:1] applyAuthResult: email=alice@gmail.com\n',
         'utf8'
       )
       await worker.request('quota.syncNow')
+      assert.equal(runnerCalls, 0)
+
+      // 3. 写入一条新增本地用量 -> 满足 ≥30 分钟 + 有新用量，正常采集并上报 4 条白名单快照
+      const convDir = path.join(cliBrain, 'conv-new-usage', '.system_generated', 'logs')
+      fs.mkdirSync(convDir, { recursive: true })
+      fs.writeFileSync(
+        path.join(convDir, 'transcript.jsonl'),
+        JSON.stringify({
+          step_index: 1,
+          type: 'PLANNER_RESPONSE',
+          created_at: '2026-12-23T16:36:00Z',
+          model: 'gemini-4-neon-high',
+          input_tokens: 1000,
+          cache_read_tokens: 0,
+          output_tokens: 200
+        }) + '\n',
+        'utf8'
+      )
+      currentNow += 31 * 60 * 1000
+      await worker.request('quota.syncNow')
       assert.equal(runnerCalls, 1)
-      assert.equal(ingestedPayloads.length, 2)
-      const quotas = ingestedPayloads[1].official_quotas as Array<{ bucket_id: string }>
+      const latest = ingestedPayloads[ingestedPayloads.length - 1]
+      const quotas = latest.official_quotas as Array<{ bucket_id: string }>
       assert.equal(Array.isArray(quotas), true)
       assert.equal(quotas.length, 4)
       assert.equal(quotas[0].bucket_id, 'gemini-weekly')
 
-      // 3. 5 分钟节流期内再次同步 -> 不重复拉起 agy 命令
-      currentNow += 60 * 1000
+      // 4. 30 分钟节流期内再次同步 -> 不重复拉起 agy 命令
+      currentNow += 5 * 60 * 1000
       await worker.request('quota.syncNow')
       assert.equal(runnerCalls, 1)
-      assert.equal(ingestedPayloads[2].official_quotas, undefined)
+      assert.equal(ingestedPayloads[ingestedPayloads.length - 1].official_quotas, undefined)
     } finally {
       await worker.deactivate()
     }

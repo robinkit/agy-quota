@@ -23,6 +23,16 @@ import (
 	"github.com/agy-quota/agy-quota/internal/version"
 )
 
+// DefaultOfficialQuotaInterval 为显式开启 sync_official_quota 时的默认最低轮询间隔（至少 30 分钟，且仅在有新用量时触发）。
+const DefaultOfficialQuotaInterval = 30 * time.Minute
+
+// OfficialSyncResult 描述手动执行一次 `agy-quota sync-official` 的只读采集与上报结果。
+type OfficialSyncResult struct {
+	AgyCLIPath    string
+	Records       []scanner.OfficialQuotaRecord
+	ServerUpdated int
+}
+
 // Options 用于自定义纯后台采集器运行参数。
 type Options struct {
 	ConfigPath     string
@@ -78,6 +88,7 @@ type Agent struct {
 	pendingOfficialQuotas  []scanner.OfficialQuotaRecord
 	officialLoopRunning    bool
 	officialCollectRunning bool
+	officialHasNewUsage    bool
 }
 
 type cliOverrides struct {
@@ -131,6 +142,7 @@ type StatusReport struct {
 	EffectiveBound     []string
 	EffectiveStrict    bool
 	AccountMatchStatus       string // matched | mismatched | unknown | unfiltered
+	SyncOfficialQuotaEnabled bool
 	AgyCLIPath               string
 	LastOfficialQuotaAt      string
 	LastOfficialQuotaStatus  string
@@ -164,7 +176,7 @@ func New(cfg *config.AgentConfig, store *storage.AgentStore, opts Options) *Agen
 
 	officialInterval := opts.OfficialQuotaInterval
 	if officialInterval <= 0 {
-		officialInterval = 5 * time.Minute
+		officialInterval = DefaultOfficialQuotaInterval
 	}
 	nowFunc := opts.NowFunc
 	if nowFunc == nil {
@@ -253,12 +265,9 @@ func (a *Agent) snapshotConfigFileMeta() {
 	a.mu.Unlock()
 }
 
-// StartBackground 启动后台定时扫描、官方共享池异步采集与批量上报循环（纯后台协程，不开启任何 HTTP 监听）。
+// StartBackground 启动后台定时扫描与批量上报循环（纯后台协程，不开启任何 HTTP 监听）。
+// 默认彻底关闭自动调用 `agy` CLI（对 Google 服务器 0 次额外请求）；仅在显式配置 sync_official_quota=true 时才启动低频异步采集。
 func (a *Agent) StartBackground(ctx context.Context) {
-	a.mu.Lock()
-	a.officialLoopRunning = true
-	a.mu.Unlock()
-
 	// 启动时先核对配置并自动完成绑定，再做首次扫描与同步。
 	_, _ = a.ReloadConfigIfChanged()
 	if err := a.EnsureBound(); err != nil {
@@ -270,13 +279,20 @@ func (a *Agent) StartBackground(ctx context.Context) {
 		a.logf("首次同步暂未成功（将在后续周期自动重试）: %v", err)
 	}
 
-	// 官方 `agy usage --json` 采集独立异步运行，避免冷启动耗时阻塞 15s 常规用量同步循环。
-	go a.runOfficialQuotaLoop(ctx)
-
 	a.mu.RLock()
+	syncOfficial := a.cfg.SyncOfficialQuota
 	scanSec := a.cfg.ScanIntervalSec
 	syncSec := a.cfg.SyncIntervalSec
 	a.mu.RUnlock()
+
+	if syncOfficial {
+		a.mu.Lock()
+		a.officialLoopRunning = true
+		a.mu.Unlock()
+		// 仅在用户显式开启 sync_official_quota=true 时启动独立低频异步协程，避免阻塞 15s 常规同步循环。
+		go a.runOfficialQuotaLoop(ctx)
+	}
+
 	if scanSec < 3 {
 		scanSec = 10
 	}
@@ -305,7 +321,7 @@ func (a *Agent) StartBackground(ctx context.Context) {
 	}()
 }
 
-// runOfficialQuotaLoop 在独立协程中按 5 分钟周期异步只读采集官方共享池配额，采集成功后立刻触发同步上报。
+// runOfficialQuotaLoop 在用户显式开启 sync_official_quota=true 时，按 ≥30 分钟周期且仅在首次启动或有新增本地用量时异步只读采集官方共享池配额。
 func (a *Agent) runOfficialQuotaLoop(ctx context.Context) {
 	defer func() {
 		a.mu.Lock()
@@ -315,23 +331,29 @@ func (a *Agent) runOfficialQuotaLoop(ctx context.Context) {
 
 	interval := a.officialQuotaInterval
 	if interval <= 0 {
-		interval = 5 * time.Minute
+		interval = DefaultOfficialQuotaInterval
 	}
 
-	collectAndPush := func() {
+	collectAndPush := func(isInitial bool) {
 		a.mu.RLock()
 		paused := a.cfg.Paused
+		enabled := a.cfg.SyncOfficialQuota
+		hasNewUsage := a.officialHasNewUsage
 		extraDirs := append([]string(nil), a.cfg.ExtraDirs...)
 		boundAccounts, _, _ := a.cfg.EffectiveAccountFilterWithState(a.state)
 		a.mu.RUnlock()
-		if paused {
+		if paused || !enabled {
+			return
+		}
+		if !isInitial && !hasNewUsage {
+			// 本周期内无任何新增本地用量，绝不空转轮询 agy CLI
 			return
 		}
 		serverURL, token := a.activeCredentials()
 		if serverURL == "" || token == "" || len(boundAccounts) == 0 {
 			return
 		}
-		records := a.collectOfficialQuotasIfDue(ctx, extraDirs, boundAccounts)
+		records := a.collectOfficialQuotasIfDue(ctx, extraDirs, boundAccounts, isInitial)
 		if len(records) == 0 {
 			return
 		}
@@ -343,8 +365,8 @@ func (a *Agent) runOfficialQuotaLoop(ctx context.Context) {
 		}
 	}
 
-	// 启动后立即执行一次异步采集
-	collectAndPush()
+	// 显式开启后，启动时允许执行一次异步采集
+	collectAndPush(true)
 
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
@@ -353,7 +375,7 @@ func (a *Agent) runOfficialQuotaLoop(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			collectAndPush()
+			collectAndPush(false)
 		}
 	}
 }
@@ -689,6 +711,9 @@ func (a *Agent) scanInternal(backfillAccount bool) (ScanSummary, error) {
 	a.mu.Lock()
 	a.sourceStatuses = statuses
 	a.lastScanAt = time.Now().UTC().Format(time.RFC3339)
+	if summary.UsageIncluded > 0 || summary.UsageAdded > 0 {
+		a.officialHasNewUsage = true
+	}
 	a.mu.Unlock()
 	return summary, nil
 }
@@ -883,13 +908,15 @@ func (a *Agent) SyncOnce() error {
 		return nil
 	}
 
-	// 3. 取出待上传的官方共享池配额快照（后台异步循环已采集时直接消费；单独调用 SyncOnce 时按 5 分钟节流同步采集）。
+	// 3. 取出待上传的官方共享池配额快照。
+	// 默认彻底关闭自动调用 agy CLI（0 次请求）；仅当用户显式开启 sync_official_quota=true 时才按 ≥30 分钟且仅首次/有新用量时采集。
 	a.mu.RLock()
+	syncOfficial := a.cfg.SyncOfficialQuota
 	loopRunning := a.officialLoopRunning
 	officialQuotas := append([]scanner.OfficialQuotaRecord(nil), a.pendingOfficialQuotas...)
 	a.mu.RUnlock()
-	if !loopRunning && len(officialQuotas) == 0 {
-		officialQuotas = a.collectOfficialQuotasIfDue(context.Background(), extraDirs, boundAccounts)
+	if syncOfficial && !loopRunning && len(officialQuotas) == 0 {
+		officialQuotas = a.collectOfficialQuotasIfDue(context.Background(), extraDirs, boundAccounts, false)
 	}
 
 	sentAny := false
@@ -1119,6 +1146,7 @@ func InspectStatus(res config.ResolveConfigResult, cfg *config.AgentConfig, st *
 		EffectiveBound:           boundAccounts,
 		EffectiveStrict:          strict,
 		AccountMatchStatus:       matchStatus,
+		SyncOfficialQuotaEnabled: cfg.SyncOfficialQuota,
 		AgyCLIPath:               scanner.ResolveAgyBinaryPath(),
 		LastOfficialQuotaAt:      st.LastOfficialQuotaAt,
 		LastOfficialQuotaStatus:  st.LastOfficialQuotaStatus,
@@ -1161,24 +1189,112 @@ func (a *Agent) recordOfficialQuotaOutcome(status, detail string, buckets int, a
 	}
 }
 
-// collectOfficialQuotasIfDue 按 5 分钟节流以只读方式执行 `agy usage --json`，
+// SyncOfficialOnce 手动执行一次只读 `agy usage --json` 并立刻上报至服务端（供 `agy-quota sync-official` 单次命令使用，采完即退、绝不常驻轮询）。
+func (a *Agent) SyncOfficialOnce(ctx context.Context) (OfficialSyncResult, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := a.EnsureBound(); err != nil {
+		return OfficialSyncResult{}, err
+	}
+	_ = a.pullRemoteConfigIfConfigured()
+
+	serverURL, token := a.activeCredentials()
+	if serverURL == "" || token == "" {
+		return OfficialSyncResult{}, errors.New("客户端尚未完成服务端绑定，请先配置 server_url / carpool_code / email")
+	}
+
+	a.mu.RLock()
+	extraDirs := append([]string(nil), a.cfg.ExtraDirs...)
+	boundAccounts, _, _ := a.cfg.EffectiveAccountFilterWithState(a.state)
+	a.mu.RUnlock()
+	if len(boundAccounts) == 0 {
+		return OfficialSyncResult{}, errors.New("未配置绑定邮箱，无法执行防串号校验")
+	}
+
+	binPath := scanner.ResolveAgyBinaryPath()
+	// 预检：若已明确识别到 CLI 登录的是其他账号，直接拒绝以免污染共享池
+	a.accountResolver.Refresh(a.defaultRoots, extraDirs)
+	preCLI := a.accountResolver.CLIAccountEmail()
+	if preCLI != "" && !scanner.MatchesBoundAccounts(preCLI, boundAccounts, true) {
+		a.recordOfficialQuotaOutcome("skipped_account_mismatch", "本机 AGY CLI 活跃账号与绑定邮箱不一致（防串号跳过）", 0, true)
+		return OfficialSyncResult{AgyCLIPath: binPath}, errors.New("本机 AGY CLI 当前登录账号与配置绑定邮箱不一致，为防串号已拒绝上报")
+	}
+
+	nowUTC := a.nowFunc().UTC()
+	records, err := scanner.CollectOfficialQuotasWithError(ctx, a.officialQuotaRunner, nowUTC)
+	if err != nil {
+		if errors.Is(err, scanner.ErrAgyNotFound) {
+			a.recordOfficialQuotaOutcome("skipped_not_found", "未找到 agy CLI 可执行文件", 0, true)
+			return OfficialSyncResult{}, scanner.ErrAgyNotFound
+		}
+		a.recordOfficialQuotaOutcome("failed", fmt.Sprintf("执行 agy usage --json 失败: %v", err), 0, true)
+		return OfficialSyncResult{AgyCLIPath: binPath}, err
+	}
+
+	// 执行后刷新 CLI 认证日志，严格要求检测到的 CLI 账号与绑定邮箱一致
+	a.accountResolver.Refresh(a.defaultRoots, extraDirs)
+	postCLI := a.accountResolver.CLIAccountEmail()
+	if postCLI == "" {
+		a.recordOfficialQuotaOutcome("skipped_account_unknown", "未从本机 AGY CLI 日志识别到活跃邮箱（防串号跳过）", 0, true)
+		return OfficialSyncResult{AgyCLIPath: binPath}, errors.New("未从本机 AGY CLI 日志识别到活跃账号邮箱，为防串号已拒绝上报")
+	}
+	if !scanner.MatchesBoundAccounts(postCLI, boundAccounts, true) {
+		a.recordOfficialQuotaOutcome("skipped_account_mismatch", "本机 AGY CLI 活跃账号与绑定邮箱不一致（防串号跳过）", 0, true)
+		return OfficialSyncResult{AgyCLIPath: binPath}, errors.New("本机 AGY CLI 当前登录账号与配置绑定邮箱不一致，为防串号已拒绝上报")
+	}
+
+	matchTrue := true
+	ingestRes, err := a.postIngest(serverURL, token, []scanner.UsageRecord{}, []scanner.RateLimitRecord{}, ingestHeartbeatMeta{
+		DetectedAccountMatch: &matchTrue,
+		MatchedAccountMask:   scanner.MaskEmail(postCLI),
+		OfficialQuotas:       records,
+	})
+	if err != nil {
+		a.recordOfficialQuotaOutcome("failed", fmt.Sprintf("上报官方配额失败: %v", err), 0, true)
+		return OfficialSyncResult{AgyCLIPath: binPath, Records: records}, err
+	}
+
+	detail := fmt.Sprintf("手动单次上报 %d 个配额桶（服务端更新 %d 个）", len(records), ingestRes.OfficialQuotasUpdated)
+	a.recordOfficialQuotaOutcome("ok", detail, len(records), true)
+	return OfficialSyncResult{
+		AgyCLIPath:    binPath,
+		Records:       records,
+		ServerUpdated: ingestRes.OfficialQuotasUpdated,
+	}, nil
+}
+
+// collectOfficialQuotasIfDue 在显式开启 sync_official_quota=true 时，按 ≥30 分钟节流且仅首次启动或有新增本地用量时只读执行 `agy usage --json`，
 // 并强制校验本机活跃 AGY CLI 账号邮箱与用户绑定邮箱严格一致后才返回快照（防串号污染拼车共享池）。
-func (a *Agent) collectOfficialQuotasIfDue(ctx context.Context, extraDirs []string, boundAccounts []string) []scanner.OfficialQuotaRecord {
+func (a *Agent) collectOfficialQuotasIfDue(ctx context.Context, extraDirs []string, boundAccounts []string, isInitial bool) []scanner.OfficialQuotaRecord {
 	if len(boundAccounts) == 0 {
 		return nil
 	}
 	nowUTC := a.nowFunc().UTC()
 
 	a.mu.Lock()
+	if !a.cfg.SyncOfficialQuota {
+		a.mu.Unlock()
+		return nil
+	}
 	if a.officialCollectRunning {
 		a.mu.Unlock()
 		return nil
 	}
-	if !a.lastOfficialAttemptAt.IsZero() && nowUTC.Sub(a.lastOfficialAttemptAt) < a.officialQuotaInterval {
-		a.mu.Unlock()
-		return nil
+	isFirst := a.lastOfficialAttemptAt.IsZero()
+	if !isFirst {
+		if nowUTC.Sub(a.lastOfficialAttemptAt) < a.officialQuotaInterval {
+			a.mu.Unlock()
+			return nil
+		}
+		if !isInitial && !a.officialHasNewUsage {
+			// 本周期内无新增本地用量，绝不空转轮询
+			a.mu.Unlock()
+			return nil
+		}
 	}
 	a.lastOfficialAttemptAt = nowUTC
+	a.officialHasNewUsage = false
 	a.officialCollectRunning = true
 	a.mu.Unlock()
 

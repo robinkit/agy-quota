@@ -92,7 +92,7 @@ test('Magpie resolveAgyBinaryPath 跨平台路径兜底（无 PATH 场景）', (
   assert.equal(resolvedLinux, '/home/tester/.local/bin/agy');
 });
 
-test('Magpie Collector 官方配额采集防串号与 5 分钟节流', async () => {
+test('Magpie Collector 默认 0 次调用 agy CLI；显式开启 syncOfficialQuota 后按防串号与 ≥30 分钟新用量门控同步', async () => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'magpie-official-quota-'));
   try {
     const cliRoot = path.join(tmp, 'antigravity-cli');
@@ -135,10 +135,15 @@ test('Magpie Collector 官方配额采集防串号与 5 分钟节流', async () 
     let nowMs = Date.parse('2026-12-23T16:00:00Z');
     let runnerCalls = 0;
 
-    // 1. 尚无任何 CLI 账号日志 -> 即使 agy 返回数据，因检测不到 CLI 邮箱也绝不上报
-    const collector = new Collector({
-      configPath: path.join(tmp, 'config.json'),
-      statePath: path.join(tmp, 'state.json'),
+    // 0. 默认配置（syncOfficialQuota 未开启）-> 即使 CLI 邮箱匹配也绝不调用 agy CLI
+    fs.writeFileSync(
+      logPath,
+      'I1223 15:59:00.000000 100 auth.go:1] applyAuthResult: email=alice@gmail.com\n',
+      'utf8',
+    );
+    const defaultCollector = new Collector({
+      configPath: path.join(tmp, 'config-default.json'),
+      statePath: path.join(tmp, 'state-default.json'),
       options: {
         serverUrl: 'https://quota.example.com',
         carpoolCode: 'AGY-2345-6789-ABCD',
@@ -149,7 +154,37 @@ test('Magpie Collector 官方配额采集防串号与 5 分钟节流', async () 
       useUTCLogs: true,
       fetchImpl,
       nowFn: () => nowMs,
-      officialQuotaIntervalMs: 5 * 60 * 1000,
+      officialQuotaIntervalMs: 30 * 60 * 1000,
+      officialQuotaRunner: async () => {
+        runnerCalls += 1;
+        return SAMPLE_AGY_USAGE;
+      },
+    });
+    await defaultCollector.syncOnce();
+    assert.equal(runnerCalls, 0, '默认模式不得调用 agy CLI');
+    assert.equal(ingestBodies[0].official_quotas, undefined);
+
+    // 1. 显式开启 syncOfficialQuota=true，写入不匹配小号日志 -> 直接跳过不拉起 runner
+    fs.writeFileSync(
+      logPath,
+      'I1223 16:05:00.000000 100 auth.go:1] applyAuthResult: email=other@gmail.com\n',
+      'utf8',
+    );
+    const collector = new Collector({
+      configPath: path.join(tmp, 'config.json'),
+      statePath: path.join(tmp, 'state.json'),
+      options: {
+        serverUrl: 'https://quota.example.com',
+        carpoolCode: 'AGY-2345-6789-ABCD',
+        email: 'alice@gmail.com',
+        syncOfficialQuota: true,
+      },
+      defaultRoots: [{ kind: 'agy_cli', label: 'AGY CLI', path: cliBrain }],
+      appStoragePath: path.join(tmp, 'missing-app-storage.json'),
+      useUTCLogs: true,
+      fetchImpl,
+      nowFn: () => nowMs,
+      officialQuotaIntervalMs: 30 * 60 * 1000,
       officialQuotaRunner: async () => {
         runnerCalls += 1;
         return SAMPLE_AGY_USAGE;
@@ -157,32 +192,42 @@ test('Magpie Collector 官方配额采集防串号与 5 分钟节流', async () 
     });
 
     await collector.syncOnce();
-    assert.equal(ingestBodies.length, 1);
-    assert.equal(ingestBodies[0].official_quotas, undefined, '检测不到 CLI 邮箱时不得上报官方快照');
-
-    // 2. 5 分钟后写入不匹配小号日志 -> 直接跳过不拉起 runner 也不上报
-    nowMs += 6 * 60 * 1000;
-    const prevCalls = runnerCalls;
-    fs.writeFileSync(
-      logPath,
-      'I1223 16:05:00.000000 100 auth.go:1] applyAuthResult: email=other@gmail.com\n',
-      'utf8',
-    );
-    await collector.syncOnce();
-    assert.equal(runnerCalls, prevCalls);
+    assert.equal(runnerCalls, 0);
     assert.equal(ingestBodies[1].official_quotas, undefined);
 
-    // 3. 再过 5 分钟切回绑定邮箱 -> 正常上报 4 条官方快照
-    nowMs += 6 * 60 * 1000;
+    // 2. 超过 30 分钟但无新增本地用量 -> 不空转轮询
+    nowMs += 35 * 60 * 1000;
     fs.writeFileSync(
       logPath,
-      'I1223 16:11:00.000000 100 auth.go:1] applyAuthResult: email=alice@gmail.com\n',
+      'I1223 16:35:00.000000 100 auth.go:1] applyAuthResult: email=alice@gmail.com\n',
       'utf8',
     );
     await collector.syncOnce();
-    assert.equal(runnerCalls, prevCalls + 1);
-    assert.equal(Array.isArray(ingestBodies[2].official_quotas), true);
-    assert.equal(ingestBodies[2].official_quotas.length, 4);
+    assert.equal(runnerCalls, 0);
+
+    // 3. 扫描到新增本地用量且已超过 30 分钟 -> 正常上报 4 条官方快照
+    const convDir = path.join(cliBrain, 'conv-magpie-new', '.system_generated', 'logs');
+    fs.mkdirSync(convDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(convDir, 'transcript.jsonl'),
+      JSON.stringify({
+        step_index: 1,
+        type: 'PLANNER_RESPONSE',
+        created_at: '2026-12-23T16:36:00Z',
+        model: 'gemini-4-neon-high',
+        input_tokens: 1000,
+        cache_read_tokens: 0,
+        output_tokens: 200,
+      }) + '\n',
+      'utf8',
+    );
+    await collector.scanOnce();
+    nowMs += 31 * 60 * 1000;
+    await collector.syncOnce();
+    assert.equal(runnerCalls, 1);
+    const latest = ingestBodies[ingestBodies.length - 1];
+    assert.equal(Array.isArray(latest.official_quotas), true);
+    assert.equal(latest.official_quotas.length, 4);
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }

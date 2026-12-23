@@ -52,7 +52,7 @@ export const MAX_BROADCAST_SNAPSHOT_BYTES = 240 * 1024
 const USAGE_BATCH_LIMIT = 200
 const RATE_LIMIT_BATCH_LIMIT = 50
 const STATUS_BAR_DASHBOARD_TTL_MS = 45_000
-const DEFAULT_OFFICIAL_QUOTA_INTERVAL_MS = 5 * 60 * 1000
+const DEFAULT_OFFICIAL_QUOTA_INTERVAL_MS = 30 * 60 * 1000
 
 /** 缓存在 storage:own 中的设备凭据与车队绑定信息（绝不保存明文拼车码，仅存哈希指纹）。 */
 export interface CachedAuthRecord {
@@ -281,6 +281,7 @@ export function createWorkerActivation(deps: WorkerDependencies = {}) {
         ? deps.officialQuotaIntervalMs
         : DEFAULT_OFFICIAL_QUOTA_INTERVAL_MS
     let lastOfficialQuotaAttemptMs = 0
+    let officialHasNewUsage = false
     const sourceRoots = deps.sourceRoots ?? defaultSourceRoots()
     const accountResolver = new AccountResolver({
       appStoragePath: deps.appStoragePath,
@@ -580,6 +581,9 @@ export function createWorkerActivation(deps: WorkerDependencies = {}) {
             )
           }))
           stateStore.enqueueScannedRecords(usageWithAccount, limitsWithAccount, boundAccounts, strict)
+          if (usageWithAccount.length > 0) {
+            officialHasNewUsage = true
+          }
           stateStore.setFileOffset(file.path, scanned.newOffset, scanned.lastModel)
         } catch {
           // 单文件读取异常跳过，不影响其余日志文件扫描
@@ -590,19 +594,24 @@ export function createWorkerActivation(deps: WorkerDependencies = {}) {
       stateStore.saveIfDirty()
     }
 
-    /** 低频只读采集 `agy usage --json` 官方共享池快照，严格校验本机 CLI 账号与绑定邮箱一致防串号。 */
+    /** 仅在用户显式开启 syncOfficialQuota=true 时，按 ≥30 分钟且仅首次或有新增本地用量时只读采集 `agy usage --json`，并严格防串号校验。 */
     async function collectOfficialQuotasIfDue(
       boundAccounts: readonly string[]
     ): Promise<OfficialQuotaWire[]> {
+      if (!settings.syncOfficialQuota) return []
       if (boundAccounts.length === 0) return []
       const now = nowMs()
-      if (
-        lastOfficialQuotaAttemptMs > 0 &&
-        now - lastOfficialQuotaAttemptMs < officialQuotaIntervalMs
-      ) {
-        return []
+      const isFirst = lastOfficialQuotaAttemptMs === 0
+      if (!isFirst) {
+        if (now - lastOfficialQuotaAttemptMs < officialQuotaIntervalMs) {
+          return []
+        }
+        if (!officialHasNewUsage) {
+          return []
+        }
       }
       lastOfficialQuotaAttemptMs = now
+      officialHasNewUsage = false
 
       const preCli = accountResolver.cliAccountEmail()
       if (preCli && !matchesBoundAccounts(preCli, boundAccounts, true)) {

@@ -413,6 +413,98 @@ function bindEvents() {
     });
   });
 
+  // 手动填入官方剩余百分比弹窗（0 CLI 调用，全队访客/成员/站长均可按需校准）
+  const openOfficialManualModal = (prefPool, prefWindow) => {
+    byId('om-error')?.classList.add('hidden');
+    const poolSel = byId('om-pool');
+    const winSel = byId('om-window');
+    const pctInput = byId('om-remaining-pct');
+    const resetInput = byId('om-reset-time');
+    if (poolSel) {
+      if (prefPool === 'gemini' || prefPool === 'claude_gpt') {
+        poolSel.value = prefPool;
+      } else if (state.pool === 'gemini' || state.pool === 'claude_gpt') {
+        poolSel.value = state.pool;
+      }
+    }
+    if (winSel) {
+      if (prefWindow === '5h' || prefWindow === '7d') {
+        winSel.value = prefWindow;
+      } else if (state.window === '5h' || state.window === '7d') {
+        winSel.value = state.window;
+      } else {
+        winSel.value = '7d';
+      }
+    }
+    if (pctInput) pctInput.value = '';
+    if (resetInput) resetInput.value = '';
+    byId('official-manual-modal')?.classList.remove('hidden');
+    pctInput?.focus();
+  };
+
+  on('btn-open-official-manual', 'click', () => openOfficialManualModal());
+
+  on('summary-grid', 'click', (e) => {
+    const btn = e.target.closest('button[data-open-manual-pool]');
+    if (!btn) return;
+    openOfficialManualModal(btn.dataset.openManualPool, state.window === '5h' ? '5h' : '7d');
+  });
+
+  on('official-manual-form', 'submit', async (e) => {
+    e.preventDefault();
+    const errEl = byId('om-error');
+    const submitBtn = byId('om-submit');
+    errEl?.classList.add('hidden');
+    const pool = byId('om-pool')?.value || 'gemini';
+    const windowType = byId('om-window')?.value || '7d';
+    const rawPct = (byId('om-remaining-pct')?.value || '').trim();
+    const pctNum = Number(rawPct);
+    if (rawPct === '' || !Number.isFinite(pctNum) || pctNum < 0 || pctNum > 100) {
+      if (errEl) {
+        errEl.textContent = '请输入 0 到 100 之间的有效数字';
+        errEl.classList.remove('hidden');
+      }
+      return;
+    }
+    let resetTimeISO = '';
+    const rawReset = (byId('om-reset-time')?.value || '').trim();
+    if (rawReset) {
+      const dt = new Date(rawReset);
+      if (Number.isNaN(dt.getTime())) {
+        if (errEl) {
+          errEl.textContent = '重置时间格式无效';
+          errEl.classList.remove('hidden');
+        }
+        return;
+      }
+      resetTimeISO = dt.toISOString();
+    }
+    if (submitBtn) submitBtn.disabled = true;
+    try {
+      const payload = {
+        pool,
+        window_type: windowType,
+        remaining_pct: pctNum,
+      };
+      if (resetTimeISO) payload.reset_time = resetTimeISO;
+      if (state.isOwner && state.carpool?.id) payload.carpool_id = state.carpool.id;
+      await apiFetch('/api/official-quotas/manual', {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      });
+      byId('official-manual-modal')?.classList.add('hidden');
+      showToast(`已保存 ${poolLabel(pool)}（${windowType === '5h' ? '5 小时' : '7 天周池'}）官方剩余 ${pctNum.toFixed(1)}%`);
+      await loadDashboard();
+    } catch (err) {
+      if (errEl) {
+        errEl.textContent = err.message;
+        errEl.classList.remove('hidden');
+      }
+    } finally {
+      if (submitBtn) submitBtn.disabled = false;
+    }
+  });
+
   // 撞限流校准弹窗
   on('btn-open-calibrate', 'click', () => {
     byId('cal-error')?.classList.add('hidden');
@@ -670,7 +762,7 @@ function fmtUSDCompact(v) {
   return fmtUSD(n);
 }
 
-function renderPoolSummaryCard(ps, badgeCls, badgeText, fillCls) {
+function renderPoolSummaryCard(poolKey, ps, badgeCls, badgeText, fillCls) {
   const p = ps || {
     cost_usd: 0,
     cap_usd: 0,
@@ -679,14 +771,18 @@ function renderPoolSummaryCard(ps, badgeCls, badgeText, fillCls) {
     cap_5h_usd: 0,
     cap_7d_usd: 0,
     official_available: false,
+    quota_source: 'static_reference',
   };
   const hasOfficial = Boolean(p.official_available && p.official_remaining_pct !== undefined);
+  const isManualOfficial = hasOfficial && p.quota_source === 'manual_official';
   const remPct = Number(p.official_remaining_pct ?? 100);
   const usedPct = Number(p.official_used_pct ?? 0);
   const barPct = hasOfficial ? Math.min(100, Math.max(0, usedPct)) : Math.min(100, Math.max(0, Number(p.usage_pct_of_cap || 0)));
   const effectiveFillCls = barPct >= 95 ? 'fill-danger' : barPct >= 80 ? 'fill-warn' : fillCls;
   const sourceBadge = hasOfficial
-    ? '<span class="badge badge-ok">官方 agy usage 同步</span>'
+    ? isManualOfficial
+      ? '<span class="badge badge-ok">手动填入官方 %</span>'
+      : '<span class="badge badge-ok">官方 agy 同步</span>'
     : '<span class="badge badge-neutral">静态参考池</span>';
 
   let heroHtml = '';
@@ -700,8 +796,11 @@ function renderPoolSummaryCard(ps, badgeCls, badgeText, fillCls) {
     `;
     const resetText = p.official_reset_at
       ? `重置于 ${fmtTimeShort(p.official_reset_at)}`
-      : '尚未消耗（满额待启）';
-    const obsText = p.official_observed_at ? ` · 同步于 ${fmtRelativeTime(p.official_observed_at)}` : '';
+      : isManualOfficial
+        ? '未填重置时间（按常规窗口估算）'
+        : '尚未消耗（满额待启）';
+    const obsPrefix = isManualOfficial ? ' · 填入于 ' : ' · 同步于 ';
+    const obsText = p.official_observed_at ? `${obsPrefix}${fmtRelativeTime(p.official_observed_at)}` : '';
     resetLineHtml = `<div class="metric-sub num">${escapeHTML(resetText + obsText)}</div>`;
   } else {
     heroHtml = `<div class="metric-big num">${fmtUSD(p.cost_usd)}</div>`;
@@ -713,22 +812,27 @@ function renderPoolSummaryCard(ps, badgeCls, badgeText, fillCls) {
     ? fmtUSD(p.implied_pool_usd)
     : hasOfficial
       ? '待消耗 ≥1%'
-      : '待官方同步';
+      : '待手动校准';
   const impliedSubText = hasImplied
     ? '全员接入后最准'
     : hasOfficial
       ? '已用≥1%自动反推'
-      : '需 agy CLI 同步';
+      : '填入剩余%即反推';
 
   const sourceHint = hasOfficial
-    ? '来源：官方 agy usage 同步 · 实时计算额度 = 全车已上报 ÷ 官方已用%'
-    : '使用静态参考池（任意队友本机安装 agy CLI 后将自动校准为官方实时百分比）';
+    ? isManualOfficial
+      ? '来源：手动填入官方剩余 % · 实时计算额度 = 全车已上报 ÷ 官方已用%'
+      : '来源：官方 agy usage 同步 · 实时计算额度 = 全车已上报 ÷ 官方已用%'
+    : '使用静态参考池（可点击「填入官方 %」手动校准，或手动运行 agy-quota sync-official）';
 
   return `
     <article class="card pool-summary-card">
-      <div class="card-header" style="margin-bottom:8px">
+      <div class="card-header" style="margin-bottom:8px;gap:6px">
         <span class="badge ${badgeCls}">${escapeHTML(badgeText)}</span>
-        ${sourceBadge}
+        <div class="pool-card-head-right">
+          ${sourceBadge}
+          <button class="btn-inline-link" type="button" data-open-manual-pool="${escapeHTML(poolKey)}">填入官方 %</button>
+        </div>
       </div>
       ${heroHtml}
       ${resetLineHtml}
@@ -776,9 +880,15 @@ function renderDashboard(data) {
   const gem = team.pools?.gemini || { cost_usd: 0, cap_usd: 0, usage_pct_of_cap: 0, event_count: 0 };
   const cld = team.pools?.claude_gpt || { cost_usd: 0, cap_usd: 0, usage_pct_of_cap: 0, event_count: 0 };
   const anyOfficial = Boolean(gem.official_available || cld.official_available);
+  const anyManualOnly =
+    anyOfficial &&
+    gem.quota_source !== 'official_agy_usage' &&
+    cld.quota_source !== 'official_agy_usage';
 
   let teamCardBadge = anyOfficial
-    ? '<span class="badge badge-ok">官方实时同步中</span>'
+    ? anyManualOnly
+      ? '<span class="badge badge-ok">已手填官方校准</span>'
+      : '<span class="badge badge-ok">已同步官方校准</span>'
     : '<span class="badge badge-neutral">静态参考模式</span>';
   let teamSubLine = `官方参考合计 ${fmtUSD(team.pool_cap_usd)} · Gemini 与 Claude/GPT 独立计额`;
   if (state.pool !== 'all' && team.official_available && team.official_remaining_pct !== undefined) {
@@ -804,12 +914,12 @@ function renderDashboard(data) {
       <div class="pool-source-note" style="margin-top:12px">
         ${anyOfficial
           ? '右侧两池独立展示官方真实剩余水位与自动反推满池额度；若计算额度明显低于官方参考额度，可排查是否有队友尚未接入客户端。'
-          : '任意队友本机安装 agy CLI 并登录家庭组邮箱后，客户端每 5 分钟自动只读校准两池官方实时百分比。'}
+          : '客户端默认纯只读本地日志（0 次调用 agy CLI）。点击「填入官方剩余 %」或按需运行 agy-quota sync-official 即可校准双池。'}
       </div>
     </article>
 
-    ${renderPoolSummaryCard(gem, 'badge-gemini', 'Gemini 池', 'fill-gemini')}
-    ${renderPoolSummaryCard(cld, 'badge-claude', 'Claude & GPT 池', 'fill-claude')}
+    ${renderPoolSummaryCard('gemini', gem, 'badge-gemini', 'Gemini 池', 'fill-gemini')}
+    ${renderPoolSummaryCard('claude_gpt', cld, 'badge-claude', 'Claude & GPT 池', 'fill-claude')}
   `;
 
   const lockSuffix = data.carpool?.locked ? ' · 站长已手动锁车' : ' · 不限人数';

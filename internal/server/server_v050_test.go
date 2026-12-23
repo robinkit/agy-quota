@@ -306,3 +306,95 @@ func TestOfficialQuotaSnapshotsWindowAlignmentAndImpliedPool(t *testing.T) {
 		t.Fatalf("expected nil implied_pool_usd when used < 1%%, got %v", *gem5.ImpliedPoolUSD)
 	}
 }
+
+func TestManualOfficialQuotaEndpointAndCSRF(t *testing.T) {
+	store, err := storage.OpenServerStore(filepath.Join(t.TempDir(), "manual_official.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	boot, err := store.EnsureBootstrap("agy_own_manual_official_key")
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := New(store)
+	fixedNow := time.Date(2026, 12, 24, 12, 0, 0, 0, time.UTC)
+	srv.nowFunc = func() time.Time { return fixedNow }
+	ts := httptest.NewServer(srv)
+	defer ts.Close()
+
+	_, tok, _, err := store.JoinCarpoolByEmail(boot.DefaultCarpool.ID, "alice@gmail.com", "Alice", "agent")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// 上报 $120 Gemini 用量（在近 7 天内）
+	_ = mustJSONReq(t, http.MethodPost, ts.URL+"/api/ingest", tok, map[string]any{
+		"usage": []scanner.UsageRecord{
+			{
+				SessionHash:  "manual-official-01",
+				StepIndex:    1,
+				CreatedAt:    fixedNow.Add(-2 * time.Hour).Format(time.RFC3339),
+				Model:        "gemini-4-carbon-high",
+				OutputTokens: 6_000_000, // $120
+			},
+		},
+	})
+
+	// 纯拼车码进入获取 Cookie 会话（未选身份也可按需手填官方剩余%）
+	enterResp := mustJSONReq(t, http.MethodPost, ts.URL+"/api/carpool/enter", "", map[string]any{
+		"code": boot.DefaultCarpoolCode,
+	})
+	if enterResp.StatusCode != http.StatusOK {
+		t.Fatalf("enter want 200, got %d", enterResp.StatusCode)
+	}
+	var sessCookie *http.Cookie
+	for _, c := range enterResp.Cookies() {
+		if c.Name == sessionCookieName {
+			sessCookie = c
+		}
+	}
+	if sessCookie == nil {
+		t.Fatal("missing session cookie")
+	}
+
+	// 1. 缺 CSRF 头 -> 403
+	if r := mustCookieReq(t, http.MethodPost, ts.URL+"/api/official-quotas/manual", sessCookie, ts.URL, "", map[string]any{
+		"pool":          "gemini",
+		"window_type":   "7d",
+		"remaining_pct": 95.0,
+	}); r.StatusCode != http.StatusForbidden {
+		t.Fatalf("missing CSRF header want 403, got %d", r.StatusCode)
+	}
+
+	// 2. 非法百分比 (>100) -> 400
+	if r := mustCookieReq(t, http.MethodPost, ts.URL+"/api/official-quotas/manual", sessCookie, ts.URL, "agy-quota", map[string]any{
+		"pool":          "gemini",
+		"window_type":   "7d",
+		"remaining_pct": 120.0,
+	}); r.StatusCode != http.StatusBadRequest {
+		t.Fatalf("invalid remaining_pct want 400, got %d", r.StatusCode)
+	}
+
+	// 3. 合法手填（不填 reset_time 也能生效并立即反推：剩余 95% -> 已用 5% -> $120 / 0.05 = $2400）
+	okResp := mustCookieReq(t, http.MethodPost, ts.URL+"/api/official-quotas/manual", sessCookie, ts.URL, "agy-quota", map[string]any{
+		"pool":          "gemini",
+		"window_type":   "7d",
+		"remaining_pct": 95.0,
+	})
+	if okResp.StatusCode != http.StatusOK {
+		t.Fatalf("manual official quota submit want 200, got %d", okResp.StatusCode)
+	}
+
+	dash := fetchDashboardWithCookie(t, ts.URL+"/api/dashboard?window=7d&pool=all", sessCookie)
+	gem := dash.Team.Pools[pricing.PoolGemini]
+	if !gem.OfficialAvailable || gem.QuotaSource != "manual_official" {
+		t.Fatalf("expected manual_official source, got %+v", gem)
+	}
+	if gem.OfficialRemainingPct == nil || math.Abs(*gem.OfficialRemainingPct-95.0) > 1e-4 {
+		t.Fatalf("expected remaining 95%%, got %v", gem.OfficialRemainingPct)
+	}
+	if gem.ImpliedPoolUSD == nil || math.Abs(*gem.ImpliedPoolUSD-2400.0) > 1e-2 {
+		t.Fatalf("expected implied pool $2400 from manual input without reset_time, got %v", gem.ImpliedPoolUSD)
+	}
+}

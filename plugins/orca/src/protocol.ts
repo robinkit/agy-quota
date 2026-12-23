@@ -18,6 +18,7 @@ export interface PluginSettings {
   syncIntervalSec: number
   paused: boolean
   statusBarEnabled: boolean
+  syncOfficialQuota: boolean
 }
 
 export const DEFAULT_SETTINGS: PluginSettings = {
@@ -26,7 +27,8 @@ export const DEFAULT_SETTINGS: PluginSettings = {
   email: '',
   syncIntervalSec: 15,
   paused: false,
-  statusBarEnabled: false
+  statusBarEnabled: false,
+  syncOfficialQuota: false
 }
 
 /** 仅包含脱敏后的用量统计字段，绝不含对话正文、思维链、工具参数或文件路径。 */
@@ -130,7 +132,7 @@ export interface PoolSummary {
   official_reset_at?: string
   official_observed_at?: string
   implied_pool_usd?: number
-  quota_source?: 'official_agy_usage' | 'static_reference' | string
+  quota_source?: 'official_agy_usage' | 'manual_official' | 'static_reference' | string
   window_start?: string
   window_end?: string
 }
@@ -148,7 +150,7 @@ export interface TeamSummary {
   official_reset_at?: string
   official_observed_at?: string
   implied_pool_usd?: number
-  quota_source?: 'official_agy_usage' | 'static_reference' | string
+  quota_source?: 'official_agy_usage' | 'manual_official' | 'static_reference' | string
   input_tokens: number
   cache_read_tokens: number
   output_tokens: number
@@ -358,7 +360,9 @@ export function normalizeSettings(raw: Partial<PluginSettings> | Record<string, 
     syncIntervalSec: clampSyncIntervalSec(raw.syncIntervalSec),
     paused: typeof raw.paused === 'boolean' ? raw.paused : DEFAULT_SETTINGS.paused,
     statusBarEnabled:
-      typeof raw.statusBarEnabled === 'boolean' ? raw.statusBarEnabled : DEFAULT_SETTINGS.statusBarEnabled
+      typeof raw.statusBarEnabled === 'boolean' ? raw.statusBarEnabled : DEFAULT_SETTINGS.statusBarEnabled,
+    syncOfficialQuota:
+      typeof raw.syncOfficialQuota === 'boolean' ? raw.syncOfficialQuota : DEFAULT_SETTINGS.syncOfficialQuota
   }
 }
 
