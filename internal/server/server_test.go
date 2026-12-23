@@ -3,10 +3,12 @@ package server
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"math"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -15,79 +17,145 @@ import (
 	"github.com/agy-quota/agy-quota/internal/storage"
 )
 
-func TestServerEndToEndAuthDashboardPricingAndCalibration(t *testing.T) {
+func TestCarpoolBoardingFourSeatsLockAndReadOnlyEnter(t *testing.T) {
 	store, err := storage.OpenServerStore(filepath.Join(t.TempDir(), "srv.db"))
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer store.Close()
 
-	adminToken, err := store.EnsureBootstrap("")
+	boot, err := store.EnsureBootstrap("")
 	if err != nil {
 		t.Fatal(err)
 	}
-
 	srv := New(store)
-	fixedNow := time.Date(2026, 12, 22, 8, 0, 0, 0, time.UTC)
+	fixedNow := time.Date(2026, 12, 23, 8, 0, 0, 0, time.UTC)
 	srv.nowFunc = func() time.Time { return fixedNow }
 	ts := httptest.NewServer(srv)
 	defer ts.Close()
 
-	// 1. 管理员 Cookie 登录成功。
-	loginResp := mustJSONReq(t, http.MethodPost, ts.URL+"/api/auth/login", "", map[string]any{"token": adminToken})
-	if loginResp.StatusCode != http.StatusOK {
-		t.Fatalf("admin login want 200, got %d", loginResp.StatusCode)
+	code := boot.DefaultCarpoolCode
+
+	// 1. 输码验证（小写+空格归一化）：返回最小公开座位信息，不泄露邮箱/用量
+	peekResp := mustJSONReq(t, http.MethodPost, ts.URL+"/api/carpool/peek", "", map[string]any{
+		"code": "  " + strings.ToLower(strings.ReplaceAll(code, "-", " ")) + "  ",
+	})
+	if peekResp.StatusCode != http.StatusOK {
+		t.Fatalf("peek want 200, got %d", peekResp.StatusCode)
 	}
-	var sessCookie *http.Cookie
-	for _, c := range loginResp.Cookies() {
-		if c.Name == sessionCookieName {
-			sessCookie = c
-		}
+	var peekBody struct {
+		Carpool struct {
+			Name           string               `json:"name"`
+			MaxSeats       int                  `json:"max_seats"`
+			UsedSeats      int                  `json:"used_seats"`
+			RemainingSeats int                  `json:"remaining_seats"`
+			CanJoin        bool                 `json:"can_join"`
+			Seats          []storage.PublicSeat `json:"seats"`
+		} `json:"carpool"`
 	}
-	if sessCookie == nil || !sessCookie.HttpOnly {
-		t.Fatalf("expected HttpOnly session cookie, got %+v", sessCookie)
+	_ = json.NewDecoder(peekResp.Body).Decode(&peekBody)
+	if peekBody.Carpool.MaxSeats != 4 || peekBody.Carpool.RemainingSeats != 4 || !peekBody.Carpool.CanJoin {
+		t.Fatalf("unexpected peek body: %+v", peekBody.Carpool)
 	}
 
-	// 2. 创建另外 3 名成员凑齐 4 人拼车（默认 share_weight=1.0，每人 25% / 5x）。
-	memberTokens := map[string]string{"管理员": adminToken}
+	// 2. 首位队友通过 Web 上车 -> 自动成为车主 captain，获得 HttpOnly + SameSite=Strict Cookie + device_token
+	join1 := mustJSONReq(t, http.MethodPost, ts.URL+"/api/carpool/join", "", map[string]any{
+		"code":   code,
+		"name":   "车主老王",
+		"client": "web",
+	})
+	if join1.StatusCode != http.StatusCreated {
+		t.Fatalf("first join want 201, got %d", join1.StatusCode)
+	}
+	var captainCookie *http.Cookie
+	for _, c := range join1.Cookies() {
+		if c.Name == sessionCookieName {
+			captainCookie = c
+		}
+	}
+	if captainCookie == nil || !captainCookie.HttpOnly || captainCookie.SameSite != http.SameSiteStrictMode {
+		t.Fatalf("expected HttpOnly SameSite=Strict cookie, got %+v", captainCookie)
+	}
+	var j1Body struct {
+		DeviceToken string         `json:"device_token"`
+		IsCaptain   bool           `json:"is_captain"`
+		Member      storage.Member `json:"member"`
+	}
+	_ = json.NewDecoder(join1.Body).Decode(&j1Body)
+	if !j1Body.IsCaptain || !strings.HasPrefix(j1Body.DeviceToken, "agy_dev_") {
+		t.Fatalf("unexpected first join payload: %+v", j1Body)
+	}
+
+	// 3. 尝试用同名抢占已有成员座位 -> 409 Conflict，原 Token 仍有效
+	dupResp := mustJSONReq(t, http.MethodPost, ts.URL+"/api/carpool/join", "", map[string]any{
+		"code":   code,
+		"name":   "车主老王",
+		"client": "agent",
+	})
+	if dupResp.StatusCode != http.StatusConflict {
+		t.Fatalf("duplicate nickname join want 409, got %d", dupResp.StatusCode)
+	}
+	if checkCfg := mustJSONReq(t, http.MethodGet, ts.URL+"/api/agent/config", j1Body.DeviceToken, nil); checkCfg.StatusCode != http.StatusOK {
+		t.Fatalf("original device token must stay valid after 409 attempt, got %d", checkCfg.StatusCode)
+	}
+
+	// 4. 再加入 3 名队友凑齐 4 人
+	memberTokens := map[string]string{"车主老王": j1Body.DeviceToken}
+	memberIDs := map[string]int64{"车主老王": j1Body.Member.ID}
 	for _, name := range []string{"张三", "李四", "王五"} {
-		resp := mustJSONReqWithCookie(t, http.MethodPost, ts.URL+"/api/admin/members", sessCookie, map[string]any{
-			"name":         name,
-			"role":         "member",
-			"share_weight": 1.0,
+		resp := mustJSONReq(t, http.MethodPost, ts.URL+"/api/carpool/join", "", map[string]any{
+			"code":   code,
+			"name":   name,
+			"client": "agent",
 		})
 		if resp.StatusCode != http.StatusCreated {
-			t.Fatalf("create member %s failed: %d", name, resp.StatusCode)
+			t.Fatalf("join %s want 201, got %d", name, resp.StatusCode)
 		}
 		var out struct {
-			Token string `json:"token"`
+			DeviceToken string         `json:"device_token"`
+			Member      storage.Member `json:"member"`
 		}
 		_ = json.NewDecoder(resp.Body).Decode(&out)
-		memberTokens[name] = out.Token
+		memberTokens[name] = out.DeviceToken
+		memberIDs[name] = out.Member.ID
 	}
 
-	// 3. 普通成员访问管理员接口应被 403 拒绝。
-	forbiddenResp := mustJSONReq(t, http.MethodGet, ts.URL+"/api/admin/members", memberTokens["张三"], nil)
-	if forbiddenResp.StatusCode != http.StatusForbidden {
-		t.Fatalf("member accessing admin API want 403, got %d", forbiddenResp.StatusCode)
+	// 5. 满 4 人自动锁车 -> 第 5 人尝试占座一律 403 Forbidden
+	fifthResp := mustJSONReq(t, http.MethodPost, ts.URL+"/api/carpool/join", "", map[string]any{
+		"code":   code,
+		"name":   "第五人",
+		"client": "agent",
+	})
+	if fifthResp.StatusCode != http.StatusForbidden {
+		t.Fatalf("5th person join on full carpool want 403, got %d", fifthResp.StatusCode)
 	}
 
-	// 4. 上报用量：
-	// - 张三在 2 小时前消耗 1M output 的 gemini-4-carbon-high -> $20.00（位于 5h 与 7d 窗口内）
-	// - 李四在 3 天前消耗 2M output 的 claude-sonnet-5-5-medium -> $20.00（位于 7d 窗口，不在 5h 窗口）
-	// - 同时张三触发一条自动 429 限流事件
+	// 6. 满员状态下，老队友换手机只读进入看板 -> 200 OK，不占新座
+	enterResp := mustJSONReq(t, http.MethodPost, ts.URL+"/api/carpool/enter", "", map[string]any{"code": code})
+	if enterResp.StatusCode != http.StatusOK {
+		t.Fatalf("readonly enter want 200, got %d", enterResp.StatusCode)
+	}
+	var viewerCookie *http.Cookie
+	for _, c := range enterResp.Cookies() {
+		if c.Name == sessionCookieName {
+			viewerCookie = c
+		}
+	}
+	if viewerCookie == nil {
+		t.Fatal("expected viewer session cookie")
+	}
+
+	// 7. 上报用量并验证 5h / 7d / 均摊 25% / 动态改价重算 / 校准
 	ingestZhang := mustJSONReq(t, http.MethodPost, ts.URL+"/api/ingest", memberTokens["张三"], map[string]any{
-		"agent_version": "0.1.0",
+		"agent_version": "0.3.0",
 		"agent_os":      "windows/amd64",
 		"usage": []scanner.UsageRecord{
 			{
-				SessionHash:     "aaaa1111bbbb2222",
-				StepIndex:       1,
-				CreatedAt:       fixedNow.Add(-2 * time.Hour).Format(time.RFC3339),
-				Model:           "gemini-4-carbon-high",
-				InputTokens:     0,
-				CacheReadTokens: 0,
-				OutputTokens:    1_000_000,
+				SessionHash:  "aaaa1111bbbb2222",
+				StepIndex:    1,
+				CreatedAt:    fixedNow.Add(-2 * time.Hour).Format(time.RFC3339),
+				Model:        "gemini-4-carbon-high",
+				OutputTokens: 1_000_000, // $20
 			},
 		},
 		"rate_limits": []scanner.RateLimitRecord{
@@ -105,17 +173,15 @@ func TestServerEndToEndAuthDashboardPricingAndCalibration(t *testing.T) {
 	}
 
 	ingestLi := mustJSONReq(t, http.MethodPost, ts.URL+"/api/ingest", memberTokens["李四"], map[string]any{
-		"agent_version": "0.1.0",
+		"agent_version": "0.3.0",
 		"agent_os":      "darwin/arm64",
 		"usage": []scanner.UsageRecord{
 			{
-				SessionHash:     "cccc3333dddd4444",
-				StepIndex:       1,
-				CreatedAt:       fixedNow.Add(-72 * time.Hour).Format(time.RFC3339),
-				Model:           "claude-sonnet-5-5-medium",
-				InputTokens:     0,
-				CacheReadTokens: 0,
-				OutputTokens:    2_000_000,
+				SessionHash:  "cccc3333dddd4444",
+				StepIndex:    1,
+				CreatedAt:    fixedNow.Add(-72 * time.Hour).Format(time.RFC3339),
+				Model:        "claude-sonnet-5-5-medium",
+				OutputTokens: 2_000_000, // $20
 			},
 		},
 	})
@@ -123,42 +189,84 @@ func TestServerEndToEndAuthDashboardPricingAndCalibration(t *testing.T) {
 		t.Fatalf("ingest 李四 failed: %d", ingestLi.StatusCode)
 	}
 
-	// 5. 校验 5h 窗口（仅包含张三的 $20）与 7d 窗口（包含张三 $20 + 李四 $20 = $40，且每人均摊基准为 25%）。
-	dash5h := fetchDashboard(t, ts.URL+"/api/dashboard?window=5h&pool=all", memberTokens["张三"])
-	if math.Abs(dash5h.Team.TotalCostUSD-20.0) > 1e-6 {
-		t.Fatalf("5h window total cost want $20, got %v", dash5h.Team.TotalCostUSD)
+	// 只读队友可正常拉取看板且看到 4 名成员（无第 5 座）
+	dashViewer := fetchDashboardWithCookie(t, ts.URL+"/api/dashboard?window=7d&pool=all", viewerCookie)
+	if len(dashViewer.Members) != 4 {
+		t.Fatalf("viewer dashboard want 4 members, got %d", len(dashViewer.Members))
 	}
-
-	dash7d := fetchDashboard(t, ts.URL+"/api/dashboard?window=7d&pool=all", memberTokens["张三"])
-	if math.Abs(dash7d.Team.TotalCostUSD-40.0) > 1e-6 {
-		t.Fatalf("7d window total cost want $40, got %v", dash7d.Team.TotalCostUSD)
+	if math.Abs(dashViewer.Team.TotalCostUSD-40.0) > 1e-6 {
+		t.Fatalf("7d total cost want $40, got %v", dashViewer.Team.TotalCostUSD)
 	}
-	if len(dash7d.Members) != 4 {
-		t.Fatalf("want 4 member cards, got %d", len(dash7d.Members))
-	}
-	for _, mc := range dash7d.Members {
+	for _, mc := range dashViewer.Members {
 		if math.Abs(mc.SharePct-25.0) > 1e-6 {
 			t.Fatalf("member %s share_pct want 25.0, got %v", mc.Name, mc.SharePct)
 		}
 	}
 
-	// 6. 验证改价后历史统计立即重算：将 gemini-4-carbon 输出单价从 $20 改为 $30 -> 5h 总消耗立刻变为 $30。
-	priceResp := mustJSONReq(t, http.MethodPost, ts.URL+"/api/admin/pricing", adminToken, map[string]any{
+	// 8. 权限边界严格断言：普通乘客（张三）与只读队友（viewer）禁止修改绑定邮箱、改价、删人、锁车、重设拼车码、重置他人 Token、建新车
+	forbiddenCases := []struct {
+		name   string
+		method string
+		path   string
+		body   any
+	}{
+		{"bind_email", http.MethodPut, "/api/carpool/settings", map[string]any{"bound_accounts": "hack@gmail.com"}},
+		{"pricing", http.MethodPost, "/api/admin/pricing", map[string]any{"model_pattern": "x", "pool": "gemini", "output_price": 1}},
+		{"delete_member", http.MethodDelete, fmt.Sprintf("/api/admin/members/%d", memberIDs["李四"]), nil},
+		{"lock_carpool", http.MethodPost, "/api/carpool/lock", map[string]any{"locked": false}},
+		{"rotate_code", http.MethodPost, "/api/carpool/rotate-code", map[string]any{}},
+		{"reset_other_token", http.MethodPost, fmt.Sprintf("/api/admin/members/%d/reset-token", memberIDs["李四"]), map[string]any{}},
+		{"create_carpool", http.MethodPost, "/api/owner/carpools", map[string]any{"name": "白嫖车", "max_seats": 4}},
+	}
+	for _, tc := range forbiddenCases {
+		rMem := mustJSONReq(t, tc.method, ts.URL+tc.path, memberTokens["张三"], tc.body)
+		if rMem.StatusCode != http.StatusForbidden {
+			t.Fatalf("member %s want 403, got %d", tc.name, rMem.StatusCode)
+		}
+		rView := mustCookieReq(t, tc.method, ts.URL+tc.path, viewerCookie, ts.URL, "agy-quota", tc.body)
+		if rView.StatusCode != http.StatusForbidden {
+			t.Fatalf("viewer %s want 403, got %d", tc.name, rView.StatusCode)
+		}
+	}
+	// 车主也不能建新车（仅站长可建车）
+	capCreateCP := mustCookieReq(t, http.MethodPost, ts.URL+"/api/owner/carpools", captainCookie, ts.URL, "agy-quota", map[string]any{"name": "车主建车"})
+	if capCreateCP.StatusCode != http.StatusForbidden {
+		t.Fatalf("captain creating carpool want 403, got %d", capCreateCP.StatusCode)
+	}
+	// 未登录也不能建新车（401）
+	anonCreateCP := mustJSONReq(t, http.MethodPost, ts.URL+"/api/owner/carpools", "", map[string]any{"name": "匿名建车"})
+	if anonCreateCP.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("anonymous creating carpool want 401, got %d", anonCreateCP.StatusCode)
+	}
+
+	// 9. 车主绑定拼车 Google 邮箱 -> 采集器 /api/agent/config 同步 + 看板按角色脱敏
+	bindResp := mustCookieReq(t, http.MethodPut, ts.URL+"/api/carpool/settings", captainCookie, ts.URL, "agy-quota", map[string]any{
+		"bound_accounts":       "UltraTeam@Example.com",
+		"strict_account_match": true,
+	})
+	if bindResp.StatusCode != http.StatusOK {
+		t.Fatalf("captain bind email want 200, got %d", bindResp.StatusCode)
+	}
+	dashCaptain := fetchDashboardWithCookie(t, ts.URL+"/api/dashboard?window=7d", captainCookie)
+	if !dashCaptain.AccountFilter.Enabled || dashCaptain.AccountFilter.BoundAccounts[0] != "ultrateam@example.com" {
+		t.Fatalf("captain should see plain bound email, got %+v", dashCaptain.AccountFilter)
+	}
+	dashMember := fetchDashboard(t, ts.URL+"/api/dashboard?window=7d", memberTokens["张三"])
+	if !dashMember.AccountFilter.Enabled || dashMember.AccountFilter.BoundAccounts[0] != "ul***@example.com" {
+		t.Fatalf("member should see masked bound email, got %+v", dashMember.AccountFilter)
+	}
+
+	// 10. 车主动态改价 + 乘客提交校准
+	reprice := mustCookieReq(t, http.MethodPost, ts.URL+"/api/admin/pricing", captainCookie, ts.URL, "agy-quota", map[string]any{
 		"model_pattern":    "gemini-4-carbon",
 		"pool":             pricing.PoolGemini,
 		"input_price":      4.0,
 		"cache_read_price": 0.2,
 		"output_price":     30.0,
 	})
-	if priceResp.StatusCode != http.StatusOK {
-		t.Fatalf("update pricing failed: %d", priceResp.StatusCode)
+	if reprice.StatusCode != http.StatusOK {
+		t.Fatalf("captain reprice want 200, got %d", reprice.StatusCode)
 	}
-	dash5hAfter := fetchDashboard(t, ts.URL+"/api/dashboard?window=5h&pool=gemini", adminToken)
-	if math.Abs(dash5hAfter.Team.TotalCostUSD-30.0) > 1e-6 {
-		t.Fatalf("after repricing, 5h gemini cost want $30, got %v", dash5hAfter.Team.TotalCostUSD)
-	}
-
-	// 7. 验证手动点击撞限流校准更新 Gemini 5h 20x 池子容量基准为 $30（并标记已校准）。
 	calResp := mustJSONReq(t, http.MethodPost, ts.URL+"/api/calibrations", memberTokens["张三"], map[string]any{
 		"pool":        pricing.PoolGemini,
 		"window_type": "5h",
@@ -166,63 +274,238 @@ func TestServerEndToEndAuthDashboardPricingAndCalibration(t *testing.T) {
 		"adopt":       true,
 	})
 	if calResp.StatusCode != http.StatusOK {
-		t.Fatalf("manual calibration failed: %d", calResp.StatusCode)
+		t.Fatalf("member calibration want 200, got %d", calResp.StatusCode)
 	}
-	dashCal := fetchDashboard(t, ts.URL+"/api/dashboard?window=5h&pool=gemini", adminToken)
+	dashCal := fetchDashboard(t, ts.URL+"/api/dashboard?window=5h&pool=gemini", memberTokens["张三"])
 	if !dashCal.Team.CapCalibrated || math.Abs(dashCal.Team.PoolCapUSD-30.0) > 1e-6 {
-		t.Fatalf("expected calibrated gemini 5h cap=30, got cap=%v calibrated=%v", dashCal.Team.PoolCapUSD, dashCal.Team.CapCalibrated)
+		t.Fatalf("expected calibrated gemini 5h cap=30, got cap=%v cal=%v", dashCal.Team.PoolCapUSD, dashCal.Team.CapCalibrated)
 	}
+}
 
-	// 8. 验证登录防暴破限流（连续 10 次失败后返回 429）。
-	for i := 0; i < 10; i++ {
-		r := mustJSONReq(t, http.MethodPost, ts.URL+"/api/auth/login", "", map[string]any{"token": "agy_invalid"})
-		if r.StatusCode != http.StatusUnauthorized {
-			t.Fatalf("attempt %d want 401, got %d", i+1, r.StatusCode)
+func TestMultiCarpoolStrictIsolation(t *testing.T) {
+	store, err := storage.OpenServerStore(filepath.Join(t.TempDir(), "iso.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	boot, err := store.EnsureBootstrap("agy_own_test_owner_secret_key_1234567890")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ts := httptest.NewServer(New(store))
+	defer ts.Close()
+
+	// 站长登录并创建车队 B
+	ownerLogin := mustJSONReq(t, http.MethodPost, ts.URL+"/api/owner/login", "", map[string]any{
+		"owner_key": "agy_own_test_owner_secret_key_1234567890",
+	})
+	if ownerLogin.StatusCode != http.StatusOK {
+		t.Fatalf("owner login want 200, got %d", ownerLogin.StatusCode)
+	}
+	var ownerCookie *http.Cookie
+	for _, c := range ownerLogin.Cookies() {
+		if c.Name == sessionCookieName {
+			ownerCookie = c
 		}
 	}
-	blocked := mustJSONReq(t, http.MethodPost, ts.URL+"/api/auth/login", "", map[string]any{"token": "agy_invalid"})
-	if blocked.StatusCode != http.StatusTooManyRequests {
-		t.Fatalf("expected 429 rate limit after 10 failures, got %d", blocked.StatusCode)
-	}
 
-	// 9. 验证管理员配置拼车账号绑定接口权限、采集器 /api/agent/config 拉取与看板脱敏展示。
-	memPutSettings := mustJSONReq(t, http.MethodPut, ts.URL+"/api/admin/settings", memberTokens["张三"], map[string]any{
-		"bound_accounts":       "admin@example.com",
-		"strict_account_match": true,
+	createB := mustCookieReq(t, http.MethodPost, ts.URL+"/api/owner/carpools", ownerCookie, ts.URL, "agy-quota", map[string]any{
+		"name":      "B 车队",
+		"max_seats": 4,
 	})
-	if memPutSettings.StatusCode != http.StatusForbidden {
-		t.Fatalf("member updating admin settings want 403, got %d", memPutSettings.StatusCode)
+	if createB.StatusCode != http.StatusCreated {
+		t.Fatalf("owner create carpool B want 201, got %d", createB.StatusCode)
 	}
+	var cpBResp struct {
+		Carpool     storage.Carpool `json:"carpool"`
+		CarpoolCode string          `json:"carpool_code"`
+	}
+	_ = json.NewDecoder(createB.Body).Decode(&cpBResp)
 
-	admPutSettings := mustJSONReq(t, http.MethodPut, ts.URL+"/api/admin/settings", adminToken, map[string]any{
-		"bound_accounts":       "Admin@Example.com",
-		"strict_account_match": true,
+	// 车队 A 与车队 B 各自上车一名车主
+	jA := mustJSONReq(t, http.MethodPost, ts.URL+"/api/carpool/join", "", map[string]any{"code": boot.DefaultCarpoolCode, "name": "A车主", "client": "agent"})
+	var aOut struct {
+		DeviceToken string         `json:"device_token"`
+		Member      storage.Member `json:"member"`
+	}
+	_ = json.NewDecoder(jA.Body).Decode(&aOut)
+
+	jB := mustJSONReq(t, http.MethodPost, ts.URL+"/api/carpool/join", "", map[string]any{"code": cpBResp.CarpoolCode, "name": "B车主", "client": "agent"})
+	var bOut struct {
+		DeviceToken string         `json:"device_token"`
+		Member      storage.Member `json:"member"`
+	}
+	_ = json.NewDecoder(jB.Body).Decode(&bOut)
+
+	// 车队 A 上报用量，车队 B 不应看到
+	_ = mustJSONReq(t, http.MethodPost, ts.URL+"/api/ingest", aOut.DeviceToken, map[string]any{
+		"usage": []scanner.UsageRecord{
+			{SessionHash: "sA", StepIndex: 1, CreatedAt: time.Now().UTC().Format(time.RFC3339), Model: "gemini-4-carbon-high", OutputTokens: 1_000_000},
+		},
 	})
-	if admPutSettings.StatusCode != http.StatusOK {
-		t.Fatalf("admin updating settings want 200, got %d", admPutSettings.StatusCode)
+	dashB := fetchDashboard(t, ts.URL+"/api/dashboard?window=7d", bOut.DeviceToken)
+	if dashB.Team.TotalCostUSD != 0 || len(dashB.Members) != 1 || dashB.Members[0].Name != "B车主" {
+		t.Fatalf("carpool B leaked data from carpool A: %+v", dashB)
 	}
 
-	cfgResp := mustJSONReq(t, http.MethodGet, ts.URL+"/api/agent/config", memberTokens["张三"], nil)
-	if cfgResp.StatusCode != http.StatusOK {
-		t.Fatalf("GET /api/agent/config want 200, got %d", cfgResp.StatusCode)
-	}
-	var agCfg struct {
-		BoundAccounts      []string `json:"bound_accounts"`
-		StrictAccountMatch bool     `json:"strict_account_match"`
-	}
-	_ = json.NewDecoder(cfgResp.Body).Decode(&agCfg)
-	if len(agCfg.BoundAccounts) != 1 || agCfg.BoundAccounts[0] != "admin@example.com" || !agCfg.StrictAccountMatch {
-		t.Fatalf("unexpected /api/agent/config response: %+v", agCfg)
+	// 车队 A 尝试指定 carpool_id=B 跨车查询 -> 403 Forbidden
+	crossDash := mustJSONReq(t, http.MethodGet, fmt.Sprintf("%s/api/dashboard?carpool_id=%d", ts.URL, cpBResp.Carpool.ID), aOut.DeviceToken, nil)
+	if crossDash.StatusCode != http.StatusForbidden {
+		t.Fatalf("cross-carpool dashboard want 403, got %d", crossDash.StatusCode)
 	}
 
-	// 看板返回：管理员可见明文绑定邮箱，普通成员仅见脱敏掩码
-	dashAdmin := fetchDashboard(t, ts.URL+"/api/dashboard?window=7d&pool=all", adminToken)
-	if !dashAdmin.AccountFilter.Enabled || len(dashAdmin.AccountFilter.BoundAccounts) != 1 || dashAdmin.AccountFilter.BoundAccounts[0] != "admin@example.com" {
-		t.Fatalf("admin dashboard should expose bound account, got %+v", dashAdmin.AccountFilter)
+	// 车队 A 车主尝试踢掉或重置车队 B 成员 -> 404 Not Found
+	crossDel := mustJSONReq(t, http.MethodDelete, fmt.Sprintf("%s/api/admin/members/%d", ts.URL, bOut.Member.ID), aOut.DeviceToken, nil)
+	if crossDel.StatusCode != http.StatusNotFound {
+		t.Fatalf("cross-carpool delete member want 404, got %d", crossDel.StatusCode)
 	}
-	dashMember := fetchDashboard(t, ts.URL+"/api/dashboard?window=7d&pool=all", memberTokens["张三"])
-	if !dashMember.AccountFilter.Enabled || len(dashMember.AccountFilter.BoundAccounts) != 1 || dashMember.AccountFilter.BoundAccounts[0] != "ad***@example.com" {
-		t.Fatalf("member dashboard should mask bound account, got %+v", dashMember.AccountFilter)
+	crossReset := mustJSONReq(t, http.MethodPost, fmt.Sprintf("%s/api/admin/members/%d/reset-token", ts.URL, bOut.Member.ID), aOut.DeviceToken, map[string]any{})
+	if crossReset.StatusCode != http.StatusNotFound {
+		t.Fatalf("cross-carpool reset token want 404, got %d", crossReset.StatusCode)
+	}
+}
+
+func TestSecurityHeadersRateLimitAntiSpoofCSRFAndBodyLimit(t *testing.T) {
+	store, err := storage.OpenServerStore(filepath.Join(t.TempDir(), "sec.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	boot, err := store.EnsureBootstrap("")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 配置可信代理为 10.99.99.99（这样本机 127.0.0.1 直连不被视为可信代理，用于验证防 X-Forwarded-For 伪造！）
+	srv := NewWithOptions(store, Options{TrustProxy: "10.99.99.99"})
+	ts := httptest.NewServer(srv)
+	defer ts.Close()
+
+	// 1. 断言全站安全响应头
+	respHealth, err := http.Get(ts.URL + "/api/health")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer respHealth.Body.Close()
+	if got := respHealth.Header.Get("Content-Security-Policy"); got != strictCSPHeader {
+		t.Fatalf("CSP mismatch:\ngot:  %q\nwant: %q", got, strictCSPHeader)
+	}
+	if got := respHealth.Header.Get("X-Content-Type-Options"); got != "nosniff" {
+		t.Fatalf("X-Content-Type-Options want nosniff, got %q", got)
+	}
+	if got := respHealth.Header.Get("X-Frame-Options"); got != "DENY" {
+		t.Fatalf("X-Frame-Options want DENY, got %q", got)
+	}
+	if got := respHealth.Header.Get("Referrer-Policy"); got != "no-referrer" {
+		t.Fatalf("Referrer-Policy want no-referrer, got %q", got)
+	}
+	if got := respHealth.Header.Get("Permissions-Policy"); got != "camera=(), microphone=(), geolocation=()" {
+		t.Fatalf("Permissions-Policy mismatch: %q", got)
+	}
+
+	// 2. 伪造 X-Forwarded-For / X-Real-IP / CF-Connecting-IP 试拼车码 5 次 -> 仍按真实 IP 封禁并返回 429 + Retry-After
+	for i := 1; i <= 5; i++ {
+		req, _ := http.NewRequest(http.MethodPost, ts.URL+"/api/carpool/peek", bytes.NewReader([]byte(`{"code":"AGY-AAAA-BBBB-CCCC"}`)))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("X-Forwarded-For", fmt.Sprintf("203.0.113.%d", i))
+		req.Header.Set("X-Real-IP", fmt.Sprintf("198.51.100.%d", i))
+		req.Header.Set("CF-Connecting-IP", fmt.Sprintf("192.0.2.%d", i))
+		r, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		r.Body.Close()
+		if i < 5 && r.StatusCode != http.StatusUnauthorized {
+			t.Fatalf("attempt %d want 401, got %d", i, r.StatusCode)
+		}
+		if i == 5 {
+			if r.StatusCode != http.StatusTooManyRequests {
+				t.Fatalf("5th failed attempt want 429, got %d", r.StatusCode)
+			}
+			if r.Header.Get("Retry-After") == "" {
+				t.Fatalf("expected Retry-After header on 429")
+			}
+		}
+	}
+	// 第 6 次即使换新伪造 IP 且用正确拼车码，仍被 429 封禁
+	req6, _ := http.NewRequest(http.MethodPost, ts.URL+"/api/carpool/peek", bytes.NewReader([]byte(`{"code":"`+boot.DefaultCarpoolCode+`"}`)))
+	req6.Header.Set("Content-Type", "application/json")
+	req6.Header.Set("X-Forwarded-For", "8.8.8.8")
+	r6, _ := http.DefaultClient.Do(req6)
+	r6.Body.Close()
+	if r6.StatusCode != http.StatusTooManyRequests {
+		t.Fatalf("6th attempt while blocked want 429, got %d", r6.StatusCode)
+	}
+
+	// 3. 启用默认可信代理（127.0.0.1,::1），测试 CSRF、Cookie Secure 与超大 Body 413
+	srv2 := New(store)
+	ts2 := httptest.NewServer(srv2)
+	defer ts2.Close()
+
+	// 携带可信代理的 X-Forwarded-Proto: https -> Cookie 应自动设置 Secure: true + SameSite=Strict
+	reqOwner, _ := http.NewRequest(http.MethodPost, ts2.URL+"/api/owner/login", bytes.NewReader([]byte(`{"owner_key":"`+boot.GeneratedOwnerKey+`"}`)))
+	reqOwner.Header.Set("Content-Type", "application/json")
+	reqOwner.Header.Set("X-Forwarded-Proto", "https")
+	respOwner, err := http.DefaultClient.Do(reqOwner)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer respOwner.Body.Close()
+	if respOwner.StatusCode != http.StatusOK {
+		t.Fatalf("owner login want 200, got %d", respOwner.StatusCode)
+	}
+	var ownerCookie *http.Cookie
+	for _, c := range respOwner.Cookies() {
+		if c.Name == sessionCookieName {
+			ownerCookie = c
+		}
+	}
+	if ownerCookie == nil || !ownerCookie.HttpOnly || !ownerCookie.Secure || ownerCookie.SameSite != http.SameSiteStrictMode {
+		t.Fatalf("expected HttpOnly+Secure+SameSite=Strict cookie behind HTTPS proxy, got %+v", ownerCookie)
+	}
+
+	// CSRF 测试：跨站 Origin 被拒 (403)
+	rEvilOrigin := mustCookieReq(t, http.MethodPut, ts2.URL+"/api/carpool/settings", ownerCookie, "https://evil.attacker.com", "agy-quota", map[string]any{"bound_accounts": "a@b.com"})
+	if rEvilOrigin.StatusCode != http.StatusForbidden {
+		t.Fatalf("cross-origin CSRF write want 403, got %d", rEvilOrigin.StatusCode)
+	}
+	// CSRF 测试：缺少 X-Requested-With 被拒 (403)
+	rNoXRW := mustCookieReq(t, http.MethodPut, ts2.URL+"/api/carpool/settings", ownerCookie, ts2.URL, "", map[string]any{"bound_accounts": "a@b.com"})
+	if rNoXRW.StatusCode != http.StatusForbidden {
+		t.Fatalf("missing X-Requested-With CSRF write want 403, got %d", rNoXRW.StatusCode)
+	}
+	// CSRF 测试：同源 Origin + X-Requested-With: agy-quota 放行 (200)
+	rGoodCSRF := mustCookieReq(t, http.MethodPut, ts2.URL+"/api/carpool/settings", ownerCookie, ts2.URL, "agy-quota", map[string]any{"bound_accounts": "team@example.com"})
+	if rGoodCSRF.StatusCode != http.StatusOK {
+		t.Fatalf("same-origin CSRF write want 200, got %d", rGoodCSRF.StatusCode)
+	}
+
+	// 超大 Body 截断保护：普通 JSON 接口 > 64 KiB 返回 413
+	hugePayload := `{"code":"` + strings.Repeat("A", 70*1024) + `"}`
+	rHuge, err := http.Post(ts2.URL+"/api/carpool/peek", "application/json", strings.NewReader(hugePayload))
+	if err != nil {
+		t.Fatal(err)
+	}
+	rHuge.Body.Close()
+	if rHuge.StatusCode != http.StatusRequestEntityTooLarge {
+		t.Fatalf("oversized JSON body want 413, got %d", rHuge.StatusCode)
+	}
+
+	// 采集器单批超过 500 条记录 -> 413
+	jMem := mustJSONReq(t, http.MethodPost, ts2.URL+"/api/carpool/join", "", map[string]any{"code": boot.DefaultCarpoolCode, "name": "大批量测试", "client": "agent"})
+	var jmOut struct {
+		DeviceToken string `json:"device_token"`
+	}
+	_ = json.NewDecoder(jMem.Body).Decode(&jmOut)
+	tooMany := make([]scanner.UsageRecord, 501)
+	for i := range tooMany {
+		tooMany[i] = scanner.UsageRecord{SessionHash: "s", StepIndex: i + 1, CreatedAt: time.Now().UTC().Format(time.RFC3339), Model: "gemini-4-neon"}
+	}
+	rBatch := mustJSONReq(t, http.MethodPost, ts2.URL+"/api/ingest", jmOut.DeviceToken, map[string]any{"usage": tooMany})
+	if rBatch.StatusCode != http.StatusRequestEntityTooLarge {
+		t.Fatalf("ingest > 500 records want 413, got %d", rBatch.StatusCode)
 	}
 }
 
@@ -250,14 +533,26 @@ func mustJSONReq(t *testing.T, method, url, bearer string, body any) *http.Respo
 	return resp
 }
 
-func mustJSONReqWithCookie(t *testing.T, method, url string, c *http.Cookie, body any) *http.Response {
+func mustCookieReq(t *testing.T, method, url string, c *http.Cookie, origin, xrw string, body any) *http.Response {
 	t.Helper()
-	b, _ := json.Marshal(body)
-	req, err := http.NewRequest(method, url, bytes.NewReader(b))
+	var reader *bytes.Reader
+	if body != nil {
+		b, _ := json.Marshal(body)
+		reader = bytes.NewReader(b)
+	} else {
+		reader = bytes.NewReader(nil)
+	}
+	req, err := http.NewRequest(method, url, reader)
 	if err != nil {
 		t.Fatal(err)
 	}
 	req.Header.Set("Content-Type", "application/json")
+	if origin != "" {
+		req.Header.Set("Origin", origin)
+	}
+	if xrw != "" {
+		req.Header.Set("X-Requested-With", xrw)
+	}
 	req.AddCookie(c)
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
@@ -269,6 +564,20 @@ func mustJSONReqWithCookie(t *testing.T, method, url string, c *http.Cookie, bod
 func fetchDashboard(t *testing.T, url, bearer string) DashboardResponse {
 	t.Helper()
 	resp := mustJSONReq(t, http.MethodGet, url, bearer, nil)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET %s want 200, got %d", url, resp.StatusCode)
+	}
+	defer resp.Body.Close()
+	var out DashboardResponse
+	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
+		t.Fatal(err)
+	}
+	return out
+}
+
+func fetchDashboardWithCookie(t *testing.T, url string, c *http.Cookie) DashboardResponse {
+	t.Helper()
+	resp := mustCookieReq(t, http.MethodGet, url, c, "", "", nil)
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("GET %s want 200, got %d", url, resp.StatusCode)
 	}

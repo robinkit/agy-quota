@@ -69,9 +69,10 @@ type AgentStore struct {
 	db *sql.DB
 }
 
-// OpenAgentStore 打开或创建采集器本机 SQLite 缓存。
+// OpenAgentStore 打开或创建采集器本机 SQLite 缓存（数据库文件权限收紧至 0600）。
 func OpenAgentStore(dbPath string) (*AgentStore, error) {
-	if dbPath != ":memory:" && !strings.HasPrefix(dbPath, "file:") {
+	isFile := dbPath != ":memory:" && !strings.HasPrefix(dbPath, "file:")
+	if isFile {
 		if err := os.MkdirAll(filepath.Dir(dbPath), 0o700); err != nil {
 			return nil, fmt.Errorf("创建本机缓存目录失败: %w", err)
 		}
@@ -97,6 +98,9 @@ func OpenAgentStore(dbPath string) (*AgentStore, error) {
 	if err := s.migrate(); err != nil {
 		_ = db.Close()
 		return nil, err
+	}
+	if isFile {
+		_ = os.Chmod(dbPath, 0o600)
 	}
 	return s, nil
 }

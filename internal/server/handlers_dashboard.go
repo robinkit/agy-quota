@@ -4,6 +4,7 @@ import (
 	"math"
 	"net/http"
 	"sort"
+	"strconv"
 	"time"
 
 	"github.com/agy-quota/agy-quota/internal/pricing"
@@ -25,22 +26,22 @@ type ModelBreakdown struct {
 
 // MemberCard 描述看板中每位拼车成员的配额消耗进度与在线状态。
 type MemberCard struct {
-	ID              int64            `json:"id"`
-	Name            string           `json:"name"`
-	Role            string           `json:"role"`
-	Enabled         bool             `json:"enabled"`
-	ShareWeight     float64          `json:"share_weight"`
-	SharePct        float64          `json:"share_pct"`
-	QuotaCapUSD     float64          `json:"quota_cap_usd"`
-	CostUSD         float64          `json:"cost_usd"`
-	TeamSharePct    float64          `json:"team_share_pct"`
-	QuotaUsagePct   float64          `json:"quota_usage_pct"`
-	QuotaStatus     string           `json:"quota_status"`
-	InputTokens     int64            `json:"input_tokens"`
-	CacheReadTokens int64            `json:"cache_read_tokens"`
-	OutputTokens    int64            `json:"output_tokens"`
-	CacheHitRate    float64          `json:"cache_hit_rate"`
-	EventCount      int              `json:"event_count"`
+	ID                 int64            `json:"id"`
+	Name               string           `json:"name"`
+	Role               string           `json:"role"`
+	Enabled            bool             `json:"enabled"`
+	ShareWeight        float64          `json:"share_weight"`
+	SharePct           float64          `json:"share_pct"`
+	QuotaCapUSD        float64          `json:"quota_cap_usd"`
+	CostUSD            float64          `json:"cost_usd"`
+	TeamSharePct       float64          `json:"team_share_pct"`
+	QuotaUsagePct      float64          `json:"quota_usage_pct"`
+	QuotaStatus        string           `json:"quota_status"`
+	InputTokens        int64            `json:"input_tokens"`
+	CacheReadTokens    int64            `json:"cache_read_tokens"`
+	OutputTokens       int64            `json:"output_tokens"`
+	CacheHitRate       float64          `json:"cache_hit_rate"`
+	EventCount         int              `json:"event_count"`
 	HeartbeatStatus    string           `json:"heartbeat_status"`
 	LastHeartbeatAt    string           `json:"last_heartbeat_at"`
 	AgentVersion       string           `json:"agent_version"`
@@ -91,7 +92,7 @@ type TeamSummary struct {
 	Pools           map[string]PoolSummary `json:"pools"`
 }
 
-// DashboardAccountFilter 描述展示在看板上的全局账号绑定过滤状态。
+// DashboardAccountFilter 描述展示在看板上的当前车队账号绑定过滤状态。
 type DashboardAccountFilter struct {
 	Enabled            bool     `json:"enabled"`
 	BoundAccounts      []string `json:"bound_accounts"`
@@ -107,7 +108,11 @@ type DashboardResponse struct {
 	WindowStart        string                         `json:"window_start"`
 	WindowEnd          string                         `json:"window_end"`
 	Timezone           string                         `json:"timezone"`
-	CurrentMember      *storage.Member                `json:"current_member"`
+	Role               string                         `json:"role"`
+	IsOwner            bool                           `json:"is_owner"`
+	CanManageCarpool   bool                           `json:"can_manage_carpool"`
+	Carpool            *storage.Carpool               `json:"carpool"`
+	CurrentMember      *storage.Member                `json:"current_member,omitempty"`
 	AccountFilter      DashboardAccountFilter         `json:"account_filter"`
 	Team               TeamSummary                    `json:"team"`
 	Members            []MemberCard                   `json:"members"`
@@ -119,7 +124,36 @@ type DashboardResponse struct {
 	PoolSettings       map[string]storage.PoolSetting `json:"pool_settings"`
 }
 
-func (s *Server) handleDashboard(w http.ResponseWriter, r *http.Request, currentMember *storage.Member) {
+func (s *Server) handleDashboard(w http.ResponseWriter, r *http.Request, auth *AuthContext) {
+	targetCarpoolID := auth.CarpoolID
+	targetCarpool := auth.Carpool
+
+	// 严格防跨车越权：非站长请求其他 carpool_id 一律 403。
+	if qCP := r.URL.Query().Get("carpool_id"); qCP != "" {
+		reqID, err := strconv.ParseInt(qCP, 10, 64)
+		if err != nil || reqID <= 0 {
+			writeError(w, http.StatusBadRequest, "车队 ID 无效")
+			return
+		}
+		if reqID != auth.CarpoolID {
+			if !auth.IsOwner {
+				writeError(w, http.StatusForbidden, "无权访问其他车队的数据")
+				return
+			}
+			cp, err := s.store.GetCarpoolByID(reqID)
+			if err != nil {
+				writeError(w, http.StatusInternalServerError, "读取目标车队失败")
+				return
+			}
+			if cp == nil {
+				writeError(w, http.StatusNotFound, "目标车队不存在")
+				return
+			}
+			targetCarpoolID = cp.ID
+			targetCarpool = cp
+		}
+	}
+
 	window := r.URL.Query().Get("window")
 	switch window {
 	case "5h", "7d", "today", "30d":
@@ -136,41 +170,41 @@ func (s *Server) handleDashboard(w http.ResponseWriter, r *http.Request, current
 	nowUTC := s.nowFunc()
 	startUTC, endUTC, capLabel := s.resolveWindowRange(window, nowUTC)
 
-	members, err := s.store.ListMembers()
+	members, err := s.store.ListMembersByCarpool(targetCarpoolID)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "加载成员列表失败")
 		return
 	}
-	prices, err := s.store.ListPricing()
+	prices, err := s.store.ListPricing(targetCarpoolID)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "加载模型单价表失败")
 		return
 	}
 	catalog := pricing.NewCatalog(prices)
 
-	poolSettings, err := s.store.ListPoolSettings()
+	poolSettings, err := s.store.ListPoolSettings(targetCarpoolID)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "加载池容量配置失败")
 		return
 	}
-	events, err := s.store.QueryUsageEventsSince(startUTC, endUTC)
+	events, err := s.store.QueryUsageEventsSince(targetCarpoolID, startUTC, endUTC)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "查询用量记录失败")
 		return
 	}
 
-	// 计算启用成员总权重，用于动态算出每人均摊比例（4人默认每人 25% / 5x）。
+	// 计算启用成员总权重（默认 4 人均摊各 25% / 5x）。
 	var totalWeight float64
 	enabledCount := 0
 	memberByID := make(map[int64]storage.Member, len(members))
 	for _, m := range members {
 		memberByID[m.ID] = m
 		if m.Enabled {
-			w := m.ShareWeight
-			if w <= 0 {
-				w = 1.0
+			wgt := m.ShareWeight
+			if wgt <= 0 {
+				wgt = 1.0
 			}
-			totalWeight += w
+			totalWeight += wgt
 			enabledCount++
 		}
 	}
@@ -178,7 +212,6 @@ func (s *Server) handleDashboard(w http.ResponseWriter, r *http.Request, current
 		totalWeight = 1.0
 	}
 
-	// 计算两池各自在当前窗口下的 20x 容量基准。
 	poolSummaries := make(map[string]PoolSummary, 2)
 	for _, pKey := range []string{pricing.PoolGemini, pricing.PoolClaudeGPT} {
 		ps := poolSettings[pKey]
@@ -195,7 +228,6 @@ func (s *Server) handleDashboard(w http.ResponseWriter, r *http.Request, current
 		}
 	}
 
-	// 汇总成员与模型维度用量。
 	type memberAcc struct {
 		cost       float64
 		inTok      int64
@@ -227,14 +259,12 @@ func (s *Server) handleDashboard(w http.ResponseWriter, r *http.Request, current
 		rp := catalog.Resolve(ev.Model)
 		cost := pricing.CalcCostUSD(ev.InputTokens, ev.CacheReadTokens, ev.OutputTokens, rp)
 
-		// 不论当前池子筛选是什么，先累进两池子各自的总消耗用于顶部双池卡展示。
 		if ps, ok := poolSummaries[rp.Pool]; ok {
 			ps.CostUSD += cost
 			ps.EventCount++
 			poolSummaries[rp.Pool] = ps
 		}
 
-		// 按当前选中的池子过滤。
 		if poolFilter != pricing.PoolAll && rp.Pool != poolFilter {
 			continue
 		}
@@ -249,7 +279,6 @@ func (s *Server) handleDashboard(w http.ResponseWriter, r *http.Request, current
 			unconfiguredSet[ev.Model] = struct{}{}
 		}
 
-		// 成员累加
 		acc, ok := accByMember[ev.MemberID]
 		if !ok {
 			acc = &memberAcc{modelStats: make(map[string]*ModelBreakdown)}
@@ -272,7 +301,6 @@ func (s *Server) handleDashboard(w http.ResponseWriter, r *http.Request, current
 		ms.OutputTokens += ev.OutputTokens
 		ms.EventCount++
 
-		// 全队模型累加
 		tms, ok := teamModelStats[ev.Model]
 		if !ok {
 			tms = &ModelBreakdown{Model: ev.Model, Pool: rp.Pool, Unconfigured: rp.Unconfigured}
@@ -284,7 +312,6 @@ func (s *Server) handleDashboard(w http.ResponseWriter, r *http.Request, current
 		tms.OutputTokens += ev.OutputTokens
 		tms.EventCount++
 
-		// 趋势桶累加
 		if t, parseErr := time.Parse(time.RFC3339, ev.CreatedAt); parseErr == nil {
 			key := s.trendKeyForTime(window, t)
 			if tb, exists := trendByKey[key]; exists {
@@ -301,7 +328,6 @@ func (s *Server) handleDashboard(w http.ResponseWriter, r *http.Request, current
 		}
 	}
 
-	// 补全各池子使用率百分比。
 	for k, ps := range poolSummaries {
 		ps.CostUSD = round4(ps.CostUSD)
 		if ps.CapUSD > 0 {
@@ -310,7 +336,6 @@ func (s *Server) handleDashboard(w http.ResponseWriter, r *http.Request, current
 		poolSummaries[k] = ps
 	}
 
-	// 当前所选视图的总 20x 容量基准。
 	var selectedCapUSD float64
 	var selectedCalibrated bool
 	switch poolFilter {
@@ -330,21 +355,19 @@ func (s *Server) handleDashboard(w http.ResponseWriter, r *http.Request, current
 		teamCapPct = round2(teamCost / selectedCapUSD * 100.0)
 	}
 
-	// 组装成员进度卡片。
 	cards := make([]MemberCard, 0, len(members))
 	for _, m := range members {
 		acc := accByMember[m.ID]
-		// 禁用且本窗口无消耗的成员不在看板卡片中占屏。
 		if !m.Enabled && acc.events == 0 {
 			continue
 		}
 		shareRatio := 0.0
 		if m.Enabled {
-			w := m.ShareWeight
-			if w <= 0 {
-				w = 1.0
+			wgt := m.ShareWeight
+			if wgt <= 0 {
+				wgt = 1.0
 			}
-			shareRatio = w / totalWeight
+			shareRatio = wgt / totalWeight
 		}
 		quotaCap := selectedCapUSD * shareRatio
 		var quotaPct float64
@@ -364,33 +387,32 @@ func (s *Server) handleDashboard(w http.ResponseWriter, r *http.Request, current
 		}
 
 		cards = append(cards, MemberCard{
-			ID:              m.ID,
-			Name:            m.Name,
-			Role:            m.Role,
-			Enabled:         m.Enabled,
-			ShareWeight:     m.ShareWeight,
-			SharePct:        round2(shareRatio * 100.0),
-			QuotaCapUSD:     round2(quotaCap),
-			CostUSD:         round4(acc.cost),
-			TeamSharePct:    round2(teamSharePct),
-			QuotaUsagePct:   round2(quotaPct),
-			QuotaStatus:     status,
-			InputTokens:     acc.inTok,
-			CacheReadTokens: acc.cacheTok,
-			OutputTokens:    acc.outTok,
-			CacheHitRate:    calcCacheHitRate(acc.inTok, acc.cacheTok),
-			EventCount:      acc.events,
+			ID:                 m.ID,
+			Name:               m.Name,
+			Role:               m.Role,
+			Enabled:            m.Enabled,
+			ShareWeight:        m.ShareWeight,
+			SharePct:           round2(shareRatio * 100.0),
+			QuotaCapUSD:        round2(quotaCap),
+			CostUSD:            round4(acc.cost),
+			TeamSharePct:       round2(teamSharePct),
+			QuotaUsagePct:      round2(quotaPct),
+			QuotaStatus:        status,
+			InputTokens:        acc.inTok,
+			CacheReadTokens:    acc.cacheTok,
+			OutputTokens:       acc.outTok,
+			CacheHitRate:       calcCacheHitRate(acc.inTok, acc.cacheTok),
+			EventCount:         acc.events,
 			HeartbeatStatus:    resolveHeartbeatStatus(m.LastHeartbeatAt, nowUTC),
 			LastHeartbeatAt:    m.LastHeartbeatAt,
 			AgentVersion:       m.AgentVersion,
 			AgentOS:            m.AgentOS,
 			AccountMatchStatus: m.AccountMatchStatus,
-			AccountMasked:      m.AccountMasked,
+			AccountMasked:      m.DetectedAccountMask,
 			FilteredCount:      m.FilteredCount,
 			Models:             sortModelBreakdown(acc.modelStats),
 		})
 	}
-	// 按等值消耗从高到低排序，消耗相同时按 ID 稳定排序。
 	sort.Slice(cards, func(i, j int) bool {
 		if cards[i].CostUSD != cards[j].CostUSD {
 			return cards[i].CostUSD > cards[j].CostUSD
@@ -413,26 +435,30 @@ func (s *Server) handleDashboard(w http.ResponseWriter, r *http.Request, current
 		}
 	}
 
-	recentLimits, _ := s.store.ListRecentRateLimits(15)
-	recentCals, _ := s.store.ListRecentCalibrations(15)
-	accSettings, _ := s.store.GetAccountFilterSettings()
+	recentLimits, _ := s.store.ListRecentRateLimits(targetCarpoolID, 15)
+	recentCals, _ := s.store.ListRecentCalibrations(targetCarpoolID, 15)
+	accSettings, _ := s.store.GetCarpoolAccountFilter(targetCarpoolID)
 
 	boundMasks := make([]string, 0, len(accSettings.BoundAccounts))
 	for _, e := range accSettings.BoundAccounts {
 		boundMasks = append(boundMasks, scanner.MaskEmail(e))
 	}
 	visibleBound := boundMasks
-	if currentMember != nil && currentMember.Role == "admin" {
+	if auth.CanManageCarpool {
 		visibleBound = accSettings.BoundAccounts
 	}
 
 	writeJSON(w, http.StatusOK, DashboardResponse{
-		Window:        window,
-		Pool:          poolFilter,
-		WindowStart:   startUTC.UTC().Format(time.RFC3339),
-		WindowEnd:     endUTC.UTC().Format(time.RFC3339),
-		Timezone:      "Asia/Shanghai (UTC+8)",
-		CurrentMember: currentMember,
+		Window:           window,
+		Pool:             poolFilter,
+		WindowStart:      startUTC.UTC().Format(time.RFC3339),
+		WindowEnd:        endUTC.UTC().Format(time.RFC3339),
+		Timezone:         "Asia/Shanghai (UTC+8)",
+		Role:             auth.Role,
+		IsOwner:          auth.IsOwner,
+		CanManageCarpool: auth.CanManageCarpool,
+		Carpool:          sanitizeCarpoolForRole(targetCarpool, auth.CanManageCarpool),
+		CurrentMember:    auth.Member,
 		AccountFilter: DashboardAccountFilter{
 			Enabled:            len(accSettings.BoundAccounts) > 0,
 			BoundAccounts:      visibleBound,

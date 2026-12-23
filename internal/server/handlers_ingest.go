@@ -20,29 +20,37 @@ type ingestRequest struct {
 	Paused               bool                      `json:"paused,omitempty"`
 }
 
-func (s *Server) handleAgentConfig(w http.ResponseWriter, r *http.Request, member *storage.Member) {
-	settings, err := s.store.GetAccountFilterSettings()
+func (s *Server) handleAgentConfig(w http.ResponseWriter, r *http.Request, member *storage.Member, cp *storage.Carpool) {
+	settings, err := s.store.GetCarpoolAccountFilter(cp.ID)
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, "读取账号绑定配置失败")
+		writeError(w, http.StatusInternalServerError, "读取车队账号绑定配置失败")
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"bound_accounts":       settings.BoundAccounts,
-		"bound_accounts_raw":   settings.BoundAccountsRaw,
-		"strict_account_match": settings.StrictAccountMatch,
-		"updated_at":           settings.UpdatedAt,
-		"member_name":          member.Name,
+		"carpool_id":                cp.ID,
+		"carpool_name":              cp.Name,
+		"member_name":               member.Name,
+		"member_role":               member.Role,
+		"bound_accounts":            settings.BoundAccounts,
+		"bound_accounts_raw":        settings.BoundAccountsRaw,
+		"bound_accounts_configured": len(settings.BoundAccounts) > 0,
+		"strict_account_match":      settings.StrictAccountMatch,
+		"updated_at":                settings.UpdatedAt,
 	})
 }
 
-func (s *Server) handleIngest(w http.ResponseWriter, r *http.Request, member *storage.Member) {
+func (s *Server) handleIngest(w http.ResponseWriter, r *http.Request, member *storage.Member, cp *storage.Carpool) {
 	var req ingestRequest
-	if err := decodeJSON(r, &req); err != nil {
-		writeError(w, http.StatusBadRequest, "上报数据格式无效")
+	if status, msg := decodeJSONWithLimit(w, r, maxIngestBodyBytes, &req); status != 0 {
+		writeError(w, status, msg)
+		return
+	}
+	if len(req.Usage) > maxIngestBatchItems || len(req.RateLimits) > maxIngestBatchItems {
+		writeError(w, http.StatusRequestEntityTooLarge, "单批上报记录数超过上限（最多 500 条）")
 		return
 	}
 
-	accSettings, _ := s.store.GetAccountFilterSettings()
+	accSettings, _ := s.store.GetCarpoolAccountFilter(cp.ID)
 	matchStatus := ""
 	switch {
 	case req.Paused:
@@ -58,22 +66,21 @@ func (s *Server) handleIngest(w http.ResponseWriter, r *http.Request, member *st
 	if matchStatus == "matched" {
 		matchedMask = req.MatchedAccountMask
 	}
-	_ = s.store.UpdateHeartbeatWithAccountStatus(member.ID, req.AgentVersion, req.AgentOS, matchStatus, matchedMask, req.FilteredCount)
+	_ = s.store.UpdateHeartbeatWithAccountStatus(cp.ID, member.ID, req.AgentVersion, req.AgentOS, matchStatus, matchedMask, req.FilteredCount)
 
-	usageInserted, err := s.store.IngestUsageEvents(member.ID, req.Usage)
+	usageInserted, err := s.store.IngestUsageEvents(cp.ID, member.ID, req.Usage)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "写入用量记录失败")
 		return
 	}
 
-	// 计算自动 429 事件发生时刻的全队 5h / 7d 消耗快照。
 	var rlInserted int
 	if len(req.RateLimits) > 0 {
-		prices, _ := s.store.ListPricing()
+		prices, _ := s.store.ListPricing(cp.ID)
 		catalog := pricing.NewCatalog(prices)
-		rlInserted, err = s.store.IngestRateLimitEvents(member.ID, req.RateLimits, func(pool string, at time.Time) (float64, float64) {
-			return s.computePoolWindowCost(catalog, pool, at.Add(-5*time.Hour), at),
-				s.computePoolWindowCost(catalog, pool, at.Add(-7*24*time.Hour), at)
+		rlInserted, err = s.store.IngestRateLimitEvents(cp.ID, member.ID, req.RateLimits, func(pool string, at time.Time) (float64, float64) {
+			return s.computePoolWindowCost(cp.ID, catalog, pool, at.Add(-5*time.Hour), at),
+				s.computePoolWindowCost(cp.ID, catalog, pool, at.Add(-7*24*time.Hour), at)
 		})
 		if err != nil {
 			writeError(w, http.StatusInternalServerError, "写入限流事件失败")
@@ -83,20 +90,22 @@ func (s *Server) handleIngest(w http.ResponseWriter, r *http.Request, member *st
 
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":                   true,
+		"carpool_name":         cp.Name,
 		"member_name":          member.Name,
 		"usage_inserted":       usageInserted,
 		"rate_limits_inserted": rlInserted,
 		"agent_config": map[string]any{
-			"bound_accounts":       accSettings.BoundAccounts,
-			"bound_accounts_raw":   accSettings.BoundAccountsRaw,
-			"strict_account_match": accSettings.StrictAccountMatch,
-			"updated_at":           accSettings.UpdatedAt,
+			"bound_accounts":            accSettings.BoundAccounts,
+			"bound_accounts_raw":        accSettings.BoundAccountsRaw,
+			"bound_accounts_configured": len(accSettings.BoundAccounts) > 0,
+			"strict_account_match":      accSettings.StrictAccountMatch,
+			"updated_at":                accSettings.UpdatedAt,
 		},
 	})
 }
 
-func (s *Server) computePoolWindowCost(catalog *pricing.Catalog, pool string, startUTC, endUTC time.Time) float64 {
-	events, err := s.store.QueryUsageEventsSince(startUTC, endUTC)
+func (s *Server) computePoolWindowCost(carpoolID int64, catalog *pricing.Catalog, pool string, startUTC, endUTC time.Time) float64 {
+	events, err := s.store.QueryUsageEventsSince(carpoolID, startUTC, endUTC)
 	if err != nil {
 		return 0
 	}

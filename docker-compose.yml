@@ -5,6 +5,14 @@ services:
       dockerfile: Dockerfile
     container_name: agy-quota-server
     restart: unless-stopped
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 128m
     # 遵循 1Panel 反向代理安全规范：仅绑定宿主机回环地址，由 Nginx/OpenResty 统一提供 HTTPS 入口
     ports:
       - "127.0.0.1:8096:8096"
@@ -12,7 +20,9 @@ services:
       - TZ=Asia/Shanghai
       - AGY_QUOTA_ADDR=0.0.0.0:8096
       - AGY_QUOTA_DB=/data/agy-quota.db
-      # 可选：首次启动时预设管理员 Token；留空则自动生成高强度随机 Token 并在日志中打印一次
-      # - AGY_QUOTA_ADMIN_TOKEN=agy_adm_replace_with_your_secret_token
+      # 可信反向代理白名单（若反代在 Docker 网桥内可补充网段，例如 127.0.0.1,::1,172.16.0.0/12）
+      - AGY_QUOTA_TRUST_PROXY=127.0.0.1,::1
+      # 可选：预设站长口令；留空则首次启动自动生成高熵 agy_own_... 口令并在日志中仅打印一次
+      # - AGY_QUOTA_OWNER_KEY=agy_own_replace_with_your_high_entropy_secret
     volumes:
       - ./data:/data

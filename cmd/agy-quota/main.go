@@ -78,17 +78,26 @@ func runServe(args []string) {
 	}
 	defer store.Close()
 
-	envAdminToken := os.Getenv("AGY_QUOTA_ADMIN_TOKEN")
-	generatedToken, err := store.EnsureBootstrap(envAdminToken)
+	envOwnerKey := os.Getenv("AGY_QUOTA_OWNER_KEY")
+	boot, err := store.EnsureBootstrap(envOwnerKey)
 	if err != nil {
 		log.Fatalf("初始化默认数据失败: %v", err)
 	}
 
-	if generatedToken != "" {
+	if boot.GeneratedOwnerKey != "" || boot.DefaultCarpoolCode != "" {
 		fmt.Println("==================================================================")
-		fmt.Println("  [首次启动] 已自动初始化管理员账号（数据库仅存 SHA-256 哈希）")
-		fmt.Printf("  管理员专属 Token（仅此一次打印，请立即妥善保存）:\n\n    %s\n\n", generatedToken)
-		fmt.Println("  请使用该 Token 登录 Web 管理看板，并为其他 3 位拼车成员生成 Token。")
+		fmt.Println("  [首次启动] 已完成拼车服务端初始化（数据库仅存 SHA-256 哈希）")
+		if boot.GeneratedOwnerKey != "" {
+			fmt.Printf("  站长口令 AGY_QUOTA_OWNER_KEY（仅此一次打印，请妥善保存）:\n\n    %s\n\n", boot.GeneratedOwnerKey)
+		}
+		if boot.DefaultCarpoolCode != "" {
+			cpName := "默认拼车车队"
+			if boot.DefaultCarpool != nil {
+				cpName = boot.DefaultCarpool.Name
+			}
+			fmt.Printf("  默认 4 人车队「%s」拼车码（仅此一次打印，发给同车队友即可上车）:\n\n    %s\n\n", cpName, boot.DefaultCarpoolCode)
+		}
+		fmt.Println("  提示：首位用拼车码上车的成员自动成为车主；站长可凭站长口令创建新车队或管理所有车队。")
 		fmt.Println("==================================================================")
 	}
 
@@ -97,6 +106,9 @@ func runServe(args []string) {
 		Addr:              *addr,
 		Handler:           srvHandler,
 		ReadHeaderTimeout: 10 * time.Second,
+		ReadTimeout:       15 * time.Second,
+		WriteTimeout:      30 * time.Second,
+		IdleTimeout:       60 * time.Second,
 	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -190,6 +202,9 @@ func runAgent(args []string) {
 		Addr:              cfg.ListenAddr,
 		Handler:           ag,
 		ReadHeaderTimeout: 10 * time.Second,
+		ReadTimeout:       15 * time.Second,
+		WriteTimeout:      30 * time.Second,
+		IdleTimeout:       60 * time.Second,
 	}
 
 	go func() {

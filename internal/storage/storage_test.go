@@ -1,15 +1,56 @@
 package storage
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/agy-quota/agy-quota/internal/pricing"
 	"github.com/agy-quota/agy-quota/internal/scanner"
 )
 
-func TestServerStoreBootstrapHashAndIdempotency(t *testing.T) {
+func TestCarpoolCodeCryptoNormalizationAndConstantTime(t *testing.T) {
+	seen := make(map[string]struct{})
+	for i := 0; i < 64; i++ {
+		plain, hash, hint, err := GenerateCarpoolCode()
+		if err != nil {
+			t.Fatalf("GenerateCarpoolCode failed: %v", err)
+		}
+		if err := ValidateCarpoolCodeFormat(plain); err != nil {
+			t.Fatalf("generated code %q failed validation: %v", plain, err)
+		}
+		// 确认剔除了 0/O/1/I
+		body := strings.ReplaceAll(strings.TrimPrefix(plain, "AGY-"), "-", "")
+		for _, ch := range "0O1I" {
+			if strings.ContainsRune(body, ch) {
+				t.Fatalf("code %q contains ambiguous char %c", plain, ch)
+			}
+		}
+		if !strings.HasPrefix(hint, "AGY-****-") || !strings.HasSuffix(plain, strings.TrimPrefix(hint, "AGY-****-")) {
+			t.Fatalf("unexpected hint %q for %q", hint, plain)
+		}
+		if !ConstantTimeHashEqual(hash, HashSecret(plain)) {
+			t.Fatalf("constant time compare failed for %q", plain)
+		}
+		if ConstantTimeHashEqual(hash, HashSecret(plain+"X")) {
+			t.Fatalf("constant time compare returned true for mismatched hashes")
+		}
+		// 测试去空格、小写、省略连字符归一化
+		mangled := "  " + strings.ToLower(strings.ReplaceAll(plain, "-", " ")) + "  "
+		if got := NormalizeCarpoolCode(mangled); got != plain {
+			t.Fatalf("NormalizeCarpoolCode(%q) = %q, want %q", mangled, got, plain)
+		}
+		if _, dup := seen[plain]; dup {
+			t.Fatalf("duplicate high-entropy carpool code generated: %q", plain)
+		}
+		seen[plain] = struct{}{}
+	}
+}
+
+func TestServerStoreBootstrapZeroPlaintextAndMultiCarpoolIsolation(t *testing.T) {
 	dbPath := filepath.Join(t.TempDir(), "server.db")
 	store, err := OpenServerStore(dbPath)
 	if err != nil {
@@ -17,46 +58,121 @@ func TestServerStoreBootstrapHashAndIdempotency(t *testing.T) {
 	}
 	defer store.Close()
 
-	plainAdmin, err := store.EnsureBootstrap("")
+	boot, err := store.EnsureBootstrap("")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.HasPrefix(plainAdmin, "agy_adm_") {
-		t.Fatalf("expected generated admin token with prefix agy_adm_, got %q", plainAdmin)
+	if !strings.HasPrefix(boot.GeneratedOwnerKey, "agy_own_") || len(boot.GeneratedOwnerKey) < 70 {
+		t.Fatalf("expected high-entropy agy_own_ key, got %q", boot.GeneratedOwnerKey)
+	}
+	if boot.DefaultCarpool == nil || boot.DefaultCarpoolCode == "" {
+		t.Fatalf("expected default carpool and code, got %+v", boot)
+	}
+	if boot.DefaultCarpool.MaxSeats != 4 {
+		t.Fatalf("default carpool max_seats want 4, got %d", boot.DefaultCarpool.MaxSeats)
 	}
 
-	// 确认二次启动不会再生成新管理员。
-	second, err := store.EnsureBootstrap("")
-	if err != nil || second != "" {
-		t.Fatalf("expected empty token on second bootstrap, got %q err=%v", second, err)
+	// 二次启动不应重新生成站长口令或重复建车队。
+	boot2, err := store.EnsureBootstrap("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if boot2.GeneratedOwnerKey != "" || boot2.DefaultCarpoolCode != "" {
+		t.Fatalf("second bootstrap should not regenerate credentials: %+v", boot2)
 	}
 
-	// 确认数据库文件中绝不存明文 Token。
+	okOwner, err := store.VerifyOwnerKey(boot.GeneratedOwnerKey)
+	if err != nil || !okOwner {
+		t.Fatalf("VerifyOwnerKey want true, got %v err=%v", okOwner, err)
+	}
+	badOwner, _ := store.VerifyOwnerKey("agy_own_wrong")
+	if badOwner {
+		t.Fatalf("VerifyOwnerKey must reject invalid owner key")
+	}
+
+	// 4 人拼车占座测试 + 同名防抢占 + 第 5 人拒绝
+	cpA := boot.DefaultCarpool
+	m1, tok1, err := store.JoinCarpool(cpA.ID, "老王")
+	if err != nil || m1.Role != RoleCaptain || !strings.HasPrefix(tok1, "agy_dev_") {
+		t.Fatalf("first join should be captain with agy_dev_ token: m=%+v tok=%q err=%v", m1, tok1, err)
+	}
+	// 同名（含大小写与空白变体）必须返回 ErrNicknameTaken，绝不覆盖原 Token
+	if _, _, err := store.JoinCarpool(cpA.ID, " 老王 "); !errors.Is(err, ErrNicknameTaken) {
+		t.Fatalf("duplicate nickname want ErrNicknameTaken, got %v", err)
+	}
+	if checkM1, _ := store.GetMemberByDeviceToken(tok1); checkM1 == nil || checkM1.ID != m1.ID {
+		t.Fatalf("original device token must remain valid after duplicate join attempt")
+	}
+
+	for _, name := range []string{"Alice", "Bob", "Charlie"} {
+		m, tok, jErr := store.JoinCarpool(cpA.ID, name)
+		if jErr != nil || m.Role != RoleMember || !strings.HasPrefix(tok, "agy_dev_") {
+			t.Fatalf("join %s failed: m=%+v err=%v", name, m, jErr)
+		}
+	}
+	// 第 5 人尝试上车应被满员自动锁车拒绝
+	if _, _, err := store.JoinCarpool(cpA.ID, "David"); !errors.Is(err, ErrCarpoolLockedOrFull) {
+		t.Fatalf("5th join want ErrCarpoolLockedOrFull, got %v", err)
+	}
+
+	// 确认 SQLite 数据库文件中绝不存在任何明文凭据（站长口令、拼车码、设备 Token）。
 	rawDB, err := os.ReadFile(dbPath)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if strings.Contains(string(rawDB), plainAdmin) {
-		t.Fatalf("plaintext admin token must NEVER be stored in SQLite!")
+	rawStr := string(rawDB)
+	for _, secret := range []string{boot.GeneratedOwnerKey, boot.DefaultCarpoolCode, tok1} {
+		if strings.Contains(rawStr, secret) {
+			t.Fatalf("plaintext secret %q must NEVER be stored in SQLite!", secret)
+		}
 	}
 
-	admin, err := store.GetMemberByToken(plainAdmin)
-	if err != nil || admin == nil || admin.Role != "admin" {
-		t.Fatalf("GetMemberByToken failed: member=%+v err=%v", admin, err)
+	// 创建车队 B 验证多车数据隔离
+	cpB, codeB, err := store.CreateCarpool("二号车队", 4)
+	if err != nil || cpB == nil || codeB == "" {
+		t.Fatalf("CreateCarpool B failed: %v", err)
+	}
+	mB1, _, err := store.JoinCarpool(cpB.ID, "老王") // 车队 B 可重名，互不冲突
+	if err != nil || mB1.Role != RoleCaptain {
+		t.Fatalf("carpool B join failed: %+v err=%v", mB1, err)
 	}
 
-	// 幂等去重测试：重复写入同一 (member_id, session_hash, step_index) 仅计一次。
-	recs := []scanner.UsageRecord{
-		{SessionHash: "abcd1234abcd1234", StepIndex: 1, CreatedAt: "2026-12-20T10:00:00Z", Model: "gemini-4-neon-high", InputTokens: 1000, CacheReadTokens: 2000, OutputTokens: 300},
-		{SessionHash: "abcd1234abcd1234", StepIndex: 2, CreatedAt: "2026-12-20T10:01:00Z", Model: "gemini-4-neon-high", InputTokens: 500, CacheReadTokens: 1000, OutputTokens: 100},
+	// 幂等去重 + 隔离查询
+	recsA := []scanner.UsageRecord{
+		{SessionHash: "aaaa1111bbbb2222", StepIndex: 1, CreatedAt: "2026-12-20T10:00:00Z", Model: "gemini-4-neon-high", InputTokens: 1000, CacheReadTokens: 2000, OutputTokens: 300},
+		{SessionHash: "aaaa1111bbbb2222", StepIndex: 2, CreatedAt: "2026-12-20T10:01:00Z", Model: "gemini-4-neon-high", InputTokens: 500, CacheReadTokens: 1000, OutputTokens: 100},
 	}
-	n1, err := store.IngestUsageEvents(admin.ID, recs)
+	n1, err := store.IngestUsageEvents(cpA.ID, m1.ID, recsA)
 	if err != nil || n1 != 2 {
 		t.Fatalf("first ingest want 2, got %d err=%v", n1, err)
 	}
-	n2, err := store.IngestUsageEvents(admin.ID, recs)
+	n2, err := store.IngestUsageEvents(cpA.ID, m1.ID, recsA)
 	if err != nil || n2 != 0 {
 		t.Fatalf("duplicate ingest want 0, got %d err=%v", n2, err)
+	}
+
+	// 车队 B 查询用量应为 0
+	evB, err := store.QueryUsageEventsSince(cpB.ID, mustParseTime("2026-12-19T00:00:00Z"), mustParseTime("2026-12-21T00:00:00Z"))
+	if err != nil || len(evB) != 0 {
+		t.Fatalf("carpool B must not see carpool A usage events: got %d err=%v", len(evB), err)
+	}
+
+	// 车队 A 的单价修改不影响车队 B
+	if _, err := store.UpsertPricing(cpA.ID, pricing.ModelPrice{
+		ModelPattern: "custom-a-only", Pool: pricing.PoolGemini, InputPrice: 1, CacheReadPrice: 0.1, OutputPrice: 5,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	pricesB, _ := store.ListPricing(cpB.ID)
+	for _, p := range pricesB {
+		if p.ModelPattern == "custom-a-only" {
+			t.Fatalf("carpool A pricing leaked to carpool B")
+		}
+	}
+
+	// 跨车删除成员必须返回 ErrNotFound
+	if err := store.DeleteMemberInCarpool(cpA.ID, mB1.ID); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("cross-carpool delete member want ErrNotFound, got %v", err)
 	}
 }
 
@@ -76,7 +192,6 @@ func TestAgentStoreDedupeAndPauseSkip(t *testing.T) {
 		t.Fatalf("want 1 normal record, got %d err=%v", uAdded, err)
 	}
 
-	// 暂停期间（个人号模式）写入的记录应标记 upload_skipped=1，不进入待上报队列。
 	personal := []scanner.UsageRecord{
 		{SessionHash: "1111222233334444", StepIndex: 2, CreatedAt: "2026-12-20T10:05:00Z", Model: "claude-opus-5-5-medium", InputTokens: 5000, OutputTokens: 1000},
 	}
@@ -96,37 +211,41 @@ func TestAgentStoreDedupeAndPauseSkip(t *testing.T) {
 	}
 }
 
-func TestServerAccountSettingsAndAgentReevaluation(t *testing.T) {
+func TestCarpoolAccountSettingsAndAgentReevaluation(t *testing.T) {
 	srvStore, err := OpenServerStore(filepath.Join(t.TempDir(), "srv.db"))
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer srvStore.Close()
 
-	// 默认未设置时 bound_accounts 为空、strict 默认 true
-	def, err := srvStore.GetAccountFilterSettings()
+	boot, err := srvStore.EnsureBootstrap("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cpID := boot.DefaultCarpool.ID
+
+	def, err := srvStore.GetCarpoolAccountFilter(cpID)
 	if err != nil || len(def.BoundAccounts) != 0 || !def.StrictAccountMatch {
 		t.Fatalf("unexpected default settings: %+v err=%v", def, err)
 	}
 
-	saved, err := srvStore.SaveAccountFilterSettings(" Ultra@Gmail.com, admin@example.com ", true)
+	saved, err := srvStore.SaveCarpoolAccountFilter(cpID, " Ultra@Gmail.com, admin@example.com ", true)
 	if err != nil || len(saved.BoundAccounts) != 2 || saved.BoundAccountsRaw != "ultra@gmail.com,admin@example.com" {
 		t.Fatalf("unexpected saved settings: %+v err=%v", saved, err)
 	}
 
-	// 心跳隐私守卫：非 matched 状态绝不持久化 account_masked
-	_, _ = srvStore.EnsureBootstrap("")
-	members, _ := srvStore.ListMembers()
-	adminID := members[0].ID
-	if err := srvStore.UpdateHeartbeatWithAccountStatus(adminID, "0.1.0", "windows/amd64", "mismatched", "private@gmail.com", 7); err != nil {
+	m, _, err := srvStore.JoinCarpool(cpID, "车主")
+	if err != nil {
 		t.Fatal(err)
 	}
-	m, _ := srvStore.GetMemberByID(adminID)
-	if m.AccountMatchStatus != "mismatched" || m.AccountMasked != "" || m.FilteredCount != 7 {
-		t.Fatalf("mismatched status must clear account_masked, got %+v", m)
+	if err := srvStore.UpdateHeartbeatWithAccountStatus(cpID, m.ID, "0.3.0", "windows/amd64", "mismatched", "private@gmail.com", 7); err != nil {
+		t.Fatal(err)
+	}
+	gotM, _ := srvStore.GetMemberByIDInCarpool(cpID, m.ID)
+	if gotM.AccountMatchStatus != "mismatched" || gotM.DetectedAccountMask != "" || gotM.FilteredCount != 7 {
+		t.Fatalf("mismatched status must clear detected_account_mask, got %+v", gotM)
 	}
 
-	// 本地 AgentStore：写入多账号 + 孤儿 + 手动暂停记录，变更规则重评应保持手动暂停不变、精准过滤其他账号
 	agStore, err := OpenAgentStore(filepath.Join(t.TempDir(), "agent.db"))
 	if err != nil {
 		t.Fatal(err)
@@ -141,7 +260,6 @@ func TestServerAccountSettingsAndAgentReevaluation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// 手动暂停期间写入一条 ultra@gmail.com 记录
 	_, _, err = agStore.SaveScannedRecordsWithFilter([]scanner.UsageRecord{
 		{SessionHash: "s1", StepIndex: 4, CreatedAt: "2026-12-22T01:03:00Z", Model: "gemini-4-neon", InputTokens: 100, AccountEmail: "ultra@gmail.com"},
 	}, nil, true, nil, true, false)
@@ -149,17 +267,15 @@ func TestServerAccountSettingsAndAgentReevaluation(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// 启用严格模式绑定 ultra@gmail.com
 	matched, filtered, err := agStore.ReevaluateAccountFilter([]string{"ultra@gmail.com"}, true)
 	if err != nil || matched != 2 || filtered != 2 {
 		t.Fatalf("strict reevaluate want matched=2 filtered=2, got matched=%d filtered=%d err=%v", matched, filtered, err)
 	}
 	pendingStrict, _ := agStore.GetPendingUsage(50)
 	if len(pendingStrict) != 1 || pendingStrict[0].StepIndex != 1 {
-		t.Fatalf("strict pending want only step 1 (step 4 is manually paused), got %+v", pendingStrict)
+		t.Fatalf("strict pending want only step 1, got %+v", pendingStrict)
 	}
 
-	// 切换宽松模式：孤儿记录 step 3 应放行，personal@gmail.com step 2 仍过滤，step 4 仍因手动暂停不上报
 	matched, filtered, err = agStore.ReevaluateAccountFilter([]string{"ultra@gmail.com"}, false)
 	if err != nil || matched != 3 || filtered != 1 {
 		t.Fatalf("loose reevaluate want matched=3 filtered=1, got matched=%d filtered=%d err=%v", matched, filtered, err)
@@ -168,4 +284,12 @@ func TestServerAccountSettingsAndAgentReevaluation(t *testing.T) {
 	if len(pendingLoose) != 2 || pendingLoose[0].StepIndex != 1 || pendingLoose[1].StepIndex != 3 {
 		t.Fatalf("loose pending want steps 1 & 3, got %+v", pendingLoose)
 	}
+}
+
+func mustParseTime(s string) time.Time {
+	tm, err := time.Parse(time.RFC3339, s)
+	if err != nil {
+		panic(err)
+	}
+	return tm
 }

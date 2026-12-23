@@ -17,10 +17,10 @@ type createCalibrationRequest struct {
 	OverrideCostUSD float64 `json:"override_cost_usd"`
 }
 
-func (s *Server) handleCreateCalibration(w http.ResponseWriter, r *http.Request, member *storage.Member) {
+func (s *Server) handleCreateCalibration(w http.ResponseWriter, r *http.Request, auth *AuthContext) {
 	var req createCalibrationRequest
-	if err := decodeJSON(r, &req); err != nil {
-		writeError(w, http.StatusBadRequest, "校准参数格式无效")
+	if status, msg := decodeJSONWithLimit(w, r, maxJSONBodyBytes, &req); status != 0 {
+		writeError(w, status, msg)
 		return
 	}
 	if req.WindowType != "5h" && req.WindowType != "7d" {
@@ -34,14 +34,14 @@ func (s *Server) handleCreateCalibration(w http.ResponseWriter, r *http.Request,
 	var totalCost float64
 
 	if req.OverrideCostUSD > 0 {
-		if member.Role != "admin" {
-			writeError(w, http.StatusForbidden, "仅管理员可手动覆盖指定金额")
+		if !auth.CanManageCarpool {
+			writeError(w, http.StatusForbidden, "仅车主或站长可手动覆盖指定金额")
 			return
 		}
 		source = "manual_override"
 		totalCost = req.OverrideCostUSD
 	} else {
-		prices, err := s.store.ListPricing()
+		prices, err := s.store.ListPricing(auth.CarpoolID)
 		if err != nil {
 			writeError(w, http.StatusInternalServerError, "加载模型单价失败")
 			return
@@ -51,20 +51,27 @@ func (s *Server) handleCreateCalibration(w http.ResponseWriter, r *http.Request,
 		if req.WindowType == "7d" {
 			start = now.Add(-7 * 24 * time.Hour)
 		}
-		totalCost = s.computePoolWindowCost(catalog, pool, start, now)
+		totalCost = s.computePoolWindowCost(auth.CarpoolID, catalog, pool, start, now)
 		if totalCost <= 0 {
 			writeError(w, http.StatusBadRequest, "该池子在当前窗口内暂无消耗数据，无法自动抓取容量快照")
 			return
 		}
 	}
 
-	cal, err := s.store.AddCalibration(storage.PoolCalibration{
+	actorID := int64(0)
+	actorName := "站长"
+	if auth.Member != nil {
+		actorID = auth.Member.ID
+		actorName = auth.Member.Name
+	}
+
+	cal, err := s.store.AddCalibration(auth.CarpoolID, storage.PoolCalibration{
 		Pool:           pool,
 		WindowType:     req.WindowType,
 		TotalCostUSD:   round2(totalCost),
 		Source:         source,
-		ReportedBy:     member.ID,
-		ReportedByName: member.Name,
+		ReportedBy:     actorID,
+		ReportedByName: actorName,
 		Note:           req.Note,
 		Adopted:        req.Adopt,
 		CreatedAt:      now.Format(time.RFC3339),
@@ -84,15 +91,15 @@ type adoptRateLimitRequest struct {
 	Pool       string `json:"pool"`
 }
 
-func (s *Server) handleAdoptRateLimit(w http.ResponseWriter, r *http.Request, member *storage.Member) {
+func (s *Server) handleAdoptRateLimit(w http.ResponseWriter, r *http.Request, auth *AuthContext) {
 	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
 	if err != nil || id <= 0 {
 		writeError(w, http.StatusBadRequest, "限流事件 ID 无效")
 		return
 	}
 	var req adoptRateLimitRequest
-	if err := decodeJSON(r, &req); err != nil {
-		writeError(w, http.StatusBadRequest, "参数格式无效")
+	if status, msg := decodeJSONWithLimit(w, r, maxJSONBodyBytes, &req); status != 0 {
+		writeError(w, status, msg)
 		return
 	}
 	if req.WindowType != "5h" && req.WindowType != "7d" {
@@ -100,13 +107,13 @@ func (s *Server) handleAdoptRateLimit(w http.ResponseWriter, r *http.Request, me
 		return
 	}
 
-	ev, err := s.store.GetRateLimitEventByID(id)
+	ev, err := s.store.GetRateLimitEventByID(auth.CarpoolID, id)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "查询限流事件失败")
 		return
 	}
 	if ev == nil {
-		writeError(w, http.StatusNotFound, "限流事件不存在")
+		writeError(w, http.StatusNotFound, "限流事件不存在或不属于当前车队")
 		return
 	}
 
@@ -120,9 +127,8 @@ func (s *Server) handleAdoptRateLimit(w http.ResponseWriter, r *http.Request, me
 	if req.WindowType == "7d" {
 		cost = ev.TotalCost7dUSD
 	}
-	// 如果当时快照是 unknown 池子导致为 0，则按事件发生时间重算目标池子的窗口总消耗。
 	if cost <= 0 {
-		prices, _ := s.store.ListPricing()
+		prices, _ := s.store.ListPricing(auth.CarpoolID)
 		catalog := pricing.NewCatalog(prices)
 		at, err := time.Parse(time.RFC3339, ev.CreatedAt)
 		if err != nil {
@@ -132,20 +138,27 @@ func (s *Server) handleAdoptRateLimit(w http.ResponseWriter, r *http.Request, me
 		if req.WindowType == "7d" {
 			start = at.Add(-7 * 24 * time.Hour)
 		}
-		cost = s.computePoolWindowCost(catalog, pool, start, at)
+		cost = s.computePoolWindowCost(auth.CarpoolID, catalog, pool, start, at)
 	}
 	if cost <= 0 {
 		writeError(w, http.StatusBadRequest, "该限流时刻对应窗口消耗为 0，无法采纳为容量基准")
 		return
 	}
 
-	cal, err := s.store.AddCalibration(storage.PoolCalibration{
+	actorID := int64(0)
+	actorName := "站长"
+	if auth.Member != nil {
+		actorID = auth.Member.ID
+		actorName = auth.Member.Name
+	}
+
+	cal, err := s.store.AddCalibration(auth.CarpoolID, storage.PoolCalibration{
 		Pool:           pool,
 		WindowType:     req.WindowType,
 		TotalCostUSD:   round2(cost),
 		Source:         "auto_429",
-		ReportedBy:     member.ID,
-		ReportedByName: member.Name,
+		ReportedBy:     actorID,
+		ReportedByName: actorName,
 		Note:           "采纳自成员 " + ev.MemberName + " 触发的自动 429 事件",
 		Adopted:        true,
 		CreatedAt:      s.nowFunc().Format(time.RFC3339),
@@ -154,7 +167,7 @@ func (s *Server) handleAdoptRateLimit(w http.ResponseWriter, r *http.Request, me
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	_ = s.store.MarkRateLimitAdopted(id, req.WindowType)
+	_ = s.store.MarkRateLimitAdopted(auth.CarpoolID, id, req.WindowType)
 
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":          true,

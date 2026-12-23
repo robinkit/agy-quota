@@ -62,8 +62,12 @@ export function escapeHTML(str) {
 export async function apiFetch(url, options = {}) {
   const opts = {
     credentials: 'same-origin',
-    headers: { 'Content-Type': 'application/json', ...(options.headers || {}) },
     ...options,
+    headers: {
+      'Content-Type': 'application/json',
+      'X-Requested-With': 'agy-quota',
+      ...(options.headers || {}),
+    },
   };
   const resp = await fetch(url, opts);
   let data = null;
@@ -138,6 +142,16 @@ export function renderAccountMatchBadge(m) {
   return '';
 }
 
+export function roleLabel(role) {
+  switch (role) {
+    case 'owner': return '站长';
+    case 'captain': return '车主';
+    case 'member': return '乘客';
+    case 'viewer': return '只读队友';
+    default: return '成员';
+  }
+}
+
 export function renderMemberCardHTML(m) {
   const fillCls = m.quota_status === 'over' ? 'fill-danger' : m.quota_status === 'warn' ? 'fill-warn' : 'fill-ok';
   const quotaBarWidth = Math.min(100, Math.max(0, Number(m.quota_usage_pct || 0)));
@@ -160,7 +174,7 @@ export function renderMemberCardHTML(m) {
         <div class="member-ident">
           <div class="member-name-row">
             <span class="member-name">${escapeHTML(m.name)}</span>
-            ${m.role === 'admin' ? '<span class="badge badge-neutral">管理员</span>' : ''}
+            ${m.role === 'captain' ? '<span class="badge badge-gemini">车主</span>' : ''}
             ${!m.enabled ? '<span class="badge badge-danger">已禁用</span>' : ''}
             ${renderHeartbeatBadge(m.heartbeat_status, m.last_heartbeat_at)}
             ${renderAccountMatchBadge(m)}

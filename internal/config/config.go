@@ -8,10 +8,12 @@ import (
 	"strings"
 )
 
-// AgentConfig 保存本机采集器配置。
+// AgentConfig 保存本机采集器配置（仅持久化设备 Token，绝不落盘拼车码明文）。
 type AgentConfig struct {
 	ServerURL                string   `json:"server_url"`
 	Token                    string   `json:"token"`
+	CarpoolName              string   `json:"carpool_name,omitempty"`
+	MemberName               string   `json:"member_name,omitempty"`
 	Paused                   bool     `json:"paused"`
 	ExtraDirs                []string `json:"extra_dirs"`
 	ListenAddr               string   `json:"listen_addr"`

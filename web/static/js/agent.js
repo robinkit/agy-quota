@@ -25,6 +25,66 @@ async function init() {
 }
 
 function bindEvents() {
+  // 拼车码输入框自动去空格转大写
+  const codeEl = document.getElementById('join-carpool-code');
+  codeEl.addEventListener('input', () => {
+    const pos = codeEl.selectionStart;
+    const norm = codeEl.value.toUpperCase().replace(/\s+/g, '');
+    if (codeEl.value !== norm) {
+      codeEl.value = norm;
+      try {
+        codeEl.setSelectionRange(pos, pos);
+      } catch {}
+    }
+  });
+
+  // 拼车码一键上车
+  document.getElementById('agent-join-form').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const errEl = document.getElementById('agent-join-error');
+    const btn = document.getElementById('btn-agent-join');
+    errEl.classList.add('hidden');
+    btn.disabled = true;
+    btn.textContent = '上车中...';
+    try {
+      const res = await apiFetch('/api/local/join', {
+        method: 'POST',
+        body: JSON.stringify({
+          server_url: document.getElementById('join-server-url').value.trim(),
+          carpool_code: codeEl.value.trim(),
+          name: document.getElementById('join-member-name').value.trim(),
+        }),
+      });
+      codeEl.value = '';
+      document.getElementById('join-member-name').value = '';
+      state.configLoaded = false;
+      showToast(`已成功上车「${res.join.carpool_name}」，本机已自动保存专属设备 Token`);
+      await refreshAll();
+    } catch (err) {
+      errEl.textContent = err.message;
+      errEl.classList.remove('hidden');
+    } finally {
+      btn.disabled = false;
+      btn.textContent = '一键上车';
+    }
+  });
+
+  // 退出当前车队 / 切换车队
+  document.getElementById('btn-leave-carpool').addEventListener('click', async () => {
+    if (!confirm('确认退出当前车队？本机保存的设备 Token 将被清除（不会删除本地扫描缓存）。')) return;
+    try {
+      await apiFetch('/api/local/leave', {
+        method: 'POST',
+        body: JSON.stringify({ clear_server_url: false }),
+      });
+      state.configLoaded = false;
+      showToast('已退出当前车队，你可以重新填写拼车码上车');
+      await refreshAll();
+    } catch (err) {
+      showToast(err.message, true);
+    }
+  });
+
   document.getElementById('agent-window-filter').addEventListener('click', (e) => {
     const btn = e.target.closest('button[data-window]');
     if (!btn) return;
@@ -41,7 +101,6 @@ function bindEvents() {
     refreshAll();
   });
 
-  // 仅绑定拼车账号 vs 本机全部账号切换
   document.getElementById('agent-scope-filter').addEventListener('click', (e) => {
     const btn = e.target.closest('button[data-scope]');
     if (!btn) return;
@@ -50,7 +109,6 @@ function bindEvents() {
     refreshAll();
   });
 
-  // 重新扫描本机（按当前账号规则重新归属并评估过滤）
   document.getElementById('btn-rescan-local').addEventListener('click', async () => {
     const btn = document.getElementById('btn-rescan-local');
     btn.disabled = true;
@@ -69,7 +127,6 @@ function bindEvents() {
     }
   });
 
-  // 暂停上报（个人号模式）开关
   document.getElementById('btn-pause-toggle').addEventListener('click', async () => {
     const nextPaused = !state.paused;
     try {
@@ -85,7 +142,6 @@ function bindEvents() {
     }
   });
 
-  // 手动扫描同步
   document.getElementById('btn-manual-sync').addEventListener('click', async () => {
     const btn = document.getElementById('btn-manual-sync');
     btn.disabled = true;
@@ -105,7 +161,7 @@ function bindEvents() {
     }
   });
 
-  // 保存远端配置
+  // 高级配置表单（手动粘贴设备 Token / 自定义目录 / 本机过滤覆盖）
   document.getElementById('agent-config-form').addEventListener('submit', async (e) => {
     e.preventDefault();
     const extraDirs = document.getElementById('cfg-extra-dirs').value
@@ -126,9 +182,9 @@ function bindEvents() {
       });
       document.getElementById('cfg-token').value = '';
       if (res.sync_warning) {
-        showToast(`配置已保存，但首次连接远端失败：${res.sync_warning}`, true);
+        showToast(`配置已保存，但连接远端失败：${res.sync_warning}`, true);
       } else {
-        showToast('本地配置已保存并触发同步');
+        showToast('高级配置已保存并触发同步');
       }
       state.configLoaded = false;
       await refreshAll();
@@ -137,12 +193,11 @@ function bindEvents() {
     }
   });
 
-  // 切换纯本地模式
   document.getElementById('btn-clear-remote').addEventListener('click', async () => {
     try {
-      await apiFetch('/api/local/config', {
+      await apiFetch('/api/local/leave', {
         method: 'POST',
-        body: JSON.stringify({ server_url: '', clear_token: true }),
+        body: JSON.stringify({ clear_server_url: true }),
       });
       state.configLoaded = false;
       showToast('已切换为纯本地模式');
@@ -152,7 +207,6 @@ function bindEvents() {
     }
   });
 
-  // 撞限流弹窗
   document.getElementById('btn-agent-calibrate').addEventListener('click', () => {
     document.getElementById('agent-cal-modal').classList.remove('hidden');
   });
@@ -215,7 +269,7 @@ function sourceLabel(src) {
 
 function filterSourceLabel(src) {
   switch (src) {
-    case 'server': return '服务端统一下发';
+    case 'server': return '车队统一下发';
     case 'local_override': return '本机自定义覆盖';
     case 'local': return '本地配置';
     default: return '未设过滤';
@@ -225,6 +279,27 @@ function filterSourceLabel(src) {
 function renderLocalStatus(data) {
   const { config, runtime, sources, sync_stats, local_summary, account_status } = data;
   state.paused = !!config.paused;
+  const hasRemote = Boolean(config.server_url && config.has_token);
+  const carpoolName = runtime.remote_carpool_name || config.carpool_name || '';
+  const memberName = runtime.remote_member_name || config.member_name || '';
+
+  // 顶部车队徽章与未绑定邮箱提醒
+  const cpPill = document.getElementById('agent-carpool-pill');
+  const heroCpTag = document.getElementById('hero-carpool-tag');
+  if (hasRemote) {
+    cpPill.className = 'badge badge-gemini';
+    cpPill.textContent = carpoolName ? `车队：${carpoolName}` : '已上车';
+    heroCpTag.textContent = `所在车队：${carpoolName || '已连接'}${memberName ? ' · ' + memberName : ''}`;
+    heroCpTag.classList.remove('hidden');
+  } else {
+    cpPill.className = 'badge badge-neutral';
+    cpPill.textContent = '纯本地模式';
+    heroCpTag.classList.add('hidden');
+  }
+
+  // 若已上车但车队尚未绑定拼车 Google 邮箱 -> 顶部醒目黄色提醒
+  const showUnbound = hasRemote && !runtime.remote_bound_configured && !config.use_local_account_override;
+  document.getElementById('agent-unbound-banner').classList.toggle('hidden', !showUnbound);
 
   // 顶部 AGY 账号识别与过滤状态卡
   if (account_status) {
@@ -242,20 +317,20 @@ function renderLocalStatus(data) {
     heroCard.classList.add('state-' + ms);
     if (ms === 'matched') {
       badgeEl.className = 'badge badge-ok';
-      badgeEl.textContent = '已匹配拼车账号 · 正常计入';
+      badgeEl.textContent = '已命中车队拼车邮箱 · 正常计入';
     } else if (ms === 'mismatched') {
       badgeEl.className = 'badge badge-warn';
       badgeEl.textContent = '非绑定账号 · 已自动跳过上报';
     } else {
       badgeEl.className = 'badge badge-gemini';
-      badgeEl.textContent = '未设账号绑定 · 全部计入';
+      badgeEl.textContent = hasRemote ? '车队未设邮箱绑定 · 暂全部计入' : '未设账号绑定 · 全部计入';
     }
 
     const modeText = account_status.effective_strict ? '严格模式' : '宽松模式';
     if (account_status.filter_active && account_status.effective_bound_raw) {
       ruleEl.textContent = `当前生效规则（${filterSourceLabel(account_status.filter_source)} · ${modeText}）：仅统计 ${account_status.effective_bound_raw}`;
     } else {
-      ruleEl.textContent = `当前生效规则（${filterSourceLabel(account_status.filter_source)}）：未限制指定 Google 账号，所有本机调用均计入`;
+      ruleEl.textContent = `当前生效规则（${filterSourceLabel(account_status.filter_source)}）：暂未限制指定 Google 邮箱`;
     }
 
     document.getElementById('acct-stat-included').textContent = account_status.included_usage ?? sync_stats.included_usage ?? 0;
@@ -264,10 +339,24 @@ function renderLocalStatus(data) {
     const scopeHint = document.getElementById('local-scope-hint');
     scopeHint.textContent = `本窗口计入 ${account_status.window_included_count || 0} 笔 / 过滤 ${account_status.window_filtered_count || 0} 笔`;
 
-    // 设置区规则来源徽章
     const srcBadge = document.getElementById('cfg-filter-source-badge');
     srcBadge.textContent = `生效来源：${filterSourceLabel(account_status.filter_source)}`;
     srcBadge.className = 'badge ' + (account_status.filter_active ? 'badge-ok' : 'badge-neutral');
+  }
+
+  // 右侧拼车码一键上车 vs 已上车状态切换
+  document.getElementById('agent-join-form').classList.toggle('hidden', hasRemote);
+  document.getElementById('agent-joined-box').classList.toggle('hidden', !hasRemote);
+  document.getElementById('carpool-card-title').textContent = hasRemote ? '已上车 · 远端同步中' : '拼车码一键上车';
+  document.getElementById('carpool-card-sub').textContent = hasRemote
+    ? '本地仅保存独立设备 Token，每 15 秒自动同步'
+    : '输入拼车码与昵称自动分配座位与专属设备 Token';
+
+  if (hasRemote) {
+    document.getElementById('joined-carpool-name').textContent = carpoolName || '已连接车队';
+    document.getElementById('joined-member-name').textContent = memberName || '-';
+    document.getElementById('joined-server-url').textContent = config.server_url;
+    document.getElementById('joined-token-prefix').textContent = config.token_prefix || 'agy_dev_...';
   }
 
   // 顶部状态与暂停按钮
@@ -281,7 +370,6 @@ function renderLocalStatus(data) {
   document.getElementById('agent-subtitle').textContent =
     `v${data.version} · ${data.os} · 仅读取脱敏 Token 元数据`;
 
-  const hasRemote = Boolean(config.server_url && config.has_token);
   document.getElementById('btn-agent-calibrate').classList.toggle('hidden', !hasRemote);
 
   const badge = document.getElementById('remote-status-badge');
@@ -293,7 +381,7 @@ function renderLocalStatus(data) {
     badge.textContent = '个人号模式 · 暂停上报';
   } else if (runtime.remote_connected) {
     badge.className = 'badge badge-ok';
-    badge.textContent = `已连接 · ${runtime.remote_member_name || '远端服务端'}`;
+    badge.textContent = `已连接 · ${memberName || '远端服务端'}`;
   } else {
     badge.className = 'badge badge-danger';
     badge.textContent = '远端连接异常（已本地缓存）';
@@ -349,23 +437,22 @@ function renderLocalStatus(data) {
     `).join('');
   }
 
-  // 服务端统一下发提示
   const remoteRuleHint = document.getElementById('cfg-remote-rule-hint');
   if (hasRemote) {
     if (config.remote_bound_accounts_raw) {
-      remoteRuleHint.textContent = `服务端下发：${config.remote_bound_accounts_raw}（${config.remote_strict_account_match ? '严格模式' : '宽松模式'}）`;
+      remoteRuleHint.textContent = `车队下发：${config.remote_bound_accounts_raw}（${config.remote_strict_account_match ? '严格模式' : '宽松模式'}）`;
     } else if (config.remote_config_synced_at) {
-      remoteRuleHint.textContent = '服务端当前未限制绑定账号（全部计入）';
+      remoteRuleHint.textContent = '车队当前尚未绑定拼车 Google 邮箱（建议先在网页端绑定）';
     } else {
-      remoteRuleHint.textContent = '尚未拉取到服务端账号绑定配置，点击同步即可获取';
+      remoteRuleHint.textContent = '尚未拉取到车队账号绑定配置，点击同步即可获取';
     }
   } else {
     remoteRuleHint.textContent = '当前为纯本地模式，直接生效下方填写的本地绑定邮箱与严格模式';
   }
   document.getElementById('cfg-override-row').classList.toggle('hidden', !hasRemote);
 
-  // 表单回填（仅首次加载避免打断用户输入）
   if (!state.configLoaded) {
+    document.getElementById('join-server-url').value = config.server_url || '';
     document.getElementById('cfg-server-url').value = config.server_url || '';
     document.getElementById('cfg-token-hint').textContent = config.has_token ? `（当前已保存：${config.token_prefix}）` : '（未配置）';
     document.getElementById('cfg-extra-dirs').value = (config.extra_dirs || []).join('\n');
@@ -375,7 +462,6 @@ function renderLocalStatus(data) {
     state.configLoaded = true;
   }
 
-  // 扫描目录状态
   const sourcesEl = document.getElementById('sources-list');
   sourcesEl.innerHTML = (sources || []).map((s) => `
     <div class="source-row">
@@ -397,14 +483,15 @@ function renderTeamSection(res) {
     sub.textContent = '当前为纯本地模式';
     box.innerHTML = `
       <div class="card empty-state">
-        尚未绑定远端拼车服务端。你可以在上方填写团队服务端地址与个人专属 Token，保存后即可在此同屏查看全队 4 人配额对比与 25% 均摊进度。
+        尚未上车。在上方填写服务端地址、拼车码与昵称并点击「一键上车」，即可在此同屏查看全队 4 人配额对比与 25% 均摊进度。
       </div>
     `;
     return;
   }
 
   const d = res.dashboard;
-  sub.textContent = `全队 20x 已用 ${fmtUSD(d.team.total_cost_usd)} / ${fmtUSD(d.team.pool_cap_usd)}（${fmtPct(d.team.usage_pct_of_cap)}）`;
+  const cpLabel = d.carpool?.name ? `${d.carpool.name} · ` : '';
+  sub.textContent = `${cpLabel}全队 20x 已用 ${fmtUSD(d.team.total_cost_usd)} / ${fmtUSD(d.team.pool_cap_usd)}（${fmtPct(d.team.usage_pct_of_cap)}）`;
   const membersHTML = (d.members || []).map(renderMemberCardHTML).join('');
   box.innerHTML = `<div class="members-grid">${membersHTML}</div>`;
 }

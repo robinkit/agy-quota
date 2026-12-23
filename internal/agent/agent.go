@@ -45,15 +45,28 @@ type Agent struct {
 	mux             *http.ServeMux
 	staticFS        http.FileSystem
 
-	mu               sync.RWMutex
-	cfg              *config.AgentConfig
-	sourceStatuses   []scanner.SourceStatus
-	lastScanAt       string
-	lastSyncAt       string
-	lastSyncError    string
-	remoteConnected  bool
-	remoteMemberName string
+	mu                    sync.RWMutex
+	cfg                   *config.AgentConfig
+	sourceStatuses        []scanner.SourceStatus
+	lastScanAt            string
+	lastSyncAt            string
+	lastSyncError         string
+	remoteConnected       bool
+	remoteMemberName      string
+	remoteCarpoolName     string
+	remoteBoundConfigured bool
 }
+
+// JoinResult 表示采集器通过拼车码一键上车后的结果（不含拼车码明文）。
+type JoinResult struct {
+	CarpoolName             string `json:"carpool_name"`
+	MemberName              string `json:"member_name"`
+	MemberRole              string `json:"member_role"`
+	DeviceTokenPrefix       string `json:"device_token_prefix"`
+	BoundAccountsConfigured bool   `json:"bound_accounts_configured"`
+}
+
+const agentStrictCSPHeader = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; font-src 'self'; object-src 'none'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'"
 
 // New 创建采集器实例。
 func New(cfg *config.AgentConfig, store *storage.AgentStore, opts Options) *Agent {
@@ -78,16 +91,23 @@ func New(cfg *config.AgentConfig, store *storage.AgentStore, opts Options) *Agen
 		httpClient: &http.Client{Timeout: 15 * time.Second},
 		catalog:    pricing.NewCatalog(pricing.DefaultPrices()),
 		loc:        loc,
-		mux:        http.NewServeMux(),
-		staticFS:   http.FS(sub),
-		cfg:        cfg,
+		mux:               http.NewServeMux(),
+		staticFS:          http.FS(sub),
+		cfg:               cfg,
+		remoteCarpoolName: cfg.CarpoolName,
+		remoteMemberName:  cfg.MemberName,
 	}
 	a.registerRoutes()
 	return a
 }
 
-// ServeHTTP 实现 http.Handler 接口。
+// ServeHTTP 实现 http.Handler 接口并附加严格安全响应头。
 func (a *Agent) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	h := w.Header()
+	h.Set("Content-Security-Policy", agentStrictCSPHeader)
+	h.Set("X-Content-Type-Options", "nosniff")
+	h.Set("X-Frame-Options", "DENY")
+	h.Set("Referrer-Policy", "no-referrer")
 	a.mux.ServeHTTP(w, r)
 }
 
@@ -262,10 +282,12 @@ func (a *Agent) pullRemoteConfig(serverURL, token string) error {
 	}
 
 	var cfgResp struct {
-		BoundAccounts      []string `json:"bound_accounts"`
-		StrictAccountMatch bool     `json:"strict_account_match"`
-		UpdatedAt          string   `json:"updated_at"`
-		MemberName         string   `json:"member_name"`
+		CarpoolName             string   `json:"carpool_name"`
+		BoundAccounts           []string `json:"bound_accounts"`
+		BoundAccountsConfigured bool     `json:"bound_accounts_configured"`
+		StrictAccountMatch      bool     `json:"strict_account_match"`
+		UpdatedAt               string   `json:"updated_at"`
+		MemberName              string   `json:"member_name"`
 	}
 	if err := json.Unmarshal(raw, &cfgResp); err != nil {
 		return fmt.Errorf("解析远端配置失败: %w", err)
@@ -278,13 +300,21 @@ func (a *Agent) pullRemoteConfig(serverURL, token string) error {
 	remoteChanged := !stringSlicesEqual(a.cfg.RemoteBoundAccounts, normalizedRemote) ||
 		a.cfg.RemoteStrictAccountMatch == nil ||
 		*a.cfg.RemoteStrictAccountMatch != remoteStrict ||
-		a.cfg.RemoteConfigSyncedAt == ""
+		a.cfg.RemoteConfigSyncedAt == "" ||
+		(cfgResp.CarpoolName != "" && a.cfg.CarpoolName != cfgResp.CarpoolName) ||
+		(cfgResp.MemberName != "" && a.cfg.MemberName != cfgResp.MemberName)
 
 	a.cfg.RemoteBoundAccounts = normalizedRemote
 	a.cfg.RemoteStrictAccountMatch = &remoteStrict
 	a.cfg.RemoteConfigSyncedAt = time.Now().UTC().Format(time.RFC3339)
+	a.remoteBoundConfigured = len(normalizedRemote) > 0 || cfgResp.BoundAccountsConfigured
+	if cfgResp.CarpoolName != "" {
+		a.remoteCarpoolName = cfgResp.CarpoolName
+		a.cfg.CarpoolName = cfgResp.CarpoolName
+	}
 	if cfgResp.MemberName != "" {
 		a.remoteMemberName = cfgResp.MemberName
+		a.cfg.MemberName = cfgResp.MemberName
 	}
 	newBound, newStrict, _ := a.cfg.EffectiveAccountFilter()
 	effectiveChanged := !stringSlicesEqual(oldBound, newBound) || oldStrict != newStrict
@@ -298,6 +328,105 @@ func (a *Agent) pullRemoteConfig(serverURL, token string) error {
 		_, _, _ = a.store.ReevaluateAccountFilter(newBound, newStrict)
 	}
 	return nil
+}
+
+// JoinCarpool 使用拼车码与昵称向远端服务端一键上车，仅持久化返回的独立 device_token，绝不落盘拼车码明文。
+func (a *Agent) JoinCarpool(serverURL, carpoolCode, nickname string) (*JoinResult, int, error) {
+	serverURL = strings.TrimRight(strings.TrimSpace(serverURL), "/")
+	carpoolCode = strings.TrimSpace(carpoolCode)
+	nickname = strings.TrimSpace(nickname)
+	if serverURL == "" {
+		return nil, http.StatusBadRequest, fmt.Errorf("请填写服务端地址")
+	}
+	if carpoolCode == "" {
+		return nil, http.StatusBadRequest, fmt.Errorf("请填写拼车码")
+	}
+	if nickname == "" {
+		return nil, http.StatusBadRequest, fmt.Errorf("请填写你的昵称")
+	}
+
+	reqBody, _ := json.Marshal(map[string]any{
+		"code":   carpoolCode,
+		"name":   nickname,
+		"client": "agent",
+	})
+	req, err := http.NewRequest(http.MethodPost, serverURL+"/api/carpool/join", bytes.NewReader(reqBody))
+	if err != nil {
+		return nil, http.StatusBadRequest, fmt.Errorf("服务端地址格式无效")
+	}
+	req.Header.Set("Content-Type", "application/json")
+
+	resp, err := a.httpClient.Do(req)
+	if err != nil {
+		return nil, http.StatusBadGateway, fmt.Errorf("连接远端服务端失败: %w", err)
+	}
+	defer resp.Body.Close()
+
+	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if resp.StatusCode != http.StatusCreated && resp.StatusCode != http.StatusOK {
+		var errObj struct {
+			Error string `json:"error"`
+		}
+		_ = json.Unmarshal(raw, &errObj)
+		if errObj.Error != "" {
+			return nil, resp.StatusCode, fmt.Errorf("%s", errObj.Error)
+		}
+		return nil, resp.StatusCode, fmt.Errorf("上车失败（状态码 %d）", resp.StatusCode)
+	}
+
+	var joinResp struct {
+		Carpool struct {
+			Name                    string `json:"name"`
+			BoundAccountsConfigured bool   `json:"bound_accounts_configured"`
+		} `json:"carpool"`
+		Member struct {
+			Name string `json:"name"`
+			Role string `json:"role"`
+		} `json:"member"`
+		DeviceToken string `json:"device_token"`
+	}
+	if err := json.Unmarshal(raw, &joinResp); err != nil || strings.TrimSpace(joinResp.DeviceToken) == "" {
+		return nil, http.StatusBadGateway, fmt.Errorf("服务端返回的设备凭据格式异常")
+	}
+
+	a.mu.Lock()
+	a.cfg.ServerURL = serverURL
+	a.cfg.Token = strings.TrimSpace(joinResp.DeviceToken)
+	a.cfg.CarpoolName = joinResp.Carpool.Name
+	a.cfg.MemberName = joinResp.Member.Name
+	a.cfg.RemoteBoundAccounts = []string{}
+	a.cfg.RemoteConfigSyncedAt = ""
+	a.cfg.Normalize()
+	a.remoteCarpoolName = joinResp.Carpool.Name
+	a.remoteMemberName = joinResp.Member.Name
+	a.remoteBoundConfigured = joinResp.Carpool.BoundAccountsConfigured
+	a.remoteConnected = true
+	a.lastSyncError = ""
+	var saveErr error
+	if a.cfgPath != "" {
+		saveErr = config.SaveAgentConfig(a.cfgPath, a.cfg)
+	}
+	a.mu.Unlock()
+	if saveErr != nil {
+		return nil, http.StatusInternalServerError, fmt.Errorf("保存本地设备凭据失败: %w", saveErr)
+	}
+
+	// 立即拉取车队绑定规则并触发首次扫描同步。
+	_ = a.pullRemoteConfig(serverURL, joinResp.DeviceToken)
+	_, _ = a.ScanOnce()
+	_ = a.SyncOnce()
+
+	a.mu.RLock()
+	boundConfigured := a.remoteBoundConfigured
+	a.mu.RUnlock()
+
+	return &JoinResult{
+		CarpoolName:             joinResp.Carpool.Name,
+		MemberName:              joinResp.Member.Name,
+		MemberRole:              joinResp.Member.Role,
+		DeviceTokenPrefix:       maskToken(joinResp.DeviceToken),
+		BoundAccountsConfigured: boundConfigured,
+	}, http.StatusCreated, nil
 }
 
 // SyncOnce 先从服务端同步最新账号绑定规则，再将匹配当前规则的脱敏记录批量幂等上报，绝不上传非目标账号记录或隐私邮箱。
@@ -529,6 +658,8 @@ func (a *Agent) postIngest(
 func (a *Agent) registerRoutes() {
 	a.mux.HandleFunc("GET /api/local/status", a.handleLocalStatus)
 	a.mux.HandleFunc("GET /api/local/team", a.handleLocalTeam)
+	a.mux.HandleFunc("POST /api/local/join", a.handleLocalJoin)
+	a.mux.HandleFunc("POST /api/local/leave", a.handleLocalLeave)
 	a.mux.HandleFunc("POST /api/local/config", a.handleUpdateConfig)
 	a.mux.HandleFunc("POST /api/local/pause", a.handleTogglePause)
 	a.mux.HandleFunc("POST /api/local/sync", a.handleManualSync)
@@ -620,6 +751,8 @@ func (a *Agent) handleLocalStatus(w http.ResponseWriter, r *http.Request) {
 		"server_url":                  a.cfg.ServerURL,
 		"has_token":                   a.cfg.Token != "",
 		"token_prefix":                maskToken(a.cfg.Token),
+		"carpool_name":                a.cfg.CarpoolName,
+		"member_name":                 a.cfg.MemberName,
 		"paused":                      a.cfg.Paused,
 		"extra_dirs":                  a.cfg.ExtraDirs,
 		"listen_addr":                 a.cfg.ListenAddr,
@@ -640,6 +773,8 @@ func (a *Agent) handleLocalStatus(w http.ResponseWriter, r *http.Request) {
 	lastSyncError := a.lastSyncError
 	remoteConnected := a.remoteConnected
 	remoteMemberName := a.remoteMemberName
+	remoteCarpoolName := a.remoteCarpoolName
+	remoteBoundConfigured := a.remoteBoundConfigured || len(a.cfg.RemoteBoundAccounts) > 0
 	a.mu.RUnlock()
 
 	a.accountResolver.Refresh(a.defaultRoots, extraDirs)
@@ -723,11 +858,13 @@ func (a *Agent) handleLocalStatus(w http.ResponseWriter, r *http.Request) {
 		"account_scope": accountScope,
 		"config":        cfgSnapshot,
 		"runtime": map[string]any{
-			"last_scan_at":       lastScanAt,
-			"last_sync_at":       lastSyncAt,
-			"last_sync_error":    lastSyncError,
-			"remote_connected":   remoteConnected,
-			"remote_member_name": remoteMemberName,
+			"last_scan_at":            lastScanAt,
+			"last_sync_at":            lastSyncAt,
+			"last_sync_error":         lastSyncError,
+			"remote_connected":        remoteConnected,
+			"remote_member_name":      remoteMemberName,
+			"remote_carpool_name":     remoteCarpoolName,
+			"remote_bound_configured": remoteBoundConfigured,
 		},
 		"account_status": map[string]any{
 			"detected_account":         detected.Email,
@@ -815,6 +952,63 @@ func (a *Agent) handleLocalTeam(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+func (a *Agent) handleLocalJoin(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		ServerURL   string `json:"server_url"`
+		CarpoolCode string `json:"carpool_code"`
+		Name        string `json:"name"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 64<<10)).Decode(&req); err != nil {
+		writeAgentError(w, http.StatusBadRequest, "上车参数格式无效")
+		return
+	}
+	res, status, err := a.JoinCarpool(req.ServerURL, req.CarpoolCode, req.Name)
+	if err != nil {
+		writeAgentError(w, status, err.Error())
+		return
+	}
+	writeAgentJSON(w, http.StatusCreated, map[string]any{
+		"ok":   true,
+		"join": res,
+	})
+}
+
+func (a *Agent) handleLocalLeave(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		ClearServerURL bool `json:"clear_server_url"`
+	}
+	_ = json.NewDecoder(http.MaxBytesReader(w, r.Body, 64<<10)).Decode(&req)
+
+	a.mu.Lock()
+	if req.ClearServerURL {
+		a.cfg.ServerURL = ""
+	}
+	a.cfg.Token = ""
+	a.cfg.CarpoolName = ""
+	a.cfg.MemberName = ""
+	a.cfg.RemoteBoundAccounts = []string{}
+	a.cfg.RemoteConfigSyncedAt = ""
+	a.cfg.Normalize()
+	a.remoteConnected = false
+	a.remoteCarpoolName = ""
+	a.remoteMemberName = ""
+	a.remoteBoundConfigured = false
+	a.lastSyncError = ""
+	newBound, newStrict, _ := a.cfg.EffectiveAccountFilter()
+	var saveErr error
+	if a.cfgPath != "" {
+		saveErr = config.SaveAgentConfig(a.cfgPath, a.cfg)
+	}
+	a.mu.Unlock()
+
+	if saveErr != nil {
+		writeAgentError(w, http.StatusInternalServerError, "保存本地配置失败")
+		return
+	}
+	_, _, _ = a.store.ReevaluateAccountFilter(newBound, newStrict)
+	writeAgentJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
 type updateConfigRequest struct {
 	ServerURL               string   `json:"server_url"`
 	Token                   string   `json:"token"`
@@ -838,8 +1032,14 @@ func (a *Agent) handleUpdateConfig(w http.ResponseWriter, r *http.Request) {
 	a.cfg.ServerURL = strings.TrimRight(strings.TrimSpace(req.ServerURL), "/")
 	if req.ClearToken {
 		a.cfg.Token = ""
+		a.cfg.CarpoolName = ""
+		a.cfg.MemberName = ""
 		a.cfg.RemoteBoundAccounts = []string{}
 		a.cfg.RemoteConfigSyncedAt = ""
+		a.remoteConnected = false
+		a.remoteCarpoolName = ""
+		a.remoteMemberName = ""
+		a.remoteBoundConfigured = false
 	} else if strings.TrimSpace(req.Token) != "" {
 		a.cfg.Token = strings.TrimSpace(req.Token)
 	}

@@ -8,27 +8,77 @@
   <link rel="stylesheet" href="/static/css/style.css" />
 </head>
 <body>
-  <!-- 登录视图 -->
+  <!-- 首屏：输入拼车码上车 -->
   <main id="login-view" class="login-shell hidden">
     <section class="card login-card">
       <div class="login-header">
         <div class="brand-mark">AQ</div>
         <div>
           <div class="brand-title">AGY 拼车额度监控</div>
-          <div class="brand-sub">Ultra 20x 四人透明记账 · 每人 5x 公平分摊</div>
+          <div class="brand-sub">Ultra 20x 四人透明记账 · 输入拼车码一键上车</div>
         </div>
       </div>
-      <p class="login-desc">请输入管理员分配给你的专属一行 Token 登录看板。采集器上报与网页登录共用同一条 Token。</p>
-      <form id="login-form">
+
+      <!-- 第一步：输入拼车码验证 -->
+      <form id="peek-form">
         <div class="field">
-          <label for="login-token">专属 Token</label>
-          <input id="login-token" class="input" type="password" placeholder="agy_adm_... 或 agy_mem_..." autocomplete="current-password" required />
+          <label for="carpool-code-input">拼车码</label>
+          <input id="carpool-code-input" class="input input-code" type="text" placeholder="AGY-XXXX-XXXX-XXXX" autocomplete="off" spellcheck="false" required />
+          <div class="hint">自动去除空格并转大写，输入同车拼车码即可查看座位并上车。</div>
         </div>
-        <button id="login-submit" class="btn btn-primary" type="submit" style="width:100%;padding:10px 14px;">登录看板</button>
+        <button id="peek-submit" class="btn btn-primary btn-block" type="submit">验证拼车码</button>
         <div id="login-error" class="error-text hidden"></div>
       </form>
+
+      <!-- 第二步：验证成功后的座位确认与上车/进入 -->
+      <div id="peek-result" class="peek-panel hidden">
+        <div class="peek-head">
+          <div>
+            <div class="peek-name" id="peek-carpool-name">默认拼车车队</div>
+            <div class="card-subtitle" id="peek-seat-summary">已占 0 / 4 座</div>
+          </div>
+          <span id="peek-lock-badge" class="badge badge-ok">可上车</span>
+        </div>
+
+        <div id="peek-seats-list" class="seat-pills"></div>
+
+        <!-- 情况 A：仍有空位且未锁车，可输入昵称首次上车占座 -->
+        <form id="join-form" class="peek-join-box">
+          <div class="field" style="margin-bottom:10px">
+            <label for="join-nickname">首次上车 · 输入我的昵称（占 1 个座位）</label>
+            <input id="join-nickname" class="input" type="text" maxlength="32" placeholder="如：老王 / Alice" autocomplete="off" required />
+          </div>
+          <button id="join-submit" class="btn btn-primary btn-block" type="submit">加入车队并进入</button>
+        </form>
+
+        <!-- 满员或已锁车说明 -->
+        <div id="peek-locked-note" class="banner banner-warn hidden" style="margin:10px 0 0;">
+          <span>当前车队已满员或已锁车，暂不接受新占座；已上车队友请点击下方只读进入看板。</span>
+        </div>
+
+        <!-- 情况 B：已上车队友换设备/手机只读进入看板 -->
+        <div class="peek-secondary-actions">
+          <button id="btn-enter-readonly" class="btn btn-block" type="button">以队友身份进入看板（只读，不占新座）</button>
+          <button id="btn-reset-peek" class="btn btn-sm" type="button">更换拼车码</button>
+        </div>
+        <div id="join-error" class="error-text hidden"></div>
+      </div>
+
+      <!-- 底部折叠：站长入口 -->
+      <details id="owner-details" class="owner-fold">
+        <summary class="owner-fold-summary">站长入口（创建新车 / 管理全部车队）</summary>
+        <form id="owner-login-form" class="owner-fold-body">
+          <div class="field" style="margin-bottom:10px">
+            <label for="owner-key-input">站长口令（AGY_QUOTA_OWNER_KEY）</label>
+            <input id="owner-key-input" class="input" type="password" placeholder="agy_own_..." autocomplete="current-password" required />
+          </div>
+          <button id="owner-login-submit" class="btn btn-block" type="submit">站长登录</button>
+          <div id="owner-login-error" class="error-text hidden"></div>
+        </form>
+      </details>
+
       <div class="hint" style="margin-top:16px;padding-top:12px;border-top:1px solid var(--border)">
-        隐私承诺：本工具仅统计本机脱敏后的 Token 数量与模型名称，绝不读取或上传任何对话正文、思维链、代码路径或项目名称。
+        隐私与安全：仅统计脱敏后的 Token 计数与模型名称，绝不读取对话正文、代码路径或非拼车账号；所有凭据仅以 SHA-256 哈希保存。
       </div>
     </section>
   </main>
@@ -40,13 +90,17 @@
         <div class="brand">
           <div class="brand-mark">AQ</div>
           <div>
-            <div class="brand-title">AGY 拼车额度监控</div>
+            <div class="brand-title-row">
+              <span class="brand-title" id="topbar-carpool-name">AGY 拼车额度监控</span>
+              <span class="badge badge-gemini" id="topbar-role-badge">成员</span>
+            </div>
             <div class="brand-sub" id="topbar-user-info">Ultra 20x · 4 人拼车透明账本</div>
           </div>
         </div>
         <div class="topbar-actions">
-          <button id="btn-open-calibrate" class="btn btn-warn" type="button">刚刚撞限流了（校准 20x 池子）</button>
-          <button id="btn-open-admin" class="btn hidden" type="button">管理设置</button>
+          <select id="owner-carpool-switcher" class="select select-compact hidden" aria-label="切换车队"></select>
+          <button id="btn-open-calibrate" class="btn btn-warn" type="button">刚刚撞限流了（校准）</button>
+          <button id="btn-open-admin" class="btn hidden" type="button">车队管理</button>
           <button id="btn-refresh" class="btn" type="button">刷新</button>
           <button id="btn-logout" class="btn" type="button">退出</button>
         </div>
@@ -54,6 +108,55 @@
     </header>
 
     <main class="container">
+      <!-- 新成员首次网页上车后的一次性设备 Token 提示卡 -->
+      <section id="welcome-token-banner" class="card welcome-token-card hidden">
+        <div class="welcome-token-head">
+          <div>
+            <strong id="welcome-token-title">上车成功！已为你分配 1 个座位</strong>
+            <div class="card-subtitle">复制下方设备 Token 粘贴到本机采集器，或直接在本机采集器「高级」入口粘贴即可同步上报（仅展示一次）。</div>
+          </div>
+          <div style="display:flex;gap:8px;flex-wrap:wrap">
+            <button id="btn-copy-welcome-token" class="btn btn-sm btn-primary" type="button">复制设备 Token</button>
+            <button id="btn-dismiss-welcome-token" class="btn btn-sm" type="button">我已保存</button>
+          </div>
+        </div>
+        <div id="welcome-token-value" class="token-reveal-box"></div>
+      </section>
+
+      <!-- 未绑定拼车 Google 邮箱时的醒目黄色/橙色引导横幅卡片（不可忽略） -->
+      <section id="unbound-account-hero" class="unbound-hero hidden" aria-live="polite">
+        <div class="unbound-hero-top">
+          <span class="badge badge-warn">必做引导 · 尚未绑定拼车账号</span>
+          <h2 class="unbound-hero-title">尚未绑定拼车 Google 邮箱</h2>
+          <p class="unbound-hero-desc">
+            请绑定 4 人共用的 Google One Ultra 账号邮箱，所有队友的客户端将自动仅统计该账号用量并跳过个人账号，彻底杜绝私人号误算。
+          </p>
+        </div>
+
+        <!-- 车主 / 站长视角：直接内嵌一步绑定表单 -->
+        <form id="inline-bind-form" class="unbound-hero-form hidden">
+          <div class="unbound-input-group">
+            <input id="inline-bind-email" class="input" type="text" placeholder="输入拼车 Google 邮箱，例如：ultra-team@gmail.com（多个用逗号分隔）" required />
+            <button id="inline-bind-submit" class="btn btn-primary" type="submit">立即绑定</button>
+          </div>
+          <label class="checkbox-row" style="margin-top:8px">
+            <input id="inline-bind-strict" type="checkbox" checked />
+            <span>开启严格模式（推荐：跳过未识别到归属账号的历史旧记录，仅统计明确命中该邮箱的调用）</span>
+          </label>
+        </form>
+
+        <!-- 普通乘客 / 只读队友视角 -->
+        <div id="unbound-member-notice" class="unbound-member-notice hidden">
+          车主尚未绑定拼车 Google 邮箱，请提醒车主绑定后再正式记账。
+        </div>
+      </section>
+
+      <!-- 已绑定拼车 Google 邮箱后的顶部绿色状态徽章条 -->
+      <div id="account-filter-bar" class="account-filter-bar bound-ok hidden">
+        <div class="account-filter-left" id="account-filter-summary"></div>
+        <button id="btn-open-account-setting" class="btn btn-sm hidden" type="button">调整绑定</button>
+      </div>
+
       <!-- 时间窗口与池子筛选 -->
       <div class="filter-bar">
         <div class="segmented" id="window-filter" role="tablist" aria-label="时间窗口">
@@ -67,12 +170,6 @@
           <button class="seg-btn" data-pool="gemini" type="button">Gemini 池</button>
           <button class="seg-btn" data-pool="claude_gpt" type="button">Claude &amp; GPT 池</button>
         </div>
-      </div>
-
-      <!-- 绑定 Google 账号过滤状态条 -->
-      <div id="account-filter-bar" class="account-filter-bar hidden">
-        <div class="account-filter-left" id="account-filter-summary"></div>
-        <button id="btn-open-account-setting" class="btn btn-sm hidden" type="button">配置绑定账号</button>
       </div>
 
       <!-- 未配置模型提醒 -->
@@ -188,37 +285,94 @@
     </div>
   </div>
 
-  <!-- 管理员设置弹窗 -->
+  <!-- 车主 / 站长管理抽屉弹窗 -->
   <div id="admin-modal" class="modal-backdrop hidden">
     <div class="modal modal-lg">
       <div class="modal-header">
-        <h3 class="modal-title">管理员后台设置</h3>
+        <h3 class="modal-title" id="admin-modal-title">车队与安全管理</h3>
         <button class="btn btn-sm" data-close-modal="admin-modal" type="button">关闭</button>
       </div>
       <div class="modal-body">
         <div class="tabs" id="admin-tabs">
-          <button class="tab-btn active" data-tab="members" type="button">成员与 Token</button>
-          <button class="tab-btn" data-tab="account" type="button">拼车账号绑定</button>
+          <button class="tab-btn active" data-tab="carpool" type="button">车队与拼车码</button>
+          <button class="tab-btn" data-tab="members" type="button">成员与设备 Token</button>
+          <button class="tab-btn" data-tab="account" type="button">拼车邮箱绑定</button>
           <button class="tab-btn" data-tab="pricing" type="button">模型单价表</button>
           <button class="tab-btn" data-tab="pools" type="button">20x 池子容量</button>
         </div>
 
-        <!-- 一次性 Token 展示区 -->
+        <!-- 一次性凭据/拼车码展示区 -->
         <div id="one-time-token-box" class="banner banner-info hidden" style="flex-direction:column;align-items:stretch;">
-          <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;">
-            <strong id="one-time-token-title">新生成的专属 Token（仅展示一次，请立即发给对应成员）</strong>
-            <button id="btn-copy-token" class="btn btn-sm btn-primary" type="button">复制 Token</button>
+          <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
+            <strong id="one-time-token-title">一次性凭据（仅展示一次，请立即保存）</strong>
+            <button id="btn-copy-token" class="btn btn-sm btn-primary" type="button">一键复制</button>
           </div>
           <div id="one-time-token-value" class="token-reveal-box"></div>
         </div>
 
-        <!-- Tab 1: 成员管理 -->
-        <div id="tab-members">
+        <!-- Tab 1: 车队与拼车码（+ 站长建新车/多车切换） -->
+        <div id="tab-carpool">
+          <div class="card" style="box-shadow:none;background:var(--surface-subtle);margin-bottom:14px;">
+            <div class="card-header" style="margin-bottom:10px">
+              <div>
+                <h4 style="margin:0;font-size:15px" id="mgmt-carpool-name">当前车队</h4>
+                <div class="card-subtitle" id="mgmt-carpool-meta">拼车码尾号：AGY-****-XXXX</div>
+              </div>
+              <span id="mgmt-carpool-lock-badge" class="badge badge-ok">未锁车</span>
+            </div>
+            <div style="display:flex;gap:8px;flex-wrap:wrap;">
+              <button id="btn-toggle-lock" class="btn" type="button">手动锁车</button>
+              <button id="btn-rotate-code" class="btn btn-warn" type="button">重设拼车码（旧码立即失效）</button>
+            </div>
+          </div>
+
+          <!-- 仅站长可见：创建新车队 + 全部车队列表 -->
+          <div id="owner-carpools-section" class="hidden">
+            <form id="create-carpool-form" class="card" style="box-shadow:none;background:var(--surface-subtle);margin-bottom:14px;">
+              <div class="card-header" style="margin-bottom:10px">
+                <h4 style="margin:0;font-size:15px">站长专属 · 创建新车队</h4>
+                <span class="badge badge-gemini">多车完全隔离</span>
+              </div>
+              <div class="form-grid-2">
+                <div class="field" style="margin-bottom:0">
+                  <label for="new-carpool-name">新车队名称</label>
+                  <input id="new-carpool-name" class="input" type="text" maxlength="40" placeholder="如：二号车队 / 工作室车队" required />
+                </div>
+                <div class="field" style="margin-bottom:0">
+                  <label for="new-carpool-seats">最大座位数（默认 4 人）</label>
+                  <div class="input-row">
+                    <input id="new-carpool-seats" class="input" type="number" min="1" max="20" value="4" required />
+                    <button class="btn btn-primary" type="submit">创建并生成拼车码</button>
+                  </div>
+                </div>
+              </div>
+            </form>
+
+            <div class="table-wrap">
+              <table>
+                <thead>
+                  <tr>
+                    <th>车队名称</th>
+                    <th>拼车码尾号</th>
+                    <th>座位</th>
+                    <th>邮箱绑定</th>
+                    <th>状态</th>
+                    <th class="text-right">操作</th>
+                  </tr>
+                </thead>
+                <tbody id="owner-carpools-tbody"></tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+
+        <!-- Tab 2: 成员与设备 Token 管理 -->
+        <div id="tab-members" class="hidden">
           <form id="add-member-form" class="card" style="box-shadow:none;background:var(--surface-subtle);margin-bottom:14px;">
             <div class="form-grid-3">
               <div class="field" style="margin-bottom:0">
-                <label for="new-member-name">新成员昵称</label>
-                <input id="new-member-name" class="input" type="text" placeholder="如：老王 / Alice" required />
+                <label for="new-member-name">新增成员昵称</label>
+                <input id="new-member-name" class="input" type="text" maxlength="32" placeholder="如：老王 / Alice" required />
               </div>
               <div class="field" style="margin-bottom:0">
                 <label for="new-member-weight">分摊权重（默认 1.0）</label>
@@ -228,8 +382,8 @@
                 <label for="new-member-role">角色</label>
                 <div class="input-row">
                   <select id="new-member-role" class="select">
-                    <option value="member">普通成员</option>
-                    <option value="admin">管理员</option>
+                    <option value="member">乘客</option>
+                    <option value="captain">车主</option>
                   </select>
                   <button class="btn btn-primary" type="submit">新增</button>
                 </div>
@@ -243,7 +397,7 @@
                   <th>成员</th>
                   <th>角色</th>
                   <th>权重</th>
-                  <th>Token 前缀</th>
+                  <th>设备 Token 前缀</th>
                   <th>状态</th>
                   <th class="text-right">操作</th>
                 </tr>
@@ -253,12 +407,12 @@
           </div>
         </div>
 
-        <!-- Tab 2: 拼车 Google 账号绑定 -->
+        <!-- Tab 3: 拼车 Google 邮箱绑定 -->
         <div id="tab-account" class="hidden">
           <form id="account-settings-form" class="card" style="box-shadow:none;background:var(--surface-subtle);">
             <div class="card-header" style="margin-bottom:10px">
               <div>
-                <h4 style="margin:0;font-size:15px">拼车 Google 账号绑定</h4>
+                <h4 style="margin:0;font-size:15px">拼车 Google 邮箱绑定</h4>
                 <div class="card-subtitle">仅统计指定拼车 Google 账号的调用，队友本机其他个人账号会自动跳过不上报</div>
               </div>
               <span id="setting-account-badge" class="badge badge-neutral">未配置</span>
@@ -283,9 +437,9 @@
           </form>
         </div>
 
-        <!-- Tab 3: 模型单价 -->
+        <!-- Tab 4: 模型单价 -->
         <div id="tab-pricing" class="hidden">
-          <p class="card-subtitle" style="margin:0 0 12px">单位：USD / 1M tokens（优先精确匹配，其次最长前缀匹配）。修改后历史统计立即按新价格重算。</p>
+          <p class="card-subtitle" style="margin:0 0 12px">单位：USD / 1M tokens（优先精确匹配，其次最长前缀匹配）。修改后仅影响当前车队，历史统计立即按新价格重算。</p>
           <form id="upsert-pricing-form" class="card" style="box-shadow:none;background:var(--surface-subtle);margin-bottom:14px;">
             <div class="form-grid-3">
               <div class="field">
@@ -339,9 +493,9 @@
           </div>
         </div>
 
-        <!-- Tab 3: 池子容量设置 -->
+        <!-- Tab 5: 池子容量设置 -->
         <div id="tab-pools" class="hidden">
-          <p class="card-subtitle" style="margin:0 0 12px">可在此直接手动设定两个 20x 配额池的 5 小时短窗与 7 天周容量基准（等值美元），成员的 5x 个人上限将按分摊权重自动折算。</p>
+          <p class="card-subtitle" style="margin:0 0 12px">可在此手动设定当前车队两个 20x 配额池的 5 小时短窗与 7 天周容量基准（等值美元），成员的 5x 个人上限按权重自动折算。</p>
           <div class="form-grid-2">
             <form id="pool-form-gemini" class="card" style="box-shadow:none;background:var(--surface-subtle);">
               <h4 style="margin:0 0 12px">Gemini 池（20x 总容量）</h4>

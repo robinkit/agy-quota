@@ -19,14 +19,13 @@ import (
 	"github.com/agy-quota/agy-quota/internal/storage"
 )
 
-func TestAgentScanSyncAndPauseIsolation(t *testing.T) {
-	// 启动测试服务端
+func TestAgentOneClickCarpoolJoinScanSyncAndPauseIsolation(t *testing.T) {
 	srvStore, err := storage.OpenServerStore(filepath.Join(t.TempDir(), "srv.db"))
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer srvStore.Close()
-	adminToken, err := srvStore.EnsureBootstrap("")
+	boot, err := srvStore.EnsureBootstrap("")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -46,39 +45,60 @@ func TestAgentScanSyncAndPauseIsolation(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// 启动采集器
 	agentStore, err := storage.OpenAgentStore(filepath.Join(t.TempDir(), "local.db"))
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer agentStore.Close()
 
+	cfgPath := filepath.Join(t.TempDir(), "config.json")
 	cfg := config.DefaultAgentConfig()
-	cfg.ServerURL = ts.URL
-	cfg.Token = adminToken
 
 	ag := New(cfg, agentStore, Options{
-		ConfigPath: filepath.Join(t.TempDir(), "config.json"),
+		ConfigPath: cfgPath,
 		DefaultRoots: []scanner.SourceRoot{
 			{Kind: "agy_desktop", Label: "测试桌面端", Path: brainRoot},
 		},
 	})
 
-	sum, err := ag.ScanOnce()
-	if err != nil || sum.UsageAdded != 1 {
-		t.Fatalf("ScanOnce want 1 usage added, got %+v err=%v", sum, err)
-	}
-	if err := ag.SyncOnce(); err != nil {
-		t.Fatalf("SyncOnce failed: %v", err)
+	// 1. 通过本地 HTTP 接口 POST /api/local/join 一键拼车码上车
+	joinBody, _ := json.Marshal(map[string]any{
+		"server_url":   ts.URL,
+		"carpool_code": boot.DefaultCarpoolCode,
+		"name":         "老王",
+	})
+	rec := httptest.NewRecorder()
+	ag.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/local/join", bytes.NewReader(joinBody)))
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("POST /api/local/join want 201, got %d body=%s", rec.Code, rec.Body.String())
 	}
 
-	// 校验服务端已收到 1 条记录。
-	ev1, err := srvStore.QueryUsageEventsSince(time.Now().UTC().Add(-1*time.Hour), time.Now().UTC().Add(1*time.Hour))
+	// 2. 验证本地 config.json 存有 agy_dev_ 设备 Token，且绝不存拼车码明文！
+	cfgRaw, err := os.ReadFile(cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(cfgRaw), "agy_dev_") {
+		t.Fatalf("expected agy_dev_ token persisted in config.json, got: %s", string(cfgRaw))
+	}
+	if strings.Contains(string(cfgRaw), boot.DefaultCarpoolCode) {
+		t.Fatalf("carpool code MUST NEVER be persisted in plaintext in local config.json!")
+	}
+
+	// 3. 验证服务端已自动收到首次扫描并同步的 1 条记录
+	ev1, err := srvStore.QueryUsageEventsSince(boot.DefaultCarpool.ID, time.Now().UTC().Add(-1*time.Hour), time.Now().UTC().Add(1*time.Hour))
 	if err != nil || len(ev1) != 1 {
-		t.Fatalf("server want 1 usage event, got %d err=%v", len(ev1), err)
+		t.Fatalf("server want 1 usage event after join+sync, got %d err=%v", len(ev1), err)
 	}
 
-	// 切换至暂停上报（个人号模式），追加新记录并扫描。
+	// 4. 重复用同名上车应透传 409 Conflict
+	recDup := httptest.NewRecorder()
+	ag.ServeHTTP(recDup, httptest.NewRequest(http.MethodPost, "/api/local/join", bytes.NewReader(joinBody)))
+	if recDup.Code != http.StatusConflict {
+		t.Fatalf("duplicate join via agent want 409, got %d", recDup.Code)
+	}
+
+	// 5. 切换至暂停上报（个人号模式），追加新记录并扫描 -> 恢复上报后该记录绝不上传
 	ag.mu.Lock()
 	ag.cfg.Paused = true
 	ag.mu.Unlock()
@@ -96,14 +116,13 @@ func TestAgentScanSyncAndPauseIsolation(t *testing.T) {
 		t.Fatalf("paused ScanOnce want 1 local record, got %+v err=%v", sum2, err)
 	}
 
-	// 恢复上报后同步，暂停期间记录仍不应上传到拼车服务端！
 	ag.mu.Lock()
 	ag.cfg.Paused = false
 	ag.mu.Unlock()
 	if err := ag.SyncOnce(); err != nil {
 		t.Fatalf("resumed SyncOnce failed: %v", err)
 	}
-	ev2, err := srvStore.QueryUsageEventsSince(time.Now().UTC().Add(-1*time.Hour), time.Now().UTC().Add(1*time.Hour))
+	ev2, err := srvStore.QueryUsageEventsSince(boot.DefaultCarpool.ID, time.Now().UTC().Add(-1*time.Hour), time.Now().UTC().Add(1*time.Hour))
 	if err != nil || len(ev2) != 1 {
 		t.Fatalf("paused personal-account record leaked to team server! want 1, got %d", len(ev2))
 	}
@@ -112,16 +131,16 @@ func TestAgentScanSyncAndPauseIsolation(t *testing.T) {
 func TestAgentAccountFilterSyncPrivacyAndReevaluation(t *testing.T) {
 	loc := time.FixedZone("CST", 8*3600)
 
-	// 1. 启动真实服务端 + 请求体抓包代理，严防任何非目标私人邮箱泄露到服务端！
 	srvStore, err := storage.OpenServerStore(filepath.Join(t.TempDir(), "srv.db"))
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer srvStore.Close()
-	adminToken, err := srvStore.EnsureBootstrap("")
+	boot, err := srvStore.EnsureBootstrap("")
 	if err != nil {
 		t.Fatal(err)
 	}
+	cpID := boot.DefaultCarpool.ID
 	srvHandler := server.New(srvStore)
 
 	var wireMu sync.Mutex
@@ -138,7 +157,7 @@ func TestAgentAccountFilterSyncPrivacyAndReevaluation(t *testing.T) {
 	}))
 	defer proxy.Close()
 
-	// 2. 构造含多账号切换 + 孤儿记录的本地 Orca 会话目录
+	// 构造含多账号切换 + 孤儿记录的本地 Orca 会话目录
 	baseDir := t.TempDir()
 	orcaRoot := filepath.Join(baseDir, "agy-sessions")
 	sessDir := filepath.Join(orcaRoot, "sess-mixed")
@@ -179,7 +198,6 @@ func TestAgentAccountFilterSyncPrivacyAndReevaluation(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// 桌面端当前登录为非目标私人号（测试即使当前在用个人号，也绝不泄露个人邮箱到服务端）
 	appStorage := filepath.Join(baseDir, "app_storage.json")
 	if err := os.WriteFile(appStorage, []byte(`{"agy.onboarding.lastLoginUsername":"secret_personal@gmail.com"}`), 0o644); err != nil {
 		t.Fatal(err)
@@ -193,10 +211,12 @@ func TestAgentAccountFilterSyncPrivacyAndReevaluation(t *testing.T) {
 	}
 	defer agentStore.Close()
 
-	cfg := config.DefaultAgentConfig()
-	cfg.ServerURL = proxy.URL
-	cfg.Token = adminToken
+	// 先在服务端绑定车队拼车邮箱（严格模式）
+	if _, err := srvStore.SaveCarpoolAccountFilter(cpID, "team_ultra@example.com", true); err != nil {
+		t.Fatal(err)
+	}
 
+	cfg := config.DefaultAgentConfig()
 	ag := New(cfg, agentStore, Options{
 		ConfigPath:     filepath.Join(t.TempDir(), "config.json"),
 		AppStoragePath: appStorage,
@@ -206,23 +226,12 @@ func TestAgentAccountFilterSyncPrivacyAndReevaluation(t *testing.T) {
 		},
 	})
 
-	// 3. 模拟“先本地扫描入库（尚未拉取绑定配置）-> 服务端随后配置绑定账号 -> 客户端触发 SyncOnce”
-	sum, err := ag.ScanOnce()
-	if err != nil || sum.UsageAdded != 3 {
-		t.Fatalf("ScanOnce want 3 usage records, got %+v err=%v", sum, err)
+	// 通过拼车码一键上车 -> 自动拉取车队绑定邮箱规则 -> 仅上传 step 3（team_ultra）！
+	if _, _, err := ag.JoinCarpool(proxy.URL, boot.DefaultCarpoolCode, "测试队友"); err != nil {
+		t.Fatalf("JoinCarpool failed: %v", err)
 	}
 
-	// 服务端配置仅统计 team_ultra@example.com（严格模式）
-	if _, err := srvStore.SaveAccountFilterSettings("team_ultra@example.com", true); err != nil {
-		t.Fatal(err)
-	}
-
-	// 客户端执行 SyncOnce：应先拉取最新规则重评本地待同步队列，仅上传 step 3（team_ultra）！
-	if err := ag.SyncOnce(); err != nil {
-		t.Fatalf("SyncOnce failed: %v", err)
-	}
-
-	evStrict, err := srvStore.QueryUsageEventsSince(nowLocal.UTC().Add(-24*time.Hour), nowLocal.UTC().Add(1*time.Hour))
+	evStrict, err := srvStore.QueryUsageEventsSince(cpID, nowLocal.UTC().Add(-24*time.Hour), nowLocal.UTC().Add(1*time.Hour))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -230,7 +239,7 @@ func TestAgentAccountFilterSyncPrivacyAndReevaluation(t *testing.T) {
 		t.Fatalf("strict mode should upload ONLY step 3 (team_ultra), got %+v", evStrict)
 	}
 
-	// 严格隐私校验：所有上传给服务端的 HTTP 请求体中绝不允许出现私人邮箱或 account_email 字段！
+	// 严格隐私校验：上报请求体绝不含非目标私人邮箱或 account_email 字段
 	wireMu.Lock()
 	allWire := strings.Join(capturedIngestBodies, "\n")
 	wireMu.Unlock()
@@ -240,16 +249,17 @@ func TestAgentAccountFilterSyncPrivacyAndReevaluation(t *testing.T) {
 		}
 	}
 
-	// 验证服务端成员状态记录为 mismatched（因为当前桌面端处于 secret_personal）且 filtered_count == 2
-	members, _ := srvStore.ListMembers()
-	if members[0].AccountMatchStatus != "mismatched" || members[0].AccountMasked != "" || members[0].FilteredCount != 2 {
+	members, _ := srvStore.ListMembersByCarpool(cpID)
+	if members[0].AccountMatchStatus != "mismatched" || members[0].DetectedAccountMask != "" || members[0].FilteredCount != 2 {
 		t.Fatalf("unexpected member account status: %+v", members[0])
 	}
 
-	// 4. 验证本地状态接口 account_scope=bound vs account_scope=all
-	reqBound := httptest.NewRequest(http.MethodGet, "/api/local/status?window=7d&account_scope=bound", nil)
+	// 验证本地状态接口 account_scope=bound vs all 及 CSP 头
 	recBound := httptest.NewRecorder()
-	ag.ServeHTTP(recBound, reqBound)
+	ag.ServeHTTP(recBound, httptest.NewRequest(http.MethodGet, "/api/local/status?window=7d&account_scope=bound", nil))
+	if recBound.Header().Get("Content-Security-Policy") != agentStrictCSPHeader {
+		t.Fatalf("expected strict CSP header on agent UI")
+	}
 	var stBound struct {
 		LocalSummary struct {
 			EventCount int `json:"event_count"`
@@ -266,9 +276,8 @@ func TestAgentAccountFilterSyncPrivacyAndReevaluation(t *testing.T) {
 		t.Fatalf("unexpected bound status response: %+v", stBound)
 	}
 
-	reqAll := httptest.NewRequest(http.MethodGet, "/api/local/status?window=7d&account_scope=all", nil)
 	recAll := httptest.NewRecorder()
-	ag.ServeHTTP(recAll, reqAll)
+	ag.ServeHTTP(recAll, httptest.NewRequest(http.MethodGet, "/api/local/status?window=7d&account_scope=all", nil))
 	var stAll struct {
 		LocalSummary struct {
 			EventCount int `json:"event_count"`
@@ -279,14 +288,14 @@ func TestAgentAccountFilterSyncPrivacyAndReevaluation(t *testing.T) {
 		t.Fatalf("account_scope=all want 3 events, got %d", stAll.LocalSummary.EventCount)
 	}
 
-	// 5. 服务端切换为宽松模式（strict=false），再次 SyncOnce：孤儿 step 1 应被放行上传，但 secret_personal step 2 仍被严格拦截！
-	if _, err := srvStore.SaveAccountFilterSettings("team_ultra@example.com", false); err != nil {
+	// 车队切换为宽松模式（strict=false），再次 SyncOnce：孤儿 step 1 放行，但 secret_personal step 2 仍被拦截！
+	if _, err := srvStore.SaveCarpoolAccountFilter(cpID, "team_ultra@example.com", false); err != nil {
 		t.Fatal(err)
 	}
 	if err := ag.SyncOnce(); err != nil {
 		t.Fatalf("loose SyncOnce failed: %v", err)
 	}
-	evLoose, _ := srvStore.QueryUsageEventsSince(nowLocal.UTC().Add(-24*time.Hour), nowLocal.UTC().Add(1*time.Hour))
+	evLoose, _ := srvStore.QueryUsageEventsSince(cpID, nowLocal.UTC().Add(-24*time.Hour), nowLocal.UTC().Add(1*time.Hour))
 	if len(evLoose) != 2 {
 		t.Fatalf("loose mode want 2 uploaded events (step 1 orphan + step 3 team), got %d: %+v", len(evLoose), evLoose)
 	}
