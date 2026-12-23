@@ -7,7 +7,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { expandHome } from './scanner.mjs';
+import { expandHome, yieldEventLoop } from './scanner.mjs';
 
 const RE_FILENAME_DATE = /(20\d{2})(\d{2})(\d{2})/;
 const RE_GLOG_PREFIX = /^[IWEF](\d{2})(\d{2})\s+(\d{2}):(\d{2}):(\d{2})(?:\.(\d+))?\s+/;
@@ -145,6 +145,32 @@ export function readDesktopAppStorageEmail(filePath) {
   return looksLikeEmail(email) ? email : '';
 }
 
+/**
+ * 异步只读解析 Antigravity 桌面端 app_storage.json 中的明文字段 agy.onboarding.lastLoginUsername。
+ * @param {string} filePath
+ * @returns {Promise<string>}
+ */
+export async function readDesktopAppStorageEmailAsync(filePath) {
+  if (!filePath) return '';
+  let raw;
+  try {
+    raw = await fs.promises.readFile(filePath, 'utf8');
+  } catch {
+    return '';
+  }
+  let obj;
+  try {
+    obj = JSON.parse(raw);
+  } catch {
+    return '';
+  }
+  if (!obj || typeof obj !== 'object') return '';
+  const val = obj['agy.onboarding.lastLoginUsername'];
+  if (typeof val !== 'string') return '';
+  const email = normalizeEmail(val);
+  return looksLikeEmail(email) ? email : '';
+}
+
 function isTargetAuthLogName(name) {
   const lower = String(name ?? '').toLowerCase();
   if (!lower.endsWith('.log')) return false;
@@ -236,6 +262,36 @@ export function parseAuthLogFile(filePath, modTimeMs, opts = {}) {
 
   for (const line of lines) {
     // 快速关键词预过滤，跳过绝大部分无关日志行
+    if (!line.includes('applyAuthResult:') && !line.includes('authenticated successfully as ')) {
+      continue;
+    }
+    const win = parseAuthLogLine(line, baseYear, modTimeMs, opts);
+    if (win) {
+      windows.push(win);
+    }
+  }
+  return sortAndCompactWindows(windows);
+}
+
+/**
+ * 异步只读扫描单个 glog 日志文件，提取按时间排序去重的账号认证时间线。
+ * @param {string} filePath
+ * @param {number} [modTimeMs]
+ * @param {{ useUTC?: boolean }} [opts]
+ */
+export async function parseAuthLogFileAsync(filePath, modTimeMs, opts = {}) {
+  let content;
+  try {
+    content = await fs.promises.readFile(filePath, 'utf8');
+  } catch {
+    return [];
+  }
+  const baseYear = inferYearFromFilenameOrModTime(path.basename(filePath), modTimeMs, opts.useUTC);
+  const windows = [];
+  const lines = content.split(/\r?\n/);
+
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
     if (!line.includes('applyAuthResult:') && !line.includes('authenticated successfully as ')) {
       continue;
     }
@@ -436,6 +492,104 @@ export class AccountResolver {
     this.currentAccountInfo = this._computeCurrentAccount(latestLogWin, latestLogSource);
   }
 
+  /**
+   * 异步非阻塞刷新本机 AGY / Orca 明文认证时间线，按批次让出事件循环。
+   */
+  async refreshAsync(defaultRoots = [], extraDirs = []) {
+    await this._refreshDesktopStorageAsync();
+
+    const rootTimelines = new Map();
+    const cliList = [];
+    const globalList = [];
+    let latestLogWin = null;
+    let latestLogSource = '';
+
+    for (const root of defaultRoots) {
+      if (root.kind === 'orca_sessions') {
+        let entries;
+        try {
+          entries = await fs.promises.readdir(root.path, { withFileTypes: true });
+        } catch {
+          continue;
+        }
+        for (const e of entries) {
+          if (!e.isDirectory()) continue;
+          const sessDir = path.normalize(path.join(root.path, e.name));
+          const wins = await this._scanAuthLogsInRootAsync(sessDir);
+          if (wins.length > 0) {
+            rootTimelines.set(sessDir, wins);
+            globalList.push(...wins);
+            const last = wins[wins.length - 1];
+            if (!latestLogWin || last.atMs > latestLogWin.atMs) {
+              latestLogWin = last;
+              latestLogSource = 'orca_log';
+            }
+          }
+          await yieldEventLoop();
+        }
+      } else if (root.kind === 'agy_cli') {
+        let cliRoot = root.path;
+        if (path.basename(cliRoot).toLowerCase() === 'brain') {
+          cliRoot = path.dirname(cliRoot);
+        }
+        cliRoot = path.normalize(cliRoot);
+        const wins = await this._scanAuthLogsInRootAsync(cliRoot);
+        if (wins.length > 0) {
+          rootTimelines.set(cliRoot, wins);
+          cliList.push(...wins);
+          globalList.push(...wins);
+          const last = wins[wins.length - 1];
+          if (!latestLogWin || last.atMs > latestLogWin.atMs) {
+            latestLogWin = last;
+            latestLogSource = 'cli_log';
+          }
+        }
+      }
+    }
+
+    for (const rawDir of extraDirs || []) {
+      const expanded = expandHome(rawDir);
+      if (!expanded) continue;
+      const cleanDir = path.normalize(expanded);
+      const wins = await this._scanAuthLogsInRootAsync(cleanDir);
+      if (wins.length > 0) {
+        rootTimelines.set(cleanDir, wins);
+        globalList.push(...wins);
+        const last = wins[wins.length - 1];
+        if (!latestLogWin || last.atMs > latestLogWin.atMs) {
+          latestLogWin = last;
+          latestLogSource = 'extra_log';
+        }
+      }
+      let entries;
+      try {
+        entries = await fs.promises.readdir(cleanDir, { withFileTypes: true });
+      } catch {
+        continue;
+      }
+      for (const e of entries) {
+        if (!e.isDirectory()) continue;
+        const sub = path.normalize(path.join(cleanDir, e.name));
+        const subWins = await this._scanAuthLogsInRootAsync(sub);
+        if (subWins.length > 0) {
+          rootTimelines.set(sub, subWins);
+          globalList.push(...subWins);
+          const last = subWins[subWins.length - 1];
+          if (!latestLogWin || last.atMs > latestLogWin.atMs) {
+            latestLogWin = last;
+            latestLogSource = 'extra_log';
+          }
+        }
+        await yieldEventLoop();
+      }
+    }
+
+    this.rootTimelines = rootTimelines;
+    this.cliTimeline = sortAndCompactWindows(cliList);
+    this.globalTimeline = sortAndCompactWindows(globalList);
+    this.currentAccountInfo = this._computeCurrentAccount(latestLogWin, latestLogSource);
+  }
+
   currentAccount() {
     return { ...this.currentAccountInfo };
   }
@@ -561,6 +715,79 @@ export class AccountResolver {
       return cached.windows;
     }
     const windows = parseAuthLogFile(filePath, st.mtimeMs, { useUTC: this.useUTC });
+    this.fileCache.set(filePath, {
+      size: st.size,
+      mtimeMs: st.mtimeMs,
+      windows,
+    });
+    return windows;
+  }
+
+  async _refreshDesktopStorageAsync() {
+    if (!this.appStoragePath) return;
+    let st;
+    try {
+      st = await fs.promises.stat(this.appStoragePath);
+    } catch {
+      return;
+    }
+    if (st.mtimeMs === this.desktopModTimeMs && st.size === this.desktopFileSize) {
+      return;
+    }
+    const email = await readDesktopAppStorageEmailAsync(this.appStoragePath);
+    this.desktopModTimeMs = st.mtimeMs;
+    this.desktopFileSize = st.size;
+    if (email) {
+      const changed = this.desktopEmail !== email;
+      this.desktopEmail = email;
+      if (changed) {
+        this.desktopHistory = sortAndCompactWindows([
+          ...this.desktopHistory,
+          { atMs: st.mtimeMs, email },
+        ]);
+      }
+    }
+  }
+
+  async _scanAuthLogsInRootAsync(rootDir) {
+    const all = [];
+
+    const cliLog = path.join(rootDir, 'cli.log');
+    all.push(...(await this._parseLogFileCachedAsync(cliLog)));
+
+    const logDir = path.join(rootDir, 'log');
+    let entries;
+    try {
+      entries = await fs.promises.readdir(logDir, { withFileTypes: true });
+    } catch {
+      return sortAndCompactWindows(all);
+    }
+    let processed = 0;
+    for (const e of entries) {
+      if (e.isDirectory()) continue;
+      if (!isTargetAuthLogName(e.name)) continue;
+      all.push(...(await this._parseLogFileCachedAsync(path.join(logDir, e.name))));
+      processed += 1;
+      if (processed % 8 === 0) {
+        await yieldEventLoop();
+      }
+    }
+    return sortAndCompactWindows(all);
+  }
+
+  async _parseLogFileCachedAsync(filePath) {
+    let st;
+    try {
+      st = await fs.promises.stat(filePath);
+    } catch {
+      return [];
+    }
+    if (st.isDirectory() || st.size === 0) return [];
+    const cached = this.fileCache.get(filePath);
+    if (cached && cached.size === st.size && cached.mtimeMs === st.mtimeMs) {
+      return cached.windows;
+    }
+    const windows = await parseAuthLogFileAsync(filePath, st.mtimeMs, { useUTC: this.useUTC });
     this.fileCache.set(filePath, {
       size: st.size,
       mtimeMs: st.mtimeMs,

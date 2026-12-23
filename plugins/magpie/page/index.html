@@ -6,6 +6,7 @@
   <title>AGY 拼车额度 · Magpie 插件</title>
   <link rel="icon" type="image/svg+xml" href="./icon.svg" />
   <link rel="stylesheet" href="./style.css" />
+  <script src="_magpie/bridge.js"></script>
 </head>
 <body>
   <header class="topbar">
@@ -97,7 +98,7 @@
 
         <div class="config-footer">
           <div class="config-actions">
-            <button id="btn-save-config" class="btn btn-primary" type="submit">保存并上车</button>
+            <button id="btn-save-config" class="btn btn-primary" type="button">保存并上车</button>
             <button id="btn-rescan" class="btn" type="button">重扫本机</button>
             <button id="btn-disconnect" class="btn btn-ghost-danger hidden" type="button">退出车队</button>
             <span id="form-error" class="form-error hidden" role="alert"></span>
@@ -239,6 +240,6 @@
 
   <div id="toast-container" class="toast-container" aria-live="polite"></div>
 
-  <script type="module" src="./app.js"></script>
+  <script src="./app.js" defer></script>
 </body>
 </html>

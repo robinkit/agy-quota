@@ -752,12 +752,16 @@ export function createWorkerActivation(deps: WorkerDependencies = {}) {
 
     async function runSyncCycle(options?: {
       fetchDashboard?: boolean
+      onlyIfMissingDashboard?: boolean
       forceRejoin?: boolean
     }): Promise<void> {
       if (disposed) return
       if (syncInFlight) {
         await syncInFlight
-        if (options?.fetchDashboard && auth.deviceToken) {
+        const shouldFetchAfter =
+          auth.deviceToken &&
+          (options?.onlyIfMissingDashboard ? !dashboard : Boolean(options?.fetchDashboard || !dashboard))
+        if (shouldFetchAfter) {
           await refreshDashboardInternal(dashboardWindow, dashboardPool)
           await updateStatusBar()
           broadcastState()
@@ -796,7 +800,8 @@ export function createWorkerActivation(deps: WorkerDependencies = {}) {
           connectionStatus = 'connected'
           lastError = ''
 
-          if (options?.fetchDashboard) {
+          // 首次自动上车或尚未缓存看板数据时自动拉取一次全队看板，避免用户手动点击「同步」
+          if (options?.fetchDashboard || !dashboard) {
             await refreshDashboardInternal(dashboardWindow, dashboardPool)
           } else {
             await refresh7dForStatusBarIfNeeded()
@@ -891,13 +896,17 @@ export function createWorkerActivation(deps: WorkerDependencies = {}) {
     // 注册面板 RPC 处理器（立即返回内存快照避免首屏阻塞，必要时后台异步刷新再广播）
     disposables.push(
       orca.panels.handle('quota.getState', async () => {
-        if (hasCompleteCoreSettings(settings) && !dashboard && auth.deviceToken) {
-          void refreshDashboardInternal(dashboardWindow, dashboardPool).then(async () => {
-            await updateStatusBar()
-            broadcastState()
-          })
+        if (hasCompleteCoreSettings(settings) && !dashboard) {
+          if (auth.deviceToken && !syncInFlight) {
+            void refreshDashboardInternal(dashboardWindow, dashboardPool).then(async () => {
+              await updateStatusBar()
+              broadcastState()
+            })
+          } else {
+            void runSyncCycle({ fetchDashboard: true, onlyIfMissingDashboard: true })
+          }
         } else if (!lastScanAt && deps.autoStartBackground !== false) {
-          void runSyncCycle({ fetchDashboard: false })
+          void runSyncCycle({ fetchDashboard: true, onlyIfMissingDashboard: true })
         }
         return buildBroadcastSnapshot(buildSnapshot()) as unknown as JsonValue
       })

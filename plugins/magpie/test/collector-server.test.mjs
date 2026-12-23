@@ -4,6 +4,7 @@ import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
+import vm from 'node:vm';
 import plugin from '../index.mjs';
 import {
   loadAndMergeConfig,
@@ -11,6 +12,7 @@ import {
   normalizeServerUrl,
   saveConfig,
 } from '../src/config.mjs';
+import { resolveAllowedOrigin } from '../src/http-server.mjs';
 import { hashSessionId } from '../src/scanner.mjs';
 
 /**
@@ -448,4 +450,219 @@ test('EADDRINUSE 端口冲突退避重试与热重启无缝接管', async () => 
     blocker.close();
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
+});
+
+test('http-server 精准本机 CORS 白名单、OPTIONS 预检与 /_magpie/bridge.js 兜底', async () => {
+  // 纯函数白名单与公网拒绝校验
+  assert.equal(resolveAllowedOrigin('null'), 'null');
+  assert.equal(resolveAllowedOrigin('http://127.0.0.1:18080'), 'http://127.0.0.1:18080');
+  assert.equal(resolveAllowedOrigin('http://localhost:5173'), 'http://localhost:5173');
+  assert.equal(resolveAllowedOrigin('http://[::1]:3000'), 'http://[::1]:3000');
+  assert.equal(resolveAllowedOrigin('http://wails.localhost'), 'http://wails.localhost');
+  assert.equal(resolveAllowedOrigin('magpie://app'), 'magpie://app');
+  assert.equal(resolveAllowedOrigin('app://magpie'), 'app://magpie');
+  assert.equal(resolveAllowedOrigin('https://evil.com'), '');
+  assert.equal(resolveAllowedOrigin('http://localhost.evil.com'), '');
+  assert.equal(resolveAllowedOrigin('http://192.168.1.10:8080'), '');
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-cors-test-'));
+  try {
+    const inst = await plugin.server(
+      { directory: tmpDir },
+      { port: 0, disableBackground: true, defaultRoots: [] },
+    );
+    try {
+      // 1. 沙盒 iframe (Origin: null) 发起 OPTIONS 预检与 GET /api/status
+      const optNull = await fetch(`${inst.url}/api/config`, {
+        method: 'OPTIONS',
+        headers: {
+          Origin: 'null',
+          'Access-Control-Request-Method': 'POST',
+          'Access-Control-Request-Headers': 'content-type',
+        },
+      });
+      assert.equal(optNull.status, 204);
+      assert.equal(optNull.headers.get('access-control-allow-origin'), 'null');
+      assert.equal(optNull.headers.get('access-control-allow-private-network'), 'true');
+
+      const getLocal = await fetch(`${inst.url}/api/status`, {
+        headers: { Origin: 'http://127.0.0.1:19999' },
+      });
+      assert.equal(getLocal.status, 200);
+      assert.equal(getLocal.headers.get('access-control-allow-origin'), 'http://127.0.0.1:19999');
+
+      // 2. 公网非法 Origin：OPTIONS 返回 403，GET 不得返回 ACAO 头
+      const optEvil = await fetch(`${inst.url}/api/config`, {
+        method: 'OPTIONS',
+        headers: { Origin: 'https://evil.example.com' },
+      });
+      assert.equal(optEvil.status, 403);
+      assert.equal(optEvil.headers.get('access-control-allow-origin'), null);
+
+      const getEvil = await fetch(`${inst.url}/api/status`, {
+        headers: { Origin: 'https://evil.example.com' },
+      });
+      assert.equal(getEvil.status, 200);
+      assert.equal(getEvil.headers.get('access-control-allow-origin'), null);
+
+      // 3. 独立打开时 /_magpie/bridge.js 与静态资源（index.html / style.css / app.js）均返回正确 MIME
+      const bridgeRes = await fetch(`${inst.url}/_magpie/bridge.js`);
+      assert.equal(bridgeRes.status, 200);
+      assert.match(bridgeRes.headers.get('content-type') || '', /javascript/);
+
+      const cssRes = await fetch(`${inst.url}/style.css`);
+      assert.equal(cssRes.status, 200);
+      assert.match(cssRes.headers.get('content-type') || '', /text\/css/);
+      const appRes = await fetch(`${inst.url}/app.js`);
+      assert.equal(appRes.status, 200);
+      assert.match(appRes.headers.get('content-type') || '', /javascript/);
+    } finally {
+      await inst.stop();
+    }
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('12,000 行大日志异步分片扫描期间 /api/status 仍毫秒级响应不阻塞事件循环', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-bigscan-test-'));
+  try {
+    const desktopRoot = path.join(tmpDir, 'brain');
+    const transcriptPath = path.join(desktopRoot, 'conv-huge', '.system_generated', 'logs', 'transcript.jsonl');
+    fs.mkdirSync(path.dirname(transcriptPath), { recursive: true });
+
+    const appStoragePath = path.join(tmpDir, 'app_storage.json');
+    fs.writeFileSync(
+      appStoragePath,
+      JSON.stringify({ 'agy.onboarding.lastLoginUsername': 'alice@gmail.com' }),
+      'utf8',
+    );
+
+    // 写入 12,000 行 JSONL（模拟重度用户的多 MB 日志）
+    const baseMs = Date.parse('2026-12-20T00:00:00Z');
+    const lines = [];
+    for (let i = 1; i <= 12000; i++) {
+      lines.push(
+        JSON.stringify({
+          type: 'PLANNER_RESPONSE',
+          step_index: i,
+          created_at: new Date(baseMs + i * 1000).toISOString(),
+          model: i % 2 === 0 ? 'gemini-4-neon-high' : 'claude-sonnet-5-5',
+          input_tokens: 100 + (i % 50),
+          cache_read_tokens: 200,
+          output_tokens: 40,
+        }),
+      );
+    }
+    fs.writeFileSync(transcriptPath, `${lines.join('\n')}\n`, 'utf8');
+
+    const inst = await plugin.server(
+      { directory: path.join(tmpDir, 'data') },
+      {
+        port: 0,
+        disableBackground: true,
+        defaultRoots: [{ kind: 'agy_desktop', label: 'Antigravity 桌面端', path: desktopRoot }],
+        appStoragePath,
+      },
+    );
+
+    try {
+      // 并行触发全量异步重扫与多次 /api/status 探测，验证 HTTP 响应不被长阻塞
+      const scanPromise = inst.collector.rescanAll();
+      const latencies = [];
+      for (let i = 0; i < 6; i++) {
+        const t0 = performance.now();
+        const r = await fetch(`${inst.url}/api/status`);
+        assert.equal(r.status, 200);
+        const body = await r.json();
+        assert.equal(body.plugin_id, 'agy-quota');
+        latencies.push(performance.now() - t0);
+      }
+
+      const scanRes = await scanPromise;
+      assert.equal(scanRes.scanSummary.usage_added, 12000);
+      const maxLatency = Math.max(...latencies);
+      assert.ok(maxLatency < 800, `期望大扫描期间 /api/status 快速响应，实测最大延迟 ${maxLatency.toFixed(1)}ms`);
+    } finally {
+      await inst.stop();
+    }
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('page/app.js 经典脚本语法与多宿主环境服务地址自动解析', async () => {
+  const appJsPath = path.resolve(path.dirname(new URL(import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, '$1')), '../page/app.js');
+  const code = fs.readFileSync(appJsPath, 'utf8');
+
+  // 使用 vm.runInNewContext 确认 app.js 无需 type="module" 即可在经典 <script> 下无报错执行
+  const sandbox = {
+    URL,
+    URLSearchParams,
+    AbortController,
+    setTimeout,
+    clearTimeout,
+    setInterval,
+    clearInterval,
+    console,
+    fetch: globalThis.fetch,
+    globalThis: null,
+  };
+  sandbox.globalThis = sandbox;
+  vm.runInNewContext(code, sandbox, { filename: 'app.js' });
+
+  const helpers = sandbox.__agyQuotaMagpiePage;
+  assert.ok(helpers && typeof helpers.resolveServiceBase === 'function');
+
+  // 1. Magpie 桌面端沙盒 iframe（opaque origin "null" + magpie.service="" + options.port=3499）
+  const baseDesktop = await helpers.resolveServiceBase({
+    locationObj: { protocol: 'http:', origin: 'null', hostname: 'wails.localhost', pathname: '/_magpie/plugin/agy-quota/index.html', search: '' },
+    magpieObj: {
+      ready: Promise.resolve({ dark: true }),
+      service: '',
+      options: { get: async () => ({ port: 3499 }) },
+    },
+  });
+  assert.equal(baseDesktop, 'http://127.0.0.1:3499');
+
+  // 2. Magpie Web 代理模式（magpie.service 非空）
+  const baseWeb = await helpers.resolveServiceBase({
+    locationObj: { protocol: 'http:', origin: 'null', hostname: '127.0.0.1', pathname: '/_magpie/plugin/agy-quota/index.html', search: '' },
+    magpieObj: {
+      ready: Promise.resolve({ dark: false }),
+      service: 'http://127.0.0.1:18080/_magpie/service/agy-quota/',
+      options: { get: async () => ({ port: 3498 }) },
+    },
+  });
+  assert.equal(baseWeb, 'http://127.0.0.1:18080/_magpie/service/agy-quota');
+
+  // 3. file:// 打开且带 ?port=3502
+  const baseFile = await helpers.resolveServiceBase({
+    locationObj: { protocol: 'file:', origin: 'null', hostname: '', pathname: '/plugins/magpie/page/index.html', search: '?port=3502' },
+    magpieObj: null,
+  });
+  assert.equal(baseFile, 'http://127.0.0.1:3502');
+
+  // 4. 其他本地静态端口打开（./api/health 返回 404）-> 自动回退 127.0.0.1:3498
+  const baseOtherPort = await helpers.resolveServiceBase({
+    locationObj: { protocol: 'http:', origin: 'http://127.0.0.1:8080', hostname: '127.0.0.1', pathname: '/plugins/magpie/page/index.html', search: '' },
+    magpieObj: null,
+    fetchFn: async () => ({ ok: false, status: 404, json: async () => ({}) }),
+  });
+  assert.equal(baseOtherPort, 'http://127.0.0.1:3498');
+
+  // 5. 直接通过插件自身 HTTP 端口打开（./api/health 匹配 agy-quota）-> 返回 '.'
+  const baseDirect = await helpers.resolveServiceBase({
+    locationObj: { protocol: 'http:', origin: 'http://127.0.0.1:3498', hostname: '127.0.0.1', pathname: '/', search: '' },
+    magpieObj: null,
+    fetchFn: async () => ({ ok: true, status: 200, json: async () => ({ ok: true, id: 'agy-quota' }) }),
+  });
+  assert.equal(baseDirect, '.');
+
+  // 6. 恶意公网 ?service=https://evil.com 被拒绝并安全回落 127.0.0.1:3498
+  const baseSafe = await helpers.resolveServiceBase({
+    locationObj: { protocol: 'file:', origin: 'null', hostname: '', pathname: '/index.html', search: '?service=https://evil.com' },
+    magpieObj: null,
+  });
+  assert.equal(baseSafe, 'http://127.0.0.1:3498');
 });

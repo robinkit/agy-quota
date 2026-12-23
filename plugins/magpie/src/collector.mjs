@@ -28,6 +28,7 @@ import {
   readJsonSafe,
   saveConfig,
   writeJsonAtomic,
+  writeJsonAtomicAsync,
 } from './config.mjs';
 import {
   calcCostUSD,
@@ -38,8 +39,9 @@ import {
 } from './pricing.mjs';
 import {
   defaultSourceRoots,
-  discoverTranscripts,
-  scanFileIncremental,
+  discoverTranscriptsAsync,
+  scanFileIncrementalAsync,
+  yieldEventLoop,
 } from './scanner.mjs';
 import {
   collectOfficialQuotas,
@@ -50,9 +52,9 @@ const PKG_VERSION = (() => {
   try {
     const pkgPath = fileURLToPath(new URL('../../../package.json', import.meta.url));
     const pkg = JSON.parse(fs.readFileSync(pkgPath, 'utf8'));
-    return String(pkg.version || '0.5.1');
+    return String(pkg.version || '0.5.2');
   } catch {
-    return '0.5.1';
+    return '0.5.2';
   }
 })();
 
@@ -159,6 +161,7 @@ export class Collector {
     this.lastSyncError = '';
     this.remoteConnected = false;
     this._lastResolverRefreshMs = 0;
+    this._resolverRefreshPromise = null;
 
     this._scanTimer = null;
     this._syncTimer = null;
@@ -190,7 +193,12 @@ export class Collector {
 
   _saveState() {
     this._compactSyncedRecords();
-    writeJsonAtomic(this.statePath, this.state);
+    writeJsonAtomic(this.statePath, this.state, { compact: true });
+  }
+
+  async _saveStateAsync() {
+    this._compactSyncedRecords();
+    await writeJsonAtomicAsync(this.statePath, this.state, { compact: true });
   }
 
   _compactSyncedRecords() {
@@ -249,23 +257,31 @@ export class Collector {
     this._stopped = false;
     this._restartTimers();
 
-    // 启动后立即执行一轮异步初始化：若已填 3 参数则自动上车 -> 扫描 -> 同步
-    this._enqueue(async () => {
+    // 启动后让出当前 tick，确保 HTTP 服务已就绪再执行首轮异步初始化（上车 -> 分片扫描 -> 同步）
+    const kickoff = () => {
       if (this._stopped) return;
-      try {
-        await this._ensureJoinedLocked();
-      } catch (err) {
-        this.lastSyncError = err?.message || String(err);
-      }
-      if (this._stopped) return;
-      this._scanLocked(false);
-      if (this._stopped) return;
-      try {
-        await this._syncLocked();
-      } catch (err) {
-        this.lastSyncError = err?.message || String(err);
-      }
-    });
+      this._enqueue(async () => {
+        if (this._stopped) return;
+        try {
+          await this._ensureJoinedLocked();
+        } catch (err) {
+          this.lastSyncError = err?.message || String(err);
+        }
+        if (this._stopped) return;
+        await this._scanLocked(false);
+        if (this._stopped) return;
+        try {
+          await this._syncLocked();
+        } catch (err) {
+          this.lastSyncError = err?.message || String(err);
+        }
+      });
+    };
+    if (typeof setImmediate === 'function') {
+      setImmediate(kickoff);
+    } else {
+      setTimeout(kickoff, 0);
+    }
   }
 
   _restartTimers() {
@@ -355,7 +371,7 @@ export class Collector {
       if (emailChanged) {
         this._reevaluateAccountFilterLocked();
       }
-      this._saveState();
+      await this._saveStateAsync();
 
       if (syncIntervalChanged && !this._stopped) {
         this._restartTimers();
@@ -366,14 +382,14 @@ export class Collector {
 
       if (this.config.serverUrl && this.config.carpoolCode && this.config.email) {
         joinResult = await this._ensureJoinedLocked();
-        this._scanLocked(false);
+        await this._scanLocked(false);
         try {
           await this._syncLocked();
         } catch (err) {
           syncError = err?.message || String(err);
         }
       } else {
-        this._scanLocked(false);
+        await this._scanLocked(false);
       }
 
       return {
@@ -417,7 +433,7 @@ export class Collector {
       this.remoteConnected = false;
       this.lastSyncError = '';
       this._reevaluateAccountFilterLocked();
-      this._saveState();
+      await this._saveStateAsync();
       return { ok: true, status: this._buildStatusSnapshot() };
     });
   }
@@ -430,9 +446,9 @@ export class Collector {
     return this._enqueue(async () => {
       this.accountResolver.clearCache();
       this.state.fileOffsets = {};
-      const scanSummary = this._scanLocked(true);
+      const scanSummary = await this._scanLocked(true);
       this._reevaluateAccountFilterLocked();
-      this._saveState();
+      await this._saveStateAsync();
       let syncError = '';
       try {
         await this._syncLocked();
@@ -450,7 +466,7 @@ export class Collector {
 
   async syncOnce() {
     return this._enqueue(async () => {
-      const scanSummary = this._scanLocked(false);
+      const scanSummary = await this._scanLocked(false);
       let syncError = '';
       try {
         await this._syncLocked();
@@ -519,7 +535,7 @@ export class Collector {
     if (prevMemberEmail !== boundEmail || prevStrict !== strict) {
       this._reevaluateAccountFilterLocked();
     }
-    this._saveState();
+    await this._saveStateAsync();
 
     return {
       carpool_name: this.state.auth.carpoolName,
@@ -557,17 +573,18 @@ export class Collector {
     if (prevEmail !== this.state.auth.memberEmail || prevStrict !== this.state.auth.strictAccountMatch) {
       this._reevaluateAccountFilterLocked();
     }
-    this._saveState();
+    await this._saveStateAsync();
   }
 
-  _scanLocked(backfillAccount) {
+  async _scanLocked(backfillAccount) {
     const extraDirs = this.config.extraDirs || [];
     const paused = Boolean(this.config.paused);
     const boundAccounts = this._effectiveBoundAccounts();
     const strict = this._effectiveStrictMatch();
 
-    this.accountResolver.refresh(this.defaultRoots, extraDirs);
-    const { files, statuses } = discoverTranscripts(this.defaultRoots, extraDirs);
+    await this.accountResolver.refreshAsync(this.defaultRoots, extraDirs);
+    this._lastResolverRefreshMs = this.nowFn();
+    const { files, statuses } = await discoverTranscriptsAsync(this.defaultRoots, extraDirs);
 
     const summary = {
       files_discovered: files.length,
@@ -581,6 +598,7 @@ export class Collector {
     let stateDirty = false;
 
     for (const file of files) {
+      if (this._stopped) break;
       const prev = this.state.fileOffsets[file.path] || { offset: 0, lastModel: '' };
       if (!backfillAccount && file.size === prev.offset) {
         continue;
@@ -591,7 +609,7 @@ export class Collector {
 
       let scanned;
       try {
-        scanned = scanFileIncremental(file.path, startOffset, lastModelHint);
+        scanned = await scanFileIncrementalAsync(file.path, startOffset, lastModelHint);
       } catch {
         continue;
       }
@@ -650,6 +668,7 @@ export class Collector {
         lastModel: scanned.lastModel,
       };
       stateDirty = true;
+      await yieldEventLoop();
     }
 
     this.sourceStatuses = statuses;
@@ -659,7 +678,7 @@ export class Collector {
     }
 
     if (stateDirty) {
-      this._saveState();
+      await this._saveStateAsync();
     }
     return summary;
   }
@@ -722,7 +741,8 @@ export class Collector {
     }
 
     // 2. 刷新当前本机识别到的 AGY 登录邮箱并构建严格脱敏的心跳元数据
-    this.accountResolver.refresh(this.defaultRoots, this.config.extraDirs || []);
+    await this.accountResolver.refreshAsync(this.defaultRoots, this.config.extraDirs || []);
+    this._lastResolverRefreshMs = this.nowFn();
     const detected = this.accountResolver.currentAccount();
     const boundAccounts = this._effectiveBoundAccounts();
     const strict = this._effectiveStrictMatch();
@@ -819,7 +839,7 @@ export class Collector {
       }
 
       if (newlyFiltered) {
-        this._saveState();
+        await this._saveStateAsync();
       }
 
       const meta = buildHeartbeatMeta();
@@ -836,7 +856,7 @@ export class Collector {
         if (this.state.rateLimits[k]) this.state.rateLimits[k].synced = true;
       }
       this._handleIngestSuccess(okResp);
-      this._saveState();
+      await this._saveStateAsync();
 
       sentAny = true;
       if (pendingUsageEntries.length < MAX_USAGE_BATCH && pendingRlEntries.length < MAX_RATE_LIMIT_BATCH) {
@@ -893,7 +913,8 @@ export class Collector {
     }
 
     // 采集后再次刷新 CLI 认证日志，严格要求检测到的活跃 CLI 账号与绑定邮箱一致才允许上报
-    this.accountResolver.refresh(this.defaultRoots, this.config.extraDirs || []);
+    await this.accountResolver.refreshAsync(this.defaultRoots, this.config.extraDirs || []);
+    this._lastResolverRefreshMs = this.nowFn();
     const postCli = this.accountResolver.cliAccountEmail();
     if (!postCli || !matchesBoundAccounts(postCli, boundAccounts, true)) {
       return [];
@@ -1097,11 +1118,22 @@ export class Collector {
     };
   }
 
+  _triggerBackgroundResolverRefresh() {
+    if (this._stopped || this._resolverRefreshPromise) return;
+    this._lastResolverRefreshMs = this.nowFn();
+    this._resolverRefreshPromise = this.accountResolver
+      .refreshAsync(this.defaultRoots, this.config.extraDirs || [])
+      .catch(() => {})
+      .finally(() => {
+        this._resolverRefreshPromise = null;
+      });
+  }
+
   getStatus(windowParam = '7d', poolParam = 'all') {
     const now = this.nowFn();
-    if (now - this._lastResolverRefreshMs >= 3000) {
-      this.accountResolver.refresh(this.defaultRoots, this.config.extraDirs || []);
-      this._lastResolverRefreshMs = now;
+    // 绝不在 /api/status 路径上同步扫盘，仅在后台异步触发单次去重刷新，保证接口毫秒级返回
+    if (now - this._lastResolverRefreshMs >= 5000) {
+      this._triggerBackgroundResolverRefresh();
     }
     return this._buildStatusSnapshot(windowParam, poolParam);
   }

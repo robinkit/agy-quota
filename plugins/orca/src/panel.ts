@@ -54,6 +54,7 @@ const uiState = {
   syncing: false,
   saving: false,
   fetchingDashboard: false,
+  autoFetchedDashboardKey: '',
   configOpen: false,
   configTouchedByUser: false,
   draftDirty: false,
@@ -85,6 +86,19 @@ function applySnapshot(next: WorkerStatusSnapshot): void {
   }
   if (!uiState.configTouchedByUser) {
     uiState.configOpen = shouldAutoExpandConfig(next.settings, next.connection.status)
+  }
+  // 兜底：若已自动连上车队但首屏尚无看板数据，自动拉取一次，无需手动点击「同步」
+  if (
+    next.connection.status === 'connected' &&
+    !next.dashboard &&
+    !next.dashboardError &&
+    !uiState.fetchingDashboard
+  ) {
+    const key = `${next.connection.serverUrl}|${next.connection.memberEmail}|${next.dashboardWindow}|${next.dashboardPool}`
+    if (uiState.autoFetchedDashboardKey !== key) {
+      uiState.autoFetchedDashboardKey = key
+      void handleFilterChange(next.dashboardWindow, next.dashboardPool)
+    }
   }
 }
 

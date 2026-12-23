@@ -621,3 +621,59 @@ test('buildStatusBarUpdate 与 buildBroadcastSnapshot 字节守卫', () => {
   })
   assert.ok(Buffer.byteLength(JSON.stringify(compact), 'utf8') <= MAX_BROADCAST_SNAPSHOT_BYTES)
 })
+
+test('首次通过 settings.json 自动上车后自动拉取 /api/dashboard 填充看板，无需手动点击同步', async () => {
+  const dir = makeTempDir('agy-quota-autoboard-')
+  try {
+    const fake = createFakeServer()
+    const stateFile = path.join(dir, 'orca-plugin-state.json')
+    const host = mockHost({
+      capabilities: ['storage:own', 'settings:own'],
+      settings: {
+        serverUrl: 'quota.example.com',
+        carpoolCode: 'AGY-ABCD-2345-WXYZ',
+        email: 'alice@gmail.com',
+        syncIntervalSec: 15,
+        paused: false,
+        statusBarEnabled: false
+      }
+    })
+
+    const worker = await mountWorker(
+      {
+        default: createWorkerActivation({
+          transport: fake.transport,
+          sourceRoots: [],
+          appStoragePath: path.join(dir, 'missing-app-storage.json'),
+          stateFilePath: stateFile,
+          tzOffsetMinutes: CST_OFFSET_MIN,
+          nowMs: () => cstTimeMs(2026, 12, 22, 12, 0),
+          autoStartBackground: true
+        }),
+        deactivate
+      },
+      { host }
+    )
+
+    try {
+      // 等待首轮后台自动上车 + 同步 + 拉取看板完成
+      let snap: WorkerStatusSnapshot | null = null
+      for (let i = 0; i < 40; i++) {
+        snap = (await worker.request('quota.getState')) as WorkerStatusSnapshot
+        if (snap.connection.status === 'connected' && snap.dashboard) break
+        await new Promise((r) => setTimeout(r, 25))
+      }
+
+      assert.ok(snap)
+      assert.equal(snap.connection.status, 'connected')
+      assert.ok(snap.dashboard, '首次自动上车后应自动填充全队看板数据')
+      assert.equal(snap.dashboard.carpool?.name, '极客 20x 家庭组')
+      const dashCalls = fake.requests.filter((r) => r.url.includes('/api/dashboard'))
+      assert.ok(dashCalls.length >= 1)
+    } finally {
+      await worker.deactivate()
+    }
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true })
+  }
+})

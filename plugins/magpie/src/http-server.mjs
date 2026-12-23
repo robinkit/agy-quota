@@ -14,6 +14,7 @@ import { PKG_VERSION } from './collector.mjs';
 
 const PAGE_DIR = fileURLToPath(new URL('../page/', import.meta.url));
 const MAX_BODY_BYTES = 128 * 1024;
+const STANDALONE_BRIDGE_JS = '/* standalone mode: magpie host bridge not present */\n';
 
 const STATIC_FILES = new Map([
   ['/', { file: 'index.html', type: 'text/html; charset=utf-8' }],
@@ -22,6 +23,58 @@ const STATIC_FILES = new Map([
   ['/app.js', { file: 'app.js', type: 'application/javascript; charset=utf-8' }],
   ['/icon.svg', { file: 'icon.svg', type: 'image/svg+xml' }],
 ]);
+
+const ALLOWED_LOCAL_HOSTS = new Set(['127.0.0.1', 'localhost', '::1', '[::1]', 'wails.localhost']);
+const ALLOWED_APP_PROTOCOLS = new Set(['app:', 'magpie:', 'wails:']);
+
+/**
+ * 精准校验并解析允许跨域访问本机插件服务的 Origin：
+ * - 允许 sandboxed iframe / file:// 产生的不透明来源 "null"（Magpie WebView2 宿主页面）
+ * - 允许本机回环 http(s)://127.0.0.1:* / localhost:* / [::1]:* / wails.localhost:*
+ * - 允许桌面宿主自定义协议 app://* / magpie://* / wails://*
+ * - 严格拒绝任何公网或局域网非回环域名
+ * @param {string | undefined} originHeader
+ * @returns {string}
+ */
+export function resolveAllowedOrigin(originHeader) {
+  const raw = String(originHeader ?? '').trim();
+  if (!raw) return '';
+  if (raw === 'null') return 'null';
+  let parsed;
+  try {
+    parsed = new URL(raw);
+  } catch {
+    return '';
+  }
+  if (ALLOWED_APP_PROTOCOLS.has(parsed.protocol)) {
+    return raw;
+  }
+  if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+    const host = parsed.hostname.toLowerCase();
+    if (ALLOWED_LOCAL_HOSTS.has(host)) {
+      return parsed.origin;
+    }
+  }
+  return '';
+}
+
+function applyCorsHeaders(req, res) {
+  const originHeader = req.headers?.origin;
+  if (!originHeader) {
+    return { hasOrigin: false, allowed: true };
+  }
+  const allowedOrigin = resolveAllowedOrigin(originHeader);
+  res.setHeader('Vary', 'Origin');
+  if (!allowedOrigin) {
+    return { hasOrigin: true, allowed: false };
+  }
+  res.setHeader('Access-Control-Allow-Origin', allowedOrigin);
+  res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
+  res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Accept');
+  res.setHeader('Access-Control-Max-Age', '600');
+  res.setHeader('Access-Control-Allow-Private-Network', 'true');
+  return { hasOrigin: true, allowed: true };
+}
 
 function setCommonHeaders(res, isApi = false) {
   res.setHeader('X-Content-Type-Options', 'nosniff');
@@ -86,6 +139,21 @@ function readJsonBody(req) {
 export function createRequestHandler(collector) {
   return async (req, res) => {
     const method = (req.method || 'GET').toUpperCase();
+    const cors = applyCorsHeaders(req, res);
+
+    // 统一处理本机 CORS 预检；非本机来源严格返回 403
+    if (method === 'OPTIONS') {
+      setCommonHeaders(res, true);
+      if (!cors.allowed) {
+        res.writeHead(403, { 'Content-Type': 'application/json; charset=utf-8' });
+        res.end(JSON.stringify({ error: '禁止非本机来源跨域访问' }));
+        return;
+      }
+      res.writeHead(204);
+      res.end();
+      return;
+    }
+
     let parsedUrl;
     try {
       parsedUrl = new URL(req.url || '/', 'http://127.0.0.1');
@@ -157,11 +225,27 @@ export function createRequestHandler(collector) {
         return;
       }
 
-      // 静态页面资源
+      // 独立浏览器直连 127.0.0.1:3498 时提供无害空桥接脚本，避免 _magpie/bridge.js 报 404
+      if ((method === 'GET' || method === 'HEAD') && pathname === '/_magpie/bridge.js') {
+        const data = Buffer.from(STANDALONE_BRIDGE_JS, 'utf8');
+        setCommonHeaders(res, false);
+        res.writeHead(200, {
+          'Content-Type': 'application/javascript; charset=utf-8',
+          'Content-Length': data.length,
+        });
+        if (method === 'HEAD') {
+          res.end();
+        } else {
+          res.end(data);
+        }
+        return;
+      }
+
+      // 静态页面资源（异步读取，不阻塞事件循环）
       if ((method === 'GET' || method === 'HEAD') && STATIC_FILES.has(pathname)) {
         const entry = STATIC_FILES.get(pathname);
         const absPath = path.join(PAGE_DIR, entry.file);
-        const data = fs.readFileSync(absPath);
+        const data = await fs.promises.readFile(absPath);
         setCommonHeaders(res, false);
         res.writeHead(200, {
           'Content-Type': entry.type,

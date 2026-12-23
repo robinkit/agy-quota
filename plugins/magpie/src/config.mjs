@@ -111,12 +111,15 @@ export function resolveStoragePaths(input = {}, options = {}) {
 
 /**
  * 原子写入 JSON 文件并收紧权限至 0600。
+ * @param {string} filePath
+ * @param {any} data
+ * @param {{ compact?: boolean }} [opts]
  */
-export function writeJsonAtomic(filePath, data) {
+export function writeJsonAtomic(filePath, data, opts = {}) {
   const dir = path.dirname(filePath);
   fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
-  const tmpPath = `${filePath}.${process.pid}.${Date.now()}.tmp`;
-  const payload = JSON.stringify(data, null, 2) + '\n';
+  const tmpPath = `${filePath}.${process.pid}.${Date.now()}.${Math.random().toString(16).slice(2, 8)}.tmp`;
+  const payload = opts.compact ? JSON.stringify(data) : `${JSON.stringify(data, null, 2)}\n`;
   fs.writeFileSync(tmpPath, payload, { encoding: 'utf8', mode: 0o600 });
   try {
     fs.chmodSync(tmpPath, 0o600);
@@ -127,11 +130,44 @@ export function writeJsonAtomic(filePath, data) {
 }
 
 /**
+ * 异步原子写入 JSON 文件并收紧权限至 0600，避免阻塞事件循环。
+ * @param {string} filePath
+ * @param {any} data
+ * @param {{ compact?: boolean }} [opts]
+ */
+export async function writeJsonAtomicAsync(filePath, data, opts = {}) {
+  const dir = path.dirname(filePath);
+  await fs.promises.mkdir(dir, { recursive: true, mode: 0o700 });
+  const tmpPath = `${filePath}.${process.pid}.${Date.now()}.${Math.random().toString(16).slice(2, 8)}.tmp`;
+  const payload = opts.compact ? JSON.stringify(data) : `${JSON.stringify(data, null, 2)}\n`;
+  await fs.promises.writeFile(tmpPath, payload, { encoding: 'utf8', mode: 0o600 });
+  try {
+    await fs.promises.chmod(tmpPath, 0o600);
+  } catch {
+    // Windows 等不支持 POSIX chmod 的平台忽略
+  }
+  await fs.promises.rename(tmpPath, filePath);
+}
+
+/**
  * 读取 JSON 文件，不存在或损坏时返回 fallback。
  */
 export function readJsonSafe(filePath, fallback) {
   try {
     const raw = fs.readFileSync(filePath, 'utf8');
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === 'object' ? parsed : fallback;
+  } catch {
+    return fallback;
+  }
+}
+
+/**
+ * 异步读取 JSON 文件，不存在或损坏时返回 fallback。
+ */
+export async function readJsonSafeAsync(filePath, fallback) {
+  try {
+    const raw = await fs.promises.readFile(filePath, 'utf8');
     const parsed = JSON.parse(raw);
     return parsed && typeof parsed === 'object' ? parsed : fallback;
   } catch {
