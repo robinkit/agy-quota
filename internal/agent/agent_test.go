@@ -81,6 +81,9 @@ func TestAgentThreeParamAutoJoinStateSeparationAndPauseIsolation(t *testing.T) {
 		DefaultRoots: []scanner.SourceRoot{
 			{Kind: "agy_desktop", Label: "测试桌面端", Path: brainRoot},
 		},
+		OfficialQuotaRunner: func(ctx context.Context) ([]byte, error) {
+			return nil, scanner.ErrAgyNotFound
+		},
 	})
 
 	// 1. 首次扫描与同步：自动调用 /api/carpool/join 换取 device_token，仅写入 state.json
@@ -274,6 +277,9 @@ func TestAgentHotReloadEmailChangeRebindsAndProtectsPrivacy(t *testing.T) {
 		DefaultRoots: []scanner.SourceRoot{
 			{Kind: "orca_sessions", Label: "Orca", Path: orcaRoot},
 		},
+		OfficialQuotaRunner: func(ctx context.Context) ([]byte, error) {
+			return nil, scanner.ErrAgyNotFound
+		},
 	})
 
 	if _, err := ag.ScanOnce(); err != nil {
@@ -437,6 +443,9 @@ func TestAgentLegacyTokenConfigCompatibility(t *testing.T) {
 		AppStoragePath: appStorage,
 		Logger:         log.New(&logBuf, "", 0),
 		DefaultRoots:   []scanner.SourceRoot{{Kind: "agy_desktop", Label: "测试", Path: brainRoot}},
+		OfficialQuotaRunner: func(ctx context.Context) ([]byte, error) {
+			return nil, scanner.ErrAgyNotFound
+		},
 	})
 	if !strings.Contains(logBuf.String(), "建议简化为 3 参数配置") {
 		t.Fatalf("expected legacy migration hint in log, got: %s", logBuf.String())

@@ -1,9 +1,13 @@
 // 低频只读采集官方 `agy usage --json` 共享池配额快照（严格白名单字段，绝不触碰凭据文件）。
 import { execFile } from 'node:child_process'
+import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
 import type { OfficialQuotaWire } from './protocol'
 
 const ALLOWED_BUCKETS = new Set(['gemini-weekly', 'gemini-5h', '3p-weekly', '3p-5h'])
-const DEFAULT_TIMEOUT_MS = 10_000
+/** 兼容 Windows 后台拉起 agy.exe 冷启动耗时（~36s），避免 10s 过早超时误杀。 */
+const DEFAULT_TIMEOUT_MS = 60_000
 
 export type OfficialQuotaRunner = () => Promise<string | null>
 
@@ -11,17 +15,109 @@ export function isAllowedOfficialBucket(bucketId: string): boolean {
   return ALLOWED_BUCKETS.has(String(bucketId ?? '').trim())
 }
 
-/** 非阻塞只读执行 `agy usage --json`（10 秒超时；命令缺失或执行失败静默返回 null）。 */
+/** 返回跨平台 agy CLI 常见安装路径兜底列表（避免自启环境缺少用户 PATH 时找不到 agy）。 */
+export function getAgyFallbackCandidates(options?: {
+  platform?: string
+  homeDir?: string
+  env?: Record<string, string | undefined>
+}): string[] {
+  const platform = options?.platform ?? process.platform
+  const pathMod = platform === 'win32' ? path.win32 : path.posix
+  const env = options?.env ?? process.env
+  let home = options?.homeDir
+  if (home === undefined) {
+    try {
+      home = os.homedir()
+    } catch {
+      home = ''
+    }
+  }
+
+  const raw: string[] = []
+  if (platform === 'win32') {
+    const localAppData = env.LOCALAPPDATA?.trim()
+    if (localAppData) raw.push(pathMod.join(localAppData, 'agy', 'bin', 'agy.exe'))
+    if (home) {
+      raw.push(pathMod.join(home, 'AppData', 'Local', 'agy', 'bin', 'agy.exe'))
+      raw.push(pathMod.join(home, '.local', 'bin', 'agy.exe'))
+    }
+    const userProfile = env.USERPROFILE?.trim()
+    if (userProfile) raw.push(pathMod.join(userProfile, 'AppData', 'Local', 'agy', 'bin', 'agy.exe'))
+  } else {
+    if (home) raw.push(pathMod.join(home, '.local', 'bin', 'agy'))
+    raw.push('/usr/local/bin/agy', '/opt/homebrew/bin/agy', '/usr/bin/agy')
+  }
+
+  const out: string[] = []
+  const seen = new Set<string>()
+  for (const p of raw) {
+    const clean = pathMod.normalize(p)
+    const key = platform === 'win32' ? clean.toLowerCase() : clean
+    if (seen.has(key)) continue
+    seen.add(key)
+    out.push(clean)
+  }
+  return out
+}
+
+/** 优先从 PATH 查找 agy，未命中时按常见安装路径兜底。 */
+export function resolveAgyBinaryPath(options?: {
+  platform?: string
+  homeDir?: string
+  env?: Record<string, string | undefined>
+  existsSync?: (p: string) => boolean
+}): string {
+  const platform = options?.platform ?? process.platform
+  const pathMod = platform === 'win32' ? path.win32 : path.posix
+  const env = options?.env ?? process.env
+  const checkExists =
+    options?.existsSync ??
+    ((p: string) => {
+      try {
+        return fs.statSync(p).isFile()
+      } catch {
+        return false
+      }
+    })
+
+  const pathVar = env.PATH || env.Path || ''
+  const sep = platform === 'win32' ? ';' : ':'
+  const names = platform === 'win32' ? ['agy.exe', 'agy.cmd', 'agy.bat', 'agy'] : ['agy']
+  for (const dir of pathVar.split(sep)) {
+    const trimmed = dir.trim().replace(/^"|"$/g, '')
+    if (!trimmed) continue
+    for (const name of names) {
+      const cand = pathMod.join(trimmed, name)
+      if (checkExists(cand)) return cand
+    }
+  }
+
+  for (const cand of getAgyFallbackCandidates({ platform, homeDir: options?.homeDir, env })) {
+    if (checkExists(cand)) return cand
+  }
+  return ''
+}
+
+/** 非阻塞只读执行 `agy usage --json`（60 秒超时；命令缺失或执行失败静默返回 null）。 */
 export const defaultOfficialQuotaRunner: OfficialQuotaRunner = () => {
   return new Promise<string | null>((resolve) => {
+    const binPath = resolveAgyBinaryPath()
+    if (!binPath) {
+      resolve(null)
+      return
+    }
     try {
       execFile(
-        'agy',
+        binPath,
         ['usage', '--json'],
         {
           timeout: DEFAULT_TIMEOUT_MS,
           maxBuffer: 512 * 1024,
-          windowsHide: true
+          windowsHide: true,
+          env: {
+            ...process.env,
+            AGY_CLI_DISABLE_AUTO_UPDATE: '1'
+          }
         },
         (err, stdout) => {
           if (err || !stdout) {

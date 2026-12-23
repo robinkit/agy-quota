@@ -4,7 +4,12 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { Collector } from '../src/collector.mjs';
-import { isAllowedOfficialBucket, parseOfficialQuotaJson } from '../src/official-quota.mjs';
+import {
+  getAgyFallbackCandidates,
+  isAllowedOfficialBucket,
+  parseOfficialQuotaJson,
+  resolveAgyBinaryPath,
+} from '../src/official-quota.mjs';
 
 const SAMPLE_AGY_USAGE = JSON.stringify({
   status: 'SUCCESS',
@@ -58,6 +63,33 @@ test('Magpie parseOfficialQuotaJson 白名单提取与异常过滤', () => {
 
   assert.deepEqual(parseOfficialQuotaJson('{"status":"FAILED"}', nowMs), []);
   assert.deepEqual(parseOfficialQuotaJson('{bad', nowMs), []);
+});
+
+test('Magpie resolveAgyBinaryPath 跨平台路径兜底（无 PATH 场景）', () => {
+  const winHit = 'C:\\Users\\Tester\\AppData\\Local\\agy\\bin\\agy.exe';
+  const resolvedWin = resolveAgyBinaryPath({
+    platform: 'win32',
+    homeDir: 'C:\\Users\\Tester',
+    env: { PATH: '', LOCALAPPDATA: 'C:\\Users\\Tester\\AppData\\Local' },
+    existsSync: (p) => p.toLowerCase() === winHit.toLowerCase(),
+  });
+  assert.equal(resolvedWin.toLowerCase(), winHit.toLowerCase());
+
+  const linuxCands = getAgyFallbackCandidates({
+    platform: 'linux',
+    homeDir: '/home/tester',
+    env: {},
+  });
+  assert.equal(linuxCands.includes('/home/tester/.local/bin/agy'), true);
+  assert.equal(linuxCands.includes('/usr/local/bin/agy'), true);
+
+  const resolvedLinux = resolveAgyBinaryPath({
+    platform: 'linux',
+    homeDir: '/home/tester',
+    env: { PATH: '' },
+    existsSync: (p) => p === '/home/tester/.local/bin/agy',
+  });
+  assert.equal(resolvedLinux, '/home/tester/.local/bin/agy');
 });
 
 test('Magpie Collector 官方配额采集防串号与 5 分钟节流', async () => {

@@ -62,18 +62,22 @@ type Agent struct {
 	officialQuotaInterval time.Duration
 	nowFunc               func() time.Time
 
-	mu                    sync.RWMutex
-	cfg                   *config.AgentConfig
-	state                 *config.AgentState
-	cfgModTime            time.Time
-	cfgContentHash        string
-	legacyNoticeSent      bool
-	sourceStatuses        []scanner.SourceStatus
-	lastScanAt            string
-	lastSyncAt            string
-	lastSyncError         string
-	remoteConnected       bool
-	lastOfficialAttemptAt time.Time
+	mu                     sync.RWMutex
+	cfg                    *config.AgentConfig
+	state                  *config.AgentState
+	cfgModTime             time.Time
+	cfgContentHash         string
+	legacyNoticeSent       bool
+	sourceStatuses         []scanner.SourceStatus
+	lastScanAt             string
+	lastSyncAt             string
+	lastSyncError          string
+	remoteConnected        bool
+	lastOfficialAttemptAt  time.Time
+	lastOfficialLogKey     string
+	pendingOfficialQuotas  []scanner.OfficialQuotaRecord
+	officialLoopRunning    bool
+	officialCollectRunning bool
 }
 
 type cliOverrides struct {
@@ -126,9 +130,14 @@ type StatusReport struct {
 	DetectedSource     string
 	EffectiveBound     []string
 	EffectiveStrict    bool
-	AccountMatchStatus string // matched | mismatched | unknown | unfiltered
-	SyncStats          storage.LocalSyncStats
-	Sources            []scanner.SourceStatus
+	AccountMatchStatus       string // matched | mismatched | unknown | unfiltered
+	AgyCLIPath               string
+	LastOfficialQuotaAt      string
+	LastOfficialQuotaStatus  string
+	LastOfficialQuotaDetail  string
+	LastOfficialQuotaBuckets int
+	SyncStats                storage.LocalSyncStats
+	Sources                  []scanner.SourceStatus
 }
 
 // New 创建纯后台采集器实例（不绑定、不监听任何本地网络端口）。
@@ -244,8 +253,12 @@ func (a *Agent) snapshotConfigFileMeta() {
 	a.mu.Unlock()
 }
 
-// StartBackground 启动后台定时扫描与批量上报循环（纯后台协程，不开启任何 HTTP 监听）。
+// StartBackground 启动后台定时扫描、官方共享池异步采集与批量上报循环（纯后台协程，不开启任何 HTTP 监听）。
 func (a *Agent) StartBackground(ctx context.Context) {
+	a.mu.Lock()
+	a.officialLoopRunning = true
+	a.mu.Unlock()
+
 	// 启动时先核对配置并自动完成绑定，再做首次扫描与同步。
 	_, _ = a.ReloadConfigIfChanged()
 	if err := a.EnsureBound(); err != nil {
@@ -256,6 +269,9 @@ func (a *Agent) StartBackground(ctx context.Context) {
 	if err := a.SyncOnce(); err != nil {
 		a.logf("首次同步暂未成功（将在后续周期自动重试）: %v", err)
 	}
+
+	// 官方 `agy usage --json` 采集独立异步运行，避免冷启动耗时阻塞 15s 常规用量同步循环。
+	go a.runOfficialQuotaLoop(ctx)
 
 	a.mu.RLock()
 	scanSec := a.cfg.ScanIntervalSec
@@ -287,6 +303,59 @@ func (a *Agent) StartBackground(ctx context.Context) {
 			}
 		}
 	}()
+}
+
+// runOfficialQuotaLoop 在独立协程中按 5 分钟周期异步只读采集官方共享池配额，采集成功后立刻触发同步上报。
+func (a *Agent) runOfficialQuotaLoop(ctx context.Context) {
+	defer func() {
+		a.mu.Lock()
+		a.officialLoopRunning = false
+		a.mu.Unlock()
+	}()
+
+	interval := a.officialQuotaInterval
+	if interval <= 0 {
+		interval = 5 * time.Minute
+	}
+
+	collectAndPush := func() {
+		a.mu.RLock()
+		paused := a.cfg.Paused
+		extraDirs := append([]string(nil), a.cfg.ExtraDirs...)
+		boundAccounts, _, _ := a.cfg.EffectiveAccountFilterWithState(a.state)
+		a.mu.RUnlock()
+		if paused {
+			return
+		}
+		serverURL, token := a.activeCredentials()
+		if serverURL == "" || token == "" || len(boundAccounts) == 0 {
+			return
+		}
+		records := a.collectOfficialQuotasIfDue(ctx, extraDirs, boundAccounts)
+		if len(records) == 0 {
+			return
+		}
+		a.mu.Lock()
+		a.pendingOfficialQuotas = records
+		a.mu.Unlock()
+		if err := a.SyncOnce(); err != nil {
+			a.logf("官方共享池配额暂存待重传（下次同步周期自动补传）: %v", err)
+		}
+	}
+
+	// 启动后立即执行一次异步采集
+	collectAndPush()
+
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			collectAndPush()
+		}
+	}
 }
 
 // ReloadConfigIfChanged 检测用户配置文件变更（mtime 与内容摘要），变更时自动热加载并重评本地过滤队列。
@@ -795,7 +864,7 @@ func (a *Agent) SyncOnce() error {
 
 	// 暂停上报（个人号模式）时仅发送空心跳告知“已暂停”，绝不向拼车账本上传任何用量数据。
 	if paused {
-		memberName, err := a.postIngest(serverURL, token, nil, nil, hbMeta)
+		ingestRes, err := a.postIngest(serverURL, token, nil, nil, hbMeta)
 		if err != nil {
 			a.mu.Lock()
 			a.remoteConnected = false
@@ -805,8 +874,8 @@ func (a *Agent) SyncOnce() error {
 		}
 		a.mu.Lock()
 		a.remoteConnected = true
-		if memberName != "" && a.state != nil {
-			a.state.MemberName = memberName
+		if ingestRes.MemberName != "" && a.state != nil {
+			a.state.MemberName = ingestRes.MemberName
 		}
 		a.lastSyncAt = time.Now().UTC().Format(time.RFC3339)
 		a.lastSyncError = ""
@@ -814,8 +883,14 @@ func (a *Agent) SyncOnce() error {
 		return nil
 	}
 
-	// 3. 低频只读采集官方共享池配额（每 5 分钟及首次同步时，严格校验本机 AGY CLI 账号与绑定邮箱一致防串号）。
-	officialQuotas := a.collectOfficialQuotasIfDue(extraDirs, boundAccounts)
+	// 3. 取出待上传的官方共享池配额快照（后台异步循环已采集时直接消费；单独调用 SyncOnce 时按 5 分钟节流同步采集）。
+	a.mu.RLock()
+	loopRunning := a.officialLoopRunning
+	officialQuotas := append([]scanner.OfficialQuotaRecord(nil), a.pendingOfficialQuotas...)
+	a.mu.RUnlock()
+	if !loopRunning && len(officialQuotas) == 0 {
+		officialQuotas = a.collectOfficialQuotasIfDue(context.Background(), extraDirs, boundAccounts)
+	}
 
 	sentAny := false
 	for {
@@ -882,13 +957,14 @@ func (a *Agent) SyncOnce() error {
 			}
 		}
 
-		if !sentAny && len(officialQuotas) > 0 {
+		sendingOfficial := !sentAny && len(officialQuotas) > 0
+		if sendingOfficial {
 			hbMeta.OfficialQuotas = officialQuotas
 		} else {
 			hbMeta.OfficialQuotas = nil
 		}
 
-		memberName, err := a.postIngest(serverURL, token, usagePayload, rlPayload, hbMeta)
+		ingestRes, err := a.postIngest(serverURL, token, usagePayload, rlPayload, hbMeta)
 		if err != nil {
 			a.mu.Lock()
 			a.remoteConnected = false
@@ -900,10 +976,18 @@ func (a *Agent) SyncOnce() error {
 		_ = a.store.MarkUsageSynced(usageIDs)
 		_ = a.store.MarkRateLimitsSynced(rlIDs)
 
+		if sendingOfficial {
+			a.mu.Lock()
+			a.pendingOfficialQuotas = nil
+			a.mu.Unlock()
+			detail := fmt.Sprintf("已上报 %d 个配额桶（服务端更新 %d 个）", len(officialQuotas), ingestRes.OfficialQuotasUpdated)
+			a.recordOfficialQuotaOutcome("ok", detail, len(officialQuotas), true)
+		}
+
 		a.mu.Lock()
 		a.remoteConnected = true
-		if memberName != "" && a.state != nil {
-			a.state.MemberName = memberName
+		if ingestRes.MemberName != "" && a.state != nil {
+			a.state.MemberName = ingestRes.MemberName
 		}
 		a.lastSyncAt = time.Now().UTC().Format(time.RFC3339)
 		a.lastSyncError = ""
@@ -1032,48 +1116,113 @@ func InspectStatus(res config.ResolveConfigResult, cfg *config.AgentConfig, st *
 		BoundAt:            st.BoundAt,
 		DetectedEmail:      detected.Email,
 		DetectedSource:     detected.Source,
-		EffectiveBound:     boundAccounts,
-		EffectiveStrict:    strict,
-		AccountMatchStatus: matchStatus,
-		SyncStats:          syncStats,
-		Sources:            sources,
+		EffectiveBound:           boundAccounts,
+		EffectiveStrict:          strict,
+		AccountMatchStatus:       matchStatus,
+		AgyCLIPath:               scanner.ResolveAgyBinaryPath(),
+		LastOfficialQuotaAt:      st.LastOfficialQuotaAt,
+		LastOfficialQuotaStatus:  st.LastOfficialQuotaStatus,
+		LastOfficialQuotaDetail:  st.LastOfficialQuotaDetail,
+		LastOfficialQuotaBuckets: st.LastOfficialQuotaBuckets,
+		SyncStats:                syncStats,
+		Sources:                  sources,
+	}
+}
+
+func (a *Agent) recordOfficialQuotaOutcome(status, detail string, buckets int, alwaysLog bool) {
+	nowStr := a.nowFunc().UTC().Format(time.RFC3339)
+	logKey := status + "|" + detail
+
+	a.mu.Lock()
+	shouldLog := alwaysLog || a.lastOfficialLogKey != logKey
+	a.lastOfficialLogKey = logKey
+	var stateToSave *config.AgentState
+	if a.state != nil {
+		a.state.LastOfficialQuotaAt = nowStr
+		a.state.LastOfficialQuotaStatus = status
+		a.state.LastOfficialQuotaDetail = detail
+		a.state.LastOfficialQuotaBuckets = buckets
+		if a.statePath != "" {
+			cp := *a.state
+			stateToSave = &cp
+		}
+	}
+	a.mu.Unlock()
+
+	if stateToSave != nil {
+		_ = config.SaveAgentState(a.statePath, stateToSave)
+	}
+	if shouldLog {
+		if status == "ok" {
+			a.logf("官方共享池配额同步成功：%s", detail)
+		} else {
+			a.logf("官方共享池配额未上报（%s）：%s", status, detail)
+		}
 	}
 }
 
 // collectOfficialQuotasIfDue 按 5 分钟节流以只读方式执行 `agy usage --json`，
 // 并强制校验本机活跃 AGY CLI 账号邮箱与用户绑定邮箱严格一致后才返回快照（防串号污染拼车共享池）。
-func (a *Agent) collectOfficialQuotasIfDue(extraDirs []string, boundAccounts []string) []scanner.OfficialQuotaRecord {
+func (a *Agent) collectOfficialQuotasIfDue(ctx context.Context, extraDirs []string, boundAccounts []string) []scanner.OfficialQuotaRecord {
 	if len(boundAccounts) == 0 {
 		return nil
 	}
 	nowUTC := a.nowFunc().UTC()
 
 	a.mu.Lock()
+	if a.officialCollectRunning {
+		a.mu.Unlock()
+		return nil
+	}
 	if !a.lastOfficialAttemptAt.IsZero() && nowUTC.Sub(a.lastOfficialAttemptAt) < a.officialQuotaInterval {
 		a.mu.Unlock()
 		return nil
 	}
 	a.lastOfficialAttemptAt = nowUTC
+	a.officialCollectRunning = true
 	a.mu.Unlock()
 
-	// 执行前快检：若已明确识别到 CLI 登录的是其他账号，直接跳过不拉起进程。
+	defer func() {
+		a.mu.Lock()
+		a.officialCollectRunning = false
+		a.mu.Unlock()
+	}()
+
+	// 执行前刷新并快检：若已明确识别到 CLI 登录的是其他账号，直接跳过不拉起进程。
+	a.accountResolver.Refresh(a.defaultRoots, extraDirs)
 	preCLI := a.accountResolver.CLIAccountEmail()
 	if preCLI != "" && !scanner.MatchesBoundAccounts(preCLI, boundAccounts, true) {
+		a.recordOfficialQuotaOutcome("skipped_account_mismatch", "本机 AGY CLI 活跃账号与绑定邮箱不一致（防串号跳过）", 0, false)
 		return nil
 	}
 
-	records := scanner.CollectOfficialQuotas(a.officialQuotaRunner, nowUTC)
-	if len(records) == 0 {
+	records, err := scanner.CollectOfficialQuotasWithError(ctx, a.officialQuotaRunner, nowUTC)
+	if err != nil {
+		if errors.Is(err, scanner.ErrAgyNotFound) {
+			a.recordOfficialQuotaOutcome("skipped_not_found", "未找到 agy CLI 可执行文件（已跳过，不影响正常上报）", 0, false)
+		} else {
+			a.recordOfficialQuotaOutcome("failed", fmt.Sprintf("执行 agy usage --json 失败（已跳过）: %v", err), 0, false)
+		}
 		return nil
 	}
 
 	// 执行后刷新 CLI 认证日志（`agy usage --json` 本身会写入当次认证账号），严格要求检测到的 CLI 账号与绑定邮箱一致。
 	a.accountResolver.Refresh(a.defaultRoots, extraDirs)
 	postCLI := a.accountResolver.CLIAccountEmail()
-	if postCLI == "" || !scanner.MatchesBoundAccounts(postCLI, boundAccounts, true) {
+	if postCLI == "" {
+		a.recordOfficialQuotaOutcome("skipped_account_unknown", "未从本机 AGY CLI 日志识别到活跃邮箱（防串号跳过）", 0, false)
+		return nil
+	}
+	if !scanner.MatchesBoundAccounts(postCLI, boundAccounts, true) {
+		a.recordOfficialQuotaOutcome("skipped_account_mismatch", "本机 AGY CLI 活跃账号与绑定邮箱不一致（防串号跳过）", 0, false)
 		return nil
 	}
 	return records
+}
+
+type ingestResult struct {
+	MemberName            string
+	OfficialQuotasUpdated int
 }
 
 type ingestHeartbeatMeta struct {
@@ -1089,7 +1238,7 @@ func (a *Agent) postIngest(
 	usage []scanner.UsageRecord,
 	limits []scanner.RateLimitRecord,
 	meta ingestHeartbeatMeta,
-) (string, error) {
+) (ingestResult, error) {
 	payload := map[string]any{
 		"agent_version":  version.Version,
 		"agent_os":       runtime.GOOS + "/" + runtime.GOARCH,
@@ -1109,18 +1258,18 @@ func (a *Agent) postIngest(
 	}
 	bodyBytes, err := json.Marshal(payload)
 	if err != nil {
-		return "", err
+		return ingestResult{}, err
 	}
 	req, err := http.NewRequest(http.MethodPost, serverURL+"/api/ingest", bytes.NewReader(bodyBytes))
 	if err != nil {
-		return "", err
+		return ingestResult{}, err
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Authorization", "Bearer "+token)
 
 	resp, err := a.httpClient.Do(req)
 	if err != nil {
-		return "", fmt.Errorf("连接服务端失败: %w", err)
+		return ingestResult{}, fmt.Errorf("连接服务端失败: %w", err)
 	}
 	defer resp.Body.Close()
 
@@ -1134,14 +1283,18 @@ func (a *Agent) postIngest(
 		if errObj.Error != "" {
 			msg = fmt.Sprintf("服务端拒绝 (%d): %s", resp.StatusCode, errObj.Error)
 		}
-		return "", &httpStatusError{StatusCode: resp.StatusCode, Message: msg}
+		return ingestResult{}, &httpStatusError{StatusCode: resp.StatusCode, Message: msg}
 	}
 
 	var okObj struct {
-		MemberName string `json:"member_name"`
+		MemberName            string `json:"member_name"`
+		OfficialQuotasUpdated int    `json:"official_quotas_updated"`
 	}
 	_ = json.Unmarshal(respBytes, &okObj)
-	return okObj.MemberName, nil
+	return ingestResult{
+		MemberName:            okObj.MemberName,
+		OfficialQuotasUpdated: okObj.OfficialQuotasUpdated,
+	}, nil
 }
 
 func stringSlicesEqual(a, b []string) bool {

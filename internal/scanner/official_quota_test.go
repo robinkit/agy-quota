@@ -1,6 +1,10 @@
 package scanner
 
 import (
+	"context"
+	"errors"
+	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
@@ -48,5 +52,64 @@ func TestParseOfficialQuotaJSONWhitelistAndValidation(t *testing.T) {
 	}
 	if bad := ParseOfficialQuotaJSON([]byte(`not json`), obs); len(bad) != 0 {
 		t.Fatalf("invalid json should return empty, got %+v", bad)
+	}
+}
+
+func TestAgyFallbackCandidatesCrossPlatform(t *testing.T) {
+	winEnv := func(k string) string {
+		switch k {
+		case "LOCALAPPDATA":
+			return `C:\Users\Tester\AppData\Local`
+		case "USERPROFILE":
+			return `C:\Users\Tester`
+		default:
+			return ""
+		}
+	}
+	winCands := AgyFallbackCandidates("windows", `C:\Users\Tester`, winEnv)
+	if len(winCands) < 2 {
+		t.Fatalf("expected deduplicated windows fallback candidates, got %v", winCands)
+	}
+	if !strings.HasSuffix(strings.ToLower(filepath.ToSlash(winCands[0])), "/appdata/local/agy/bin/agy.exe") {
+		t.Fatalf("expected LOCALAPPDATA agy.exe first on windows, got %v", winCands)
+	}
+
+	macCands := AgyFallbackCandidates("darwin", "/Users/tester", func(string) string { return "" })
+	joined := strings.Join(func() []string {
+		out := make([]string, len(macCands))
+		for i, c := range macCands {
+			out[i] = filepath.ToSlash(c)
+		}
+		return out
+	}(), ",")
+	for _, want := range []string{"/Users/tester/.local/bin/agy", "/usr/local/bin/agy", "/opt/homebrew/bin/agy"} {
+		if !strings.Contains(joined, want) {
+			t.Fatalf("expected %s in darwin/linux candidates, got %v", want, macCands)
+		}
+	}
+}
+
+func TestCollectOfficialQuotasWithErrorReporting(t *testing.T) {
+	obs := time.Date(2026, 12, 24, 1, 0, 0, 0, time.UTC)
+
+	_, err := CollectOfficialQuotasWithError(context.Background(), func(ctx context.Context) ([]byte, error) {
+		return nil, ErrAgyNotFound
+	}, obs)
+	if !errors.Is(err, ErrAgyNotFound) {
+		t.Fatalf("expected ErrAgyNotFound, got %v", err)
+	}
+
+	_, err = CollectOfficialQuotasWithError(context.Background(), func(ctx context.Context) ([]byte, error) {
+		return []byte("   "), nil
+	}, obs)
+	if err == nil || !strings.Contains(err.Error(), "空输出") {
+		t.Fatalf("expected empty output error, got %v", err)
+	}
+
+	_, err = CollectOfficialQuotasWithError(context.Background(), func(ctx context.Context) ([]byte, error) {
+		return []byte(`{"status":"SUCCESS","command":{"data":{"groups":[]}}}`), nil
+	}, obs)
+	if err == nil || !strings.Contains(err.Error(), "白名单") {
+		t.Fatalf("expected no valid bucket error, got %v", err)
 	}
 }

@@ -478,6 +478,16 @@ func runStatus(args []string) {
 		fmt.Println("本机 AGY 邮箱: 未检测到（请确认 Antigravity / Orca 已登录）")
 	}
 	fmt.Printf("邮箱匹配:      %s（严格过滤：%v）\n", formatMatchStatus(rep.AccountMatchStatus), rep.EffectiveStrict)
+	if rep.AgyCLIPath != "" {
+		fmt.Printf("agy CLI 路径:  %s\n", rep.AgyCLIPath)
+	} else {
+		fmt.Println("agy CLI 路径:  未发现（不影响常规 Token 上报，安装 agy CLI 后可自动校准官方百分比）")
+	}
+	if rep.LastOfficialQuotaStatus != "" {
+		fmt.Printf("官方配额同步:  %s（时间：%s）\n", rep.LastOfficialQuotaDetail, rep.LastOfficialQuotaAt)
+	} else {
+		fmt.Println("官方配额同步:  尚未执行（启动 agent 后每 5 分钟异步采集一次）")
+	}
 
 	fmt.Println("------------------------------------------------------------------")
 	fmt.Printf("本地缓存库: %s\n", rep.DBPath)

@@ -2,7 +2,12 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { assert, mockHost, mountWorker, test } from 'orca/testing'
-import { isAllowedOfficialBucket, parseOfficialQuotaJson } from './official-quota'
+import {
+  getAgyFallbackCandidates,
+  isAllowedOfficialBucket,
+  parseOfficialQuotaJson,
+  resolveAgyBinaryPath
+} from './official-quota'
 import { createWorkerActivation, deactivate } from './worker'
 
 const SAMPLE_AGY_USAGE = JSON.stringify({
@@ -58,6 +63,33 @@ test('parseOfficialQuotaJson 仅提取白名单桶并校验比例与时间', () 
 
   assert.deepEqual(parseOfficialQuotaJson('{"status":"ERROR"}', observedMs), [])
   assert.deepEqual(parseOfficialQuotaJson('not-json', observedMs), [])
+})
+
+test('resolveAgyBinaryPath 在 PATH 缺失时自动回退至跨平台常见安装路径', () => {
+  const winHit = 'C:\\Users\\Tester\\AppData\\Local\\agy\\bin\\agy.exe'
+  const winResolved = resolveAgyBinaryPath({
+    platform: 'win32',
+    homeDir: 'C:\\Users\\Tester',
+    env: { PATH: '', LOCALAPPDATA: 'C:\\Users\\Tester\\AppData\\Local' },
+    existsSync: (p) => p.toLowerCase() === winHit.toLowerCase()
+  })
+  assert.equal(winResolved.toLowerCase(), winHit.toLowerCase())
+
+  const macCands = getAgyFallbackCandidates({
+    platform: 'darwin',
+    homeDir: '/Users/tester',
+    env: {}
+  })
+  assert.equal(macCands.includes('/Users/tester/.local/bin/agy'), true)
+  assert.equal(macCands.includes('/opt/homebrew/bin/agy'), true)
+
+  const macResolved = resolveAgyBinaryPath({
+    platform: 'darwin',
+    homeDir: '/Users/tester',
+    env: { PATH: '' },
+    existsSync: (p) => p === '/opt/homebrew/bin/agy'
+  })
+  assert.equal(macResolved, '/opt/homebrew/bin/agy')
 })
 
 test('Orca Worker 防串号保护：仅当 CLI 活跃账号与绑定邮箱一致时上报 official_quotas', async () => {

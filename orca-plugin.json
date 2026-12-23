@@ -2,7 +2,7 @@
   "manifestVersion": 2,
   "id": "agy-quota",
   "name": "AGY Quota",
-  "version": "0.5.0",
+  "version": "0.5.1",
   "description": "AGY 20x 拼车配额统计与后台自动上报插件：3 参数极简上车、常驻只读脱敏扫描本地 AGY/Orca 日志、自动同步官方共享池配额、右侧栏全队配额看板。",
   "license": "MIT",
   "repository": "https://github.com/robinkit/agy-quota",

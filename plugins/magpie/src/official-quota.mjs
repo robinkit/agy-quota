@@ -3,9 +3,13 @@
  */
 
 import { execFile } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 
 const ALLOWED_BUCKETS = new Set(['gemini-weekly', 'gemini-5h', '3p-weekly', '3p-5h']);
-const DEFAULT_TIMEOUT_MS = 10_000;
+/** 兼容 Windows 后台拉起 agy.exe 冷启动耗时（~36s），避免 10s 过早超时误杀。 */
+const DEFAULT_TIMEOUT_MS = 60_000;
 
 /**
  * 校验 bucket_id 是否在严格白名单内。
@@ -16,19 +20,108 @@ export function isAllowedOfficialBucket(bucketId) {
 }
 
 /**
- * 默认非阻塞只读执行 `agy usage --json`（10 秒超时；命令缺失或失败返回 null）。
+ * 返回跨平台 agy CLI 常见安装路径兜底列表（避免开机自启环境缺少用户 PATH 时找不到 agy）。
+ * @param {{ platform?: string, homeDir?: string, env?: Record<string, string | undefined> }} [opts]
+ */
+export function getAgyFallbackCandidates(opts = {}) {
+  const platform = opts.platform ?? process.platform;
+  const pathMod = platform === 'win32' ? path.win32 : path.posix;
+  const env = opts.env ?? process.env;
+  let home = opts.homeDir;
+  if (home === undefined) {
+    try {
+      home = os.homedir();
+    } catch {
+      home = '';
+    }
+  }
+
+  const raw = [];
+  if (platform === 'win32') {
+    const localAppData = String(env.LOCALAPPDATA ?? '').trim();
+    if (localAppData) raw.push(pathMod.join(localAppData, 'agy', 'bin', 'agy.exe'));
+    if (home) {
+      raw.push(pathMod.join(home, 'AppData', 'Local', 'agy', 'bin', 'agy.exe'));
+      raw.push(pathMod.join(home, '.local', 'bin', 'agy.exe'));
+    }
+    const userProfile = String(env.USERPROFILE ?? '').trim();
+    if (userProfile) raw.push(pathMod.join(userProfile, 'AppData', 'Local', 'agy', 'bin', 'agy.exe'));
+  } else {
+    if (home) raw.push(pathMod.join(home, '.local', 'bin', 'agy'));
+    raw.push('/usr/local/bin/agy', '/opt/homebrew/bin/agy', '/usr/bin/agy');
+  }
+
+  const out = [];
+  const seen = new Set();
+  for (const p of raw) {
+    const clean = pathMod.normalize(p);
+    const key = platform === 'win32' ? clean.toLowerCase() : clean;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(clean);
+  }
+  return out;
+}
+
+/**
+ * 优先从 PATH 查找 agy，未命中时按跨平台常见安装路径兜底。
+ * @param {{ platform?: string, homeDir?: string, env?: Record<string, string | undefined>, existsSync?: (p: string) => boolean }} [opts]
+ */
+export function resolveAgyBinaryPath(opts = {}) {
+  const platform = opts.platform ?? process.platform;
+  const pathMod = platform === 'win32' ? path.win32 : path.posix;
+  const env = opts.env ?? process.env;
+  const checkExists =
+    opts.existsSync ??
+    ((p) => {
+      try {
+        return fs.statSync(p).isFile();
+      } catch {
+        return false;
+      }
+    });
+
+  const pathVar = env.PATH || env.Path || '';
+  const sep = platform === 'win32' ? ';' : ':';
+  const names = platform === 'win32' ? ['agy.exe', 'agy.cmd', 'agy.bat', 'agy'] : ['agy'];
+  for (const dir of pathVar.split(sep)) {
+    const trimmed = dir.trim().replace(/^"|"$/g, '');
+    if (!trimmed) continue;
+    for (const name of names) {
+      const cand = pathMod.join(trimmed, name);
+      if (checkExists(cand)) return cand;
+    }
+  }
+
+  for (const cand of getAgyFallbackCandidates({ platform, homeDir: opts.homeDir, env })) {
+    if (checkExists(cand)) return cand;
+  }
+  return '';
+}
+
+/**
+ * 默认非阻塞只读执行 `agy usage --json`（60 秒超时；命令缺失或失败返回 null）。
  * @returns {Promise<string | null>}
  */
 export function defaultOfficialQuotaRunner() {
   return new Promise((resolve) => {
+    const binPath = resolveAgyBinaryPath();
+    if (!binPath) {
+      resolve(null);
+      return;
+    }
     try {
       execFile(
-        'agy',
+        binPath,
         ['usage', '--json'],
         {
           timeout: DEFAULT_TIMEOUT_MS,
           maxBuffer: 512 * 1024,
           windowsHide: true,
+          env: {
+            ...process.env,
+            AGY_CLI_DISABLE_AUTO_UPDATE: '1',
+          },
         },
         (err, stdout) => {
           if (err || !stdout) {

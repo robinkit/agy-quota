@@ -6,7 +6,7 @@
 
 ---
 
-## 核心特性（v0.5.0）
+## 核心特性（v0.5.1）
 
 - **三合一单仓库**：一个仓库同时提供 **独立 Go 单二进制**（服务端 + 无头采集器）、**Orca 右侧栏插件** 与 **Magpie 页面插件**，三端共用同一套协议、3 参数语义与严格隐私脱敏规则。
 - **官方 `agy usage --json` 共享池实时校准**：Google One Ultra 20x 家庭组所有成员共享同一个池子。任意客户端每 5 分钟以纯只读、短超时方式尝试执行 `agy usage --json`（并严格校验本机活跃 AGY CLI 邮箱与绑定邮箱一致，防止切换私人小号时污染拼车池），将官方真实剩余百分比与精确重置时间同步至服务端。
@@ -170,7 +170,7 @@ orca plugin release-entry . --json
 
 ```powershell
 # Windows PowerShell
-.\scripts\build-release.ps1 -Version 0.5.0
+.\scripts\build-release.ps1 -Version 0.5.1
 ```
 
 ---

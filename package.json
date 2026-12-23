@@ -1,6 +1,6 @@
 {
   "name": "agy-quota",
-  "version": "0.5.0",
+  "version": "0.5.1",
   "description": "AGY Quota unified package: read-only local Antigravity usage collector, official shared-pool quota sync, and team dashboard plugin for Magpie.",
   "type": "module",
   "main": "./plugins/magpie/index.mjs",

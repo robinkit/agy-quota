@@ -68,6 +68,10 @@ type AgentState struct {
 	RemoteStrictAccountMatch *bool    `json:"remote_strict_account_match,omitempty"`
 	RemoteConfigSyncedAt     string   `json:"remote_config_synced_at,omitempty"`
 	BoundAt                  string   `json:"bound_at,omitempty"`
+	LastOfficialQuotaAt      string   `json:"last_official_quota_at,omitempty"`
+	LastOfficialQuotaStatus  string   `json:"last_official_quota_status,omitempty"`
+	LastOfficialQuotaDetail  string   `json:"last_official_quota_detail,omitempty"`
+	LastOfficialQuotaBuckets int      `json:"last_official_quota_buckets,omitempty"`
 }
 
 // ResolveConfigOptions 用于按优先级定位配置文件（支持测试注入路径）。

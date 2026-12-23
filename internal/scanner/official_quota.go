@@ -3,11 +3,23 @@ package scanner
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"math"
+	"os"
 	"os/exec"
+	"path/filepath"
+	"runtime"
 	"strings"
 	"time"
 )
+
+// DefaultOfficialQuotaTimeout 为执行只读命令 `agy usage --json` 的默认超时。
+// 实测 Windows 下由 Go 后台进程拉起 `agy.exe` 冷启动可达 ~36s，设为 60s 以避免误杀。
+const DefaultOfficialQuotaTimeout = 60 * time.Second
+
+// ErrAgyNotFound 表示在 PATH 与常见安装目录中均未找到 agy CLI 可执行文件。
+var ErrAgyNotFound = errors.New("未找到 agy CLI 可执行文件")
 
 // OfficialQuotaRecord 表示通过只读命令 `agy usage --json` 采集到的单条白名单官方配额快照。
 type OfficialQuotaRecord struct {
@@ -20,10 +32,87 @@ type OfficialQuotaRecord struct {
 // OfficialQuotaRunner 定义执行 `agy usage --json` 的函数签名（便于测试注入）。
 type OfficialQuotaRunner func(ctx context.Context) ([]byte, error)
 
-// DefaultOfficialQuotaRunner 以纯只读、短超时方式执行 `agy usage --json`。
+// AgyFallbackCandidates 返回不同操作系统下 agy CLI 的常见安装路径（用于开机自启等缺少用户 PATH 的场景兜底）。
+func AgyFallbackCandidates(goos, homeDir string, getenv func(string) string) []string {
+	if getenv == nil {
+		getenv = os.Getenv
+	}
+	var cands []string
+	add := func(p string) {
+		p = strings.TrimSpace(p)
+		if p != "" {
+			cands = append(cands, p)
+		}
+	}
+
+	if goos == "windows" {
+		if localAppData := strings.TrimSpace(getenv("LOCALAPPDATA")); localAppData != "" {
+			add(filepath.Join(localAppData, "agy", "bin", "agy.exe"))
+		}
+		if homeDir != "" {
+			add(filepath.Join(homeDir, "AppData", "Local", "agy", "bin", "agy.exe"))
+			add(filepath.Join(homeDir, ".local", "bin", "agy.exe"))
+		}
+		if userProfile := strings.TrimSpace(getenv("USERPROFILE")); userProfile != "" && !strings.EqualFold(userProfile, homeDir) {
+			add(filepath.Join(userProfile, "AppData", "Local", "agy", "bin", "agy.exe"))
+		}
+	} else {
+		if homeDir != "" {
+			add(filepath.Join(homeDir, ".local", "bin", "agy"))
+		}
+		add("/usr/local/bin/agy")
+		add("/opt/homebrew/bin/agy")
+		add("/usr/bin/agy")
+	}
+
+	// 去重
+	out := make([]string, 0, len(cands))
+	seen := make(map[string]struct{}, len(cands))
+	for _, p := range cands {
+		key := filepath.Clean(p)
+		if goos == "windows" {
+			key = strings.ToLower(key)
+		}
+		if _, ok := seen[key]; ok {
+			continue
+		}
+		seen[key] = struct{}{}
+		out = append(out, filepath.Clean(p))
+	}
+	return out
+}
+
+// ResolveAgyBinaryPath 优先从 PATH 查找 agy，未命中时回退至跨平台常见安装目录。
+func ResolveAgyBinaryPath() string {
+	if p, err := exec.LookPath("agy"); err == nil && strings.TrimSpace(p) != "" {
+		return p
+	}
+	home, _ := os.UserHomeDir()
+	for _, cand := range AgyFallbackCandidates(runtime.GOOS, home, os.Getenv) {
+		if info, err := os.Stat(cand); err == nil && !info.IsDir() {
+			return cand
+		}
+	}
+	return ""
+}
+
+// DefaultOfficialQuotaRunner 以纯只读、隐藏窗口方式执行 `agy usage --json`。
 func DefaultOfficialQuotaRunner(ctx context.Context) ([]byte, error) {
-	cmd := exec.CommandContext(ctx, "agy", "usage", "--json")
-	return cmd.Output()
+	binPath := ResolveAgyBinaryPath()
+	if binPath == "" {
+		return nil, ErrAgyNotFound
+	}
+	cmd := exec.CommandContext(ctx, binPath, "usage", "--json")
+	configureHiddenProcess(cmd)
+	cmd.Env = append(os.Environ(), "AGY_CLI_DISABLE_AUTO_UPDATE=1")
+	out, err := cmd.Output()
+	if err != nil {
+		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+			return nil, fmt.Errorf("执行 agy usage --json 超时: %w", ctx.Err())
+		}
+		return nil, err
+	}
+	return out, nil
 }
 
 // IsAllowedOfficialBucket 判断 bucket_id 是否在严格白名单内。
@@ -114,17 +203,36 @@ func ParseOfficialQuotaJSON(raw []byte, observedAt time.Time) []OfficialQuotaRec
 	return out
 }
 
-// CollectOfficialQuotas 以 10 秒超时执行只读命令并解析结果；失败时静默返回 nil，绝不阻塞或影响主流程。
-func CollectOfficialQuotas(runner OfficialQuotaRunner, nowUTC time.Time) []OfficialQuotaRecord {
+// CollectOfficialQuotasWithError 以受控超时执行只读命令并解析结果，返回详细错误便于记录精简诊断日志。
+func CollectOfficialQuotasWithError(parentCtx context.Context, runner OfficialQuotaRunner, nowUTC time.Time) ([]OfficialQuotaRecord, error) {
 	if runner == nil {
 		runner = DefaultOfficialQuotaRunner
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	if parentCtx == nil {
+		parentCtx = context.Background()
+	}
+	ctx, cancel := context.WithTimeout(parentCtx, DefaultOfficialQuotaTimeout)
 	defer cancel()
 
 	raw, err := runner(ctx)
-	if err != nil || len(raw) == 0 {
+	if err != nil {
+		return nil, err
+	}
+	if len(strings.TrimSpace(string(raw))) == 0 {
+		return nil, errors.New("agy usage --json 返回空输出")
+	}
+	records := ParseOfficialQuotaJSON(raw, nowUTC)
+	if len(records) == 0 {
+		return nil, errors.New("agy usage --json 未包含有效的白名单配额桶")
+	}
+	return records, nil
+}
+
+// CollectOfficialQuotas 执行只读官方配额采集；失败时静默返回 nil，绝不阻塞或影响主流程。
+func CollectOfficialQuotas(runner OfficialQuotaRunner, nowUTC time.Time) []OfficialQuotaRecord {
+	records, err := CollectOfficialQuotasWithError(context.Background(), runner, nowUTC)
+	if err != nil {
 		return nil
 	}
-	return ParseOfficialQuotaJSON(raw, nowUTC)
+	return records
 }
