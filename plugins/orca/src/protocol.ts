@@ -93,6 +93,10 @@ export interface MemberCard {
   share_weight: number
   share_pct: number
   quota_cap_usd: number
+  effective_cap_usd?: number
+  effective_cap_source?: 'calibrated' | 'reference' | string
+  effective_used_pct?: number
+  reference_cap_usd?: number
   cost_usd: number
   team_share_pct: number
   quota_usage_pct: number
@@ -119,6 +123,8 @@ export interface PoolSummary {
   cost_usd: number
   cap_usd: number
   reference_cap_usd?: number
+  effective_cap_usd?: number
+  cap_source?: 'calibrated' | 'reference' | string
   cap_calibrated: boolean
   usage_pct_of_cap: number
   event_count: number
@@ -141,6 +147,8 @@ export interface PoolSummary {
 export interface TeamSummary {
   total_cost_usd: number
   pool_cap_usd: number
+  effective_pool_cap_usd?: number
+  effective_cap_source?: 'calibrated' | 'reference' | string
   cap_label: string
   cap_calibrated: boolean
   usage_pct_of_cap: number

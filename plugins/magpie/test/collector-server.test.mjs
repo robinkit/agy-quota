@@ -1258,3 +1258,86 @@ test('POST /api/sync-official 与 syncOfficialQuota 开关保存（防串号、�
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test('Magpie 成员卡片双比例口径：已校准优先显示实测均摊与参考对照，未校准回退参考均摊并按 75/95 分级', () => {
+  const appSource = fs.readFileSync(
+    path.resolve(path.dirname(new URL(import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, '$1')), '../page/app.js'),
+    'utf8',
+  );
+  const sandbox = {
+    URL,
+    URLSearchParams,
+    console,
+    setTimeout,
+    clearTimeout,
+    setInterval,
+    clearInterval,
+    Buffer,
+    TextDecoder,
+    globalThis: {},
+  };
+  sandbox.globalThis = sandbox;
+  vm.runInNewContext(appSource, sandbox);
+  const helpers = sandbox.__agyQuotaMagpiePage;
+  assert.ok(helpers && typeof helpers.resolveMemberQuota === 'function');
+  assert.ok(typeof helpers.renderMemberCard === 'function');
+
+  // 1. 已校准：实测均摊 $381.63，参考 $612.50，已用 44.32% (<75% -> ok)
+  const calMember = {
+    id: 1,
+    name: 'Alice',
+    email: 'alice@gmail.com',
+    is_self: true,
+    role: 'member',
+    device_count: 1,
+    share_pct: 25,
+    cost_usd: 169.13,
+    quota_cap_usd: 612.5,
+    quota_usage_pct: 27.61,
+    effective_cap_usd: 381.63,
+    effective_cap_source: 'calibrated',
+    effective_used_pct: 44.32,
+    reference_cap_usd: 612.5,
+    team_share_pct: 34.8,
+    quota_status: 'ok',
+    input_tokens: 100000,
+    cache_read_tokens: 300000,
+    output_tokens: 50000,
+    cache_hit_rate: 75,
+    event_count: 42,
+    heartbeat_status: 'online',
+    account_match_status: 'matched',
+    models: [],
+  };
+  const qCal = helpers.resolveMemberQuota(calMember);
+  assert.equal(qCal.isCalibrated, true);
+  assert.equal(qCal.effectiveCapUsd, 381.63);
+  assert.equal(qCal.referenceCapUsd, 612.5);
+  assert.equal(qCal.effectiveUsedPct, 44.32);
+  assert.equal(qCal.status, 'ok');
+
+  const htmlCal = helpers.renderMemberCard(calMember);
+  assert.ok(htmlCal.includes('实测均摊 ≈ $381.63'), '应主显实测均摊金额');
+  assert.ok(htmlCal.includes('参考 $612.50'), '应附注静态参考金额');
+  assert.ok(htmlCal.includes('个人实测额度进度'), '应标明个人实测额度进度');
+  assert.ok(htmlCal.includes('44.3%'), '应显示 effective_used_pct');
+  assert.ok(htmlCal.includes('34.8%'), '应显示占全队比例');
+  assert.ok(htmlCal.includes('fill-ok'), '<75% 应使用绿色 fill-ok');
+  assert.ok(htmlCal.includes('benchmark-line'), '占全队条应带均摊竖线');
+
+  // 2. 警戒区间 (75~95% -> warn) 与 超额区间 (>=95% -> over)
+  const htmlWarn = helpers.renderMemberCard({ ...calMember, effective_used_pct: 82.0, quota_status: 'warn' });
+  assert.ok(htmlWarn.includes('fill-warn'), '75~95% 应使用橙色 fill-warn');
+  const htmlOver = helpers.renderMemberCard({ ...calMember, effective_used_pct: 96.5, quota_status: 'over' });
+  assert.ok(htmlOver.includes('fill-danger'), '>=95% 应使用红色 fill-danger');
+
+  // 3. 未校准：回退静态参考 $612.50
+  const htmlRef = helpers.renderMemberCard({
+    ...calMember,
+    effective_cap_usd: 612.5,
+    effective_cap_source: 'reference',
+    effective_used_pct: 27.61,
+  });
+  assert.ok(htmlRef.includes('参考均摊 $612.50'));
+  assert.ok(htmlRef.includes('个人参考额度进度'));
+});

@@ -1016,8 +1016,15 @@ code {
 
 .member-cap {
   font-size: 11.5px;
-  color: var(--text-muted);
+  color: var(--text-secondary);
+  font-weight: 500;
   margin-top: 2px;
+}
+
+.member-cap-ref {
+  font-size: 10.5px;
+  color: var(--text-muted);
+  margin-top: 1px;
 }
 
 .token-strip {

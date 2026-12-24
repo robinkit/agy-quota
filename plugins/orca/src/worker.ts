@@ -249,12 +249,23 @@ export function buildStatusBarUpdate(params: {
     }
   }
 
-  const pct = Number.isFinite(selfCard.quota_usage_pct) ? selfCard.quota_usage_pct : 0
+  const pct =
+    typeof selfCard.effective_used_pct === 'number' && Number.isFinite(selfCard.effective_used_pct)
+      ? selfCard.effective_used_pct
+      : Number.isFinite(selfCard.quota_usage_pct)
+        ? selfCard.quota_usage_pct
+        : 0
+  const cap =
+    typeof selfCard.effective_cap_usd === 'number' &&
+    Number.isFinite(selfCard.effective_cap_usd) &&
+    selfCard.effective_cap_usd > 0
+      ? selfCard.effective_cap_usd
+      : selfCard.quota_cap_usd
   const teamPct = Number.isFinite(selfCard.team_share_pct) ? selfCard.team_share_pct : 0
   const tone: 'neutral' | 'warning' | 'danger' =
-    selfCard.quota_status === 'over' || pct > 100
+    selfCard.quota_status === 'over' || pct >= 95
       ? 'danger'
-      : selfCard.quota_status === 'warn' || pct >= 80
+      : selfCard.quota_status === 'warn' || pct >= 75
         ? 'warning'
         : 'neutral'
 
@@ -264,7 +275,7 @@ export function buildStatusBarUpdate(params: {
     icon: 'gauge',
     text: `AGY 7d ${pct.toFixed(0)}%`,
     tone,
-    tooltip: `AGY Quota (7d)：个人配额进度 ${pct.toFixed(1)}% ($${selfCard.cost_usd.toFixed(2)}/$${selfCard.quota_cap_usd.toFixed(2)}) · 占全队 ${teamPct.toFixed(1)}%`
+    tooltip: `AGY Quota (7d)：个人配额进度 ${pct.toFixed(1)}% ($${selfCard.cost_usd.toFixed(2)}/$${cap.toFixed(2)}) · 占全队 ${teamPct.toFixed(1)}%`
   }
 }
 

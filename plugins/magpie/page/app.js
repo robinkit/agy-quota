@@ -669,9 +669,40 @@
   }
 
   function renderQuotaStatusBadge(status, pct) {
-    if (status === 'over') return `<span class="badge badge-danger num">超均摊 ${fmtPct(pct)}</span>`;
-    if (status === 'warn') return `<span class="badge badge-warn num">接近上限 ${fmtPct(pct)}</span>`;
-    return `<span class="badge badge-ok num">健康 ${fmtPct(pct)}</span>`;
+    const p = Number(pct || 0);
+    if (status === 'over' || p >= 95) return `<span class="badge badge-danger num">接近/超额 ${fmtPct(p)}</span>`;
+    if (status === 'warn' || p >= 75) return `<span class="badge badge-warn num">偏高警戒 ${fmtPct(p)}</span>`;
+    return `<span class="badge badge-ok num">健康 ${fmtPct(p)}</span>`;
+  }
+
+  /** 解析成员真实可用额度（优先采用实测计算满池均摊，兼容未校准与旧版响应）。 */
+  function resolveMemberQuota(m) {
+    const hasEff = typeof m?.effective_cap_usd === 'number' && Number.isFinite(m.effective_cap_usd) && m.effective_cap_usd > 0;
+    const fallbackCap = Number(m?.quota_cap_usd || 0);
+    const effectiveCapUsd = hasEff ? m.effective_cap_usd : fallbackCap;
+    const referenceCapUsd =
+      typeof m?.reference_cap_usd === 'number' && Number.isFinite(m.reference_cap_usd) && m.reference_cap_usd > 0
+        ? m.reference_cap_usd
+        : fallbackCap;
+    const isCalibrated = m?.effective_cap_source === 'calibrated' && hasEff;
+    const effectiveUsedPct =
+      typeof m?.effective_used_pct === 'number' && Number.isFinite(m.effective_used_pct)
+        ? m.effective_used_pct
+        : effectiveCapUsd > 0
+          ? (Number(m?.cost_usd || 0) / effectiveCapUsd) * 100
+          : Number(m?.quota_usage_pct || 0);
+    const status = effectiveUsedPct >= 95 || m?.quota_status === 'over'
+      ? 'over'
+      : effectiveUsedPct >= 75 || m?.quota_status === 'warn'
+        ? 'warn'
+        : 'ok';
+    return {
+      effectiveCapUsd,
+      referenceCapUsd,
+      effectiveUsedPct,
+      isCalibrated,
+      status,
+    };
   }
 
   function renderMemberMatchBadge(m) {
@@ -683,11 +714,16 @@
   }
 
   function renderMemberCard(m) {
-    const fillCls = m.quota_status === 'over' ? 'fill-danger' : m.quota_status === 'warn' ? 'fill-warn' : 'fill-ok';
-    const quotaBarWidth = Math.min(100, Math.max(0, Number(m.quota_usage_pct || 0)));
+    const q = resolveMemberQuota(m);
+    const fillCls = q.status === 'over' ? 'fill-danger' : q.status === 'warn' ? 'fill-warn' : 'fill-ok';
+    const quotaBarWidth = Math.min(100, Math.max(0, q.effectiveUsedPct));
     const teamShareWidth = Math.min(100, Math.max(0, Number(m.team_share_pct || 0)));
     const benchPct = Math.min(96, Math.max(4, Number(m.share_pct || 25)));
     const emailDisplay = m.email || m.email_mask || '';
+    const capPrimaryHTML = q.isCalibrated
+      ? `<div class="member-cap num" title="按官方实时校准反推满池均摊">实测均摊 ≈ ${fmtUSD(q.effectiveCapUsd)}</div><div class="member-cap-ref num">参考 ${fmtUSD(q.referenceCapUsd)}</div>`
+      : `<div class="member-cap num">参考均摊 ${fmtUSD(q.effectiveCapUsd)}</div>`;
+    const personalLabel = q.isCalibrated ? '个人实测额度进度' : '个人参考额度进度';
     const modelsHTML =
       Array.isArray(m.models) && m.models.length > 0
         ? m.models
@@ -722,14 +758,14 @@
         </div>
         <div class="member-cost-box">
           <div class="member-cost num">${fmtUSD(m.cost_usd)}</div>
-          <div class="member-cap num">个人配额 ${fmtUSD(m.quota_cap_usd)}</div>
+          ${capPrimaryHTML}
         </div>
       </div>
 
       <div class="progress-wrap">
         <div class="progress-meta">
-          <span>个人均摊配额进度</span>
-          ${renderQuotaStatusBadge(m.quota_status, m.quota_usage_pct)}
+          <span>${personalLabel}</span>
+          ${renderQuotaStatusBadge(q.status, q.effectiveUsedPct)}
         </div>
         <div class="progress-track">
           <div class="progress-fill ${fillCls}" style="width: ${quotaBarWidth}%"></div>
@@ -812,22 +848,32 @@
         : '静态参考池';
     calBadge.className = anyOfficial || team.cap_calibrated ? 'badge badge-ok' : 'badge badge-neutral';
 
+    const teamEffCal =
+      team.effective_cap_source === 'calibrated' && Number(team.effective_pool_cap_usd || 0) > 0;
+    const teamEffCap = teamEffCal ? Number(team.effective_pool_cap_usd) : Number(team.pool_cap_usd || 0);
+    const teamEffPct =
+      teamEffCap > 0 ? (Number(team.total_cost_usd || 0) / teamEffCap) * 100 : Number(team.usage_pct_of_cap || 0);
+
     byId('team-total-cost').textContent = fmtUSD(team.total_cost_usd);
-    byId('team-cap-sub').textContent = `/ 参考 ${fmtUSD(team.pool_cap_usd)}`;
+    const capSubEl = byId('team-cap-sub');
+    capSubEl.textContent = teamEffCal
+      ? `/ 实测 ≈ ${fmtUSD(teamEffCap)}`
+      : `/ 参考 ${fmtUSD(team.pool_cap_usd)}`;
+    capSubEl.title = teamEffCal ? `静态参考满池 ${fmtUSD(team.pool_cap_usd)}` : '';
     byId('team-cap-label').textContent =
       state.pool === 'all' ? '全队已上报消耗（两池独立计额）' : team.cap_label || '总池子容量';
     byId('team-cap-pct').textContent =
       state.pool !== 'all' && team.official_available && team.official_remaining_pct !== undefined
         ? `剩余 ${fmtPct(team.official_remaining_pct)}`
-        : fmtPct(team.usage_pct_of_cap);
+        : fmtPct(teamEffPct);
 
     const teamPct =
       state.pool !== 'all' && team.official_available && team.official_used_pct !== undefined
         ? Math.min(100, Math.max(0, Number(team.official_used_pct || 0)))
-        : Math.min(100, Math.max(0, Number(team.usage_pct_of_cap || 0)));
+        : Math.min(100, Math.max(0, teamEffPct));
     const teamBar = byId('team-cap-bar');
     teamBar.style.width = `${teamPct}%`;
-    teamBar.className = `progress-fill ${teamPct >= 95 ? 'fill-danger' : teamPct >= 80 ? 'fill-warn' : 'fill-primary'}`;
+    teamBar.className = `progress-fill ${teamPct >= 95 ? 'fill-danger' : teamPct >= 75 ? 'fill-warn' : 'fill-primary'}`;
 
     const renderPoolRow = (poolData, valId, barId, metaId) => {
       const hasOfficial = Boolean(poolData.official_available && poolData.official_remaining_pct !== undefined);
@@ -1261,6 +1307,8 @@
     isInvalidTokenError,
     buildTokenReloadUrl,
     maybeAutoReloadOnInvalidToken,
+    resolveMemberQuota,
+    renderMemberCard,
   };
 
   if (typeof globalThis !== 'undefined') {

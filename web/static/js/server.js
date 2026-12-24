@@ -778,7 +778,7 @@ function renderPoolSummaryCard(poolKey, ps, badgeCls, badgeText, fillCls) {
   const remPct = Number(p.official_remaining_pct ?? 100);
   const usedPct = Number(p.official_used_pct ?? 0);
   const barPct = hasOfficial ? Math.min(100, Math.max(0, usedPct)) : Math.min(100, Math.max(0, Number(p.usage_pct_of_cap || 0)));
-  const effectiveFillCls = barPct >= 95 ? 'fill-danger' : barPct >= 80 ? 'fill-warn' : fillCls;
+  const effectiveFillCls = barPct >= 95 ? 'fill-danger' : barPct >= 75 ? 'fill-warn' : fillCls;
   const sourceBadge = hasOfficial
     ? isManualOfficial
       ? '<span class="badge badge-ok">手动填入官方 %</span>'
@@ -791,7 +791,7 @@ function renderPoolSummaryCard(poolKey, ps, badgeCls, badgeText, fillCls) {
     heroHtml = `
       <div class="pool-official-hero">
         <span class="metric-big num">剩余 ${fmtPct(remPct)}</span>
-        <span class="badge ${usedPct >= 95 ? 'badge-danger' : usedPct >= 80 ? 'badge-warn' : 'badge-neutral'} num">已用 ${fmtPct(usedPct)}</span>
+        <span class="badge ${usedPct >= 95 ? 'badge-danger' : usedPct >= 75 ? 'badge-warn' : 'badge-neutral'} num">已用 ${fmtPct(usedPct)}</span>
       </div>
     `;
     const resetText = p.official_reset_at
@@ -890,7 +890,11 @@ function renderDashboard(data) {
       ? '<span class="badge badge-ok">已手填官方校准</span>'
       : '<span class="badge badge-ok">已同步官方校准</span>'
     : '<span class="badge badge-neutral">静态参考模式</span>';
-  let teamSubLine = `官方参考合计 ${fmtUSD(team.pool_cap_usd)} · Gemini 与 Claude/GPT 独立计额`;
+  const teamEffCal =
+    team.effective_cap_source === 'calibrated' && Number(team.effective_pool_cap_usd || 0) > 0;
+  let teamSubLine = teamEffCal
+    ? `实测有效满池 ≈ ${fmtUSD(team.effective_pool_cap_usd)} · 官方参考 ${fmtUSD(team.pool_cap_usd)}`
+    : `官方参考合计 ${fmtUSD(team.pool_cap_usd)} · Gemini 与 Claude/GPT 独立计额`;
   if (state.pool !== 'all' && team.official_available && team.official_remaining_pct !== undefined) {
     const impliedTxt = team.implied_pool_usd ? ` · 实时计算 ${fmtUSD(team.implied_pool_usd)}` : '';
     teamSubLine = `官方剩余 ${fmtPct(team.official_remaining_pct)} · 官方参考 ${fmtUSD(team.pool_cap_usd)}${impliedTxt}`;

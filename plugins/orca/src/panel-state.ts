@@ -8,6 +8,7 @@ import {
   type ConnectionState,
   type DashboardPool,
   type DashboardWindow,
+  type MemberCard,
   type PluginSettings
 } from './protocol.ts'
 
@@ -19,14 +20,21 @@ export const WINDOW_OPTIONS: ReadonlyArray<{ value: DashboardWindow; label: stri
 ]
 
 export const POOL_OPTIONS: ReadonlyArray<{ value: DashboardPool; label: string }> = [
-  { value: 'all', label: '全部池子' },
-  { value: 'gemini', label: 'Gemini 池' },
-  { value: 'claude_gpt', label: 'Claude & GPT' }
+  { value: 'all', label: '全部' },
+  { value: 'gemini', label: 'Gemini' },
+  { value: 'claude_gpt', label: 'Claude' }
 ]
 
 export function formatUsd(amount: number): string {
   if (!Number.isFinite(amount) || amount <= 0) return '$0.00'
   if (amount < 0.01) return `$${amount.toFixed(4)}`
+  return `$${amount.toFixed(2)}`
+}
+
+export function formatUsdCompact(amount: number): string {
+  if (!Number.isFinite(amount) || amount <= 0) return '$0'
+  if (amount >= 100) return `$${Math.round(amount).toLocaleString('en-US')}`
+  if (Math.abs(amount - Math.round(amount)) < 0.005) return `$${Math.round(amount)}`
   return `$${amount.toFixed(2)}`
 }
 
@@ -50,9 +58,73 @@ export function clampProgressPct(pct: number): number {
 }
 
 export function resolveProgressTone(pct: number, status?: string): 'ok' | 'warn' | 'over' {
-  if (status === 'over' || pct > 100) return 'over'
-  if (status === 'warn' || pct >= 80) return 'warn'
+  if (status === 'over' || pct >= 95) return 'over'
+  if (status === 'warn' || pct >= 75) return 'warn'
   return 'ok'
+}
+
+export interface ResolvedMemberQuota {
+  effectiveCapUsd: number
+  referenceCapUsd: number
+  effectiveUsedPct: number
+  isCalibrated: boolean
+  tone: 'ok' | 'warn' | 'over'
+  personalLabel: string
+  teamSharePct: number
+  benchmarkPct: number
+}
+
+/** 统一解析成员真实可用额度与双比例（优先采用实测满池均摊，兼容旧版静态参考响应）。 */
+export function resolveMemberEffectiveQuota(member: MemberCard): ResolvedMemberQuota {
+  const hasEffectiveCap =
+    typeof member.effective_cap_usd === 'number' &&
+    Number.isFinite(member.effective_cap_usd) &&
+    member.effective_cap_usd > 0
+  const fallbackCap = Number.isFinite(member.quota_cap_usd) && member.quota_cap_usd > 0 ? member.quota_cap_usd : 0
+  const effectiveCapUsd = hasEffectiveCap ? member.effective_cap_usd! : fallbackCap
+  const referenceCapUsd =
+    typeof member.reference_cap_usd === 'number' &&
+    Number.isFinite(member.reference_cap_usd) &&
+    member.reference_cap_usd > 0
+      ? member.reference_cap_usd
+      : fallbackCap
+  const isCalibrated = member.effective_cap_source === 'calibrated' && hasEffectiveCap
+  const effectiveUsedPct =
+    typeof member.effective_used_pct === 'number' && Number.isFinite(member.effective_used_pct)
+      ? member.effective_used_pct
+      : effectiveCapUsd > 0
+        ? (member.cost_usd / effectiveCapUsd) * 100
+        : Number.isFinite(member.quota_usage_pct)
+          ? member.quota_usage_pct
+          : 0
+  const tone = resolveProgressTone(effectiveUsedPct, member.quota_status)
+  const teamSharePct = Number.isFinite(member.team_share_pct) ? member.team_share_pct : 0
+  const sharePct = Number.isFinite(member.share_pct) && member.share_pct > 0 ? member.share_pct : 25
+  const benchmarkPct = Math.min(96, Math.max(4, sharePct))
+
+  return {
+    effectiveCapUsd,
+    referenceCapUsd,
+    effectiveUsedPct,
+    isCalibrated,
+    tone,
+    personalLabel: isCalibrated ? '个人实测额度' : '个人参考额度',
+    teamSharePct,
+    benchmarkPct
+  }
+}
+
+export function formatSelfFocusTitle(win: DashboardWindow): string {
+  switch (win) {
+    case '5h':
+      return '我的 5h 配额'
+    case 'today':
+      return '我的今日配额'
+    case '30d':
+      return '我的 30d 配额'
+    default:
+      return '我的本周配额'
+  }
 }
 
 export function formatConnectionBadge(

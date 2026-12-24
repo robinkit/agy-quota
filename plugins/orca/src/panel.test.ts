@@ -7,14 +7,18 @@ import {
   formatHeartbeatLabel,
   formatPercent,
   formatRelativeTime,
+  formatSelfFocusTitle,
   formatTokensCompact,
   formatUsd,
+  formatUsdCompact,
+  POOL_OPTIONS,
+  resolveMemberEffectiveQuota,
   resolveProgressTone,
   shouldAutoExpandConfig,
   validateCoreConfigForm
 } from './panel-state'
 import { PANEL_CSS } from './panel-styles'
-import { DEFAULT_SETTINGS, formatOfficialQuotaSummary } from './protocol'
+import { DEFAULT_SETTINGS, formatOfficialQuotaSummary, type MemberCard } from './protocol'
 
 test('validateCoreConfigForm 正确校验并规范化 3 参数表单', () => {
   const ok = validateCoreConfigForm({
@@ -55,8 +59,87 @@ test('格式化函数与进度条色调边界正确', () => {
   assert.equal(clampProgressPct(-5), 0)
   assert.equal(clampProgressPct(135), 100)
   assert.equal(resolveProgressTone(50), 'ok')
+  assert.equal(resolveProgressTone(74.9), 'ok')
+  assert.equal(resolveProgressTone(75), 'warn')
   assert.equal(resolveProgressTone(85), 'warn')
+  assert.equal(resolveProgressTone(94.9), 'warn')
+  assert.equal(resolveProgressTone(95), 'over')
   assert.equal(resolveProgressTone(105), 'over')
+  assert.equal(formatUsdCompact(1526.5), '$1,527')
+  assert.equal(formatUsdCompact(381.63), '$382')
+  assert.equal(formatUsdCompact(50), '$50')
+  assert.equal(formatUsdCompact(12.5), '$12.50')
+  assert.equal(formatSelfFocusTitle('7d'), '我的本周配额')
+  assert.equal(formatSelfFocusTitle('5h'), '我的 5h 配额')
+  assert.deepEqual(
+    POOL_OPTIONS.map((o) => o.label),
+    ['全部', 'Gemini', 'Claude']
+  )
+})
+
+test('resolveMemberEffectiveQuota 在已校准与未校准状态下精确解析双比例口径', () => {
+  const baseMember: MemberCard = {
+    id: 1,
+    name: 'Alice',
+    device_count: 1,
+    is_self: true,
+    role: 'member',
+    enabled: true,
+    share_weight: 1,
+    share_pct: 25,
+    quota_cap_usd: 612.5,
+    cost_usd: 169.13,
+    team_share_pct: 34.8,
+    quota_usage_pct: 27.61,
+    quota_status: 'ok',
+    input_tokens: 1000,
+    cache_read_tokens: 2000,
+    output_tokens: 500,
+    cache_hit_rate: 66.7,
+    event_count: 120,
+    heartbeat_status: 'online',
+    last_heartbeat_at: '2026-12-24T00:00:00Z',
+    agent_version: '0.5.6',
+    agent_os: 'windows/amd64',
+    account_match_status: 'matched',
+    account_masked: 'al***@gmail.com',
+    filtered_count: 0
+  }
+
+  // 1. 已校准：优先采用实测均摊额度 $381.63 与 effective_used_pct=44.32%
+  const calibrated = resolveMemberEffectiveQuota({
+    ...baseMember,
+    effective_cap_usd: 381.63,
+    effective_cap_source: 'calibrated',
+    effective_used_pct: 44.32,
+    reference_cap_usd: 612.5
+  })
+  assert.equal(calibrated.isCalibrated, true)
+  assert.equal(calibrated.effectiveCapUsd, 381.63)
+  assert.equal(calibrated.referenceCapUsd, 612.5)
+  assert.equal(calibrated.effectiveUsedPct, 44.32)
+  assert.equal(calibrated.personalLabel, '个人实测额度')
+  assert.equal(calibrated.tone, 'ok')
+  assert.equal(calibrated.teamSharePct, 34.8)
+  assert.equal(calibrated.benchmarkPct, 25)
+
+  // 2. 未校准：回退静态参考均摊 $612.50
+  const reference = resolveMemberEffectiveQuota({
+    ...baseMember,
+    effective_cap_usd: 612.5,
+    effective_cap_source: 'reference',
+    effective_used_pct: 27.61,
+    reference_cap_usd: 612.5
+  })
+  assert.equal(reference.isCalibrated, false)
+  assert.equal(reference.effectiveCapUsd, 612.5)
+  assert.equal(reference.personalLabel, '个人参考额度')
+
+  // 3. 兼容旧服务端（不含新字段）：自动回退 quota_cap_usd
+  const legacy = resolveMemberEffectiveQuota(baseMember)
+  assert.equal(legacy.isCalibrated, false)
+  assert.equal(legacy.effectiveCapUsd, 612.5)
+  assert.ok(Math.abs(legacy.effectiveUsedPct - 27.61) < 0.05)
 })
 
 test('连接状态、本机账号匹配横幅与相对时间展示正确', () => {
@@ -78,10 +161,15 @@ test('连接状态、本机账号匹配横幅与相对时间展示正确', () =>
   assert.equal(shouldAutoExpandConfig(DEFAULT_SETTINGS, 'unconfigured'), true)
 })
 
-test('PANEL_CSS 包含 Orca 双主题变量、单排筛选与双列成员卡响应式规则', () => {
+test('PANEL_CSS 包含 Orca 双主题变量、极简顶栏、共享池主卡、我的配额条与双列双比例成员卡规则', () => {
   assert.ok(PANEL_CSS.includes('var(--orca-background'))
   assert.ok(PANEL_CSS.includes('html.dark'))
   assert.ok(PANEL_CSS.includes('overflow-x: hidden'))
+  assert.ok(PANEL_CSS.includes('.aq-topbar'))
+  assert.ok(PANEL_CSS.includes('.aq-hero-card'))
+  assert.ok(PANEL_CSS.includes('.aq-subpool-row'))
+  assert.ok(PANEL_CSS.includes('.aq-self-focus'))
+  assert.ok(PANEL_CSS.includes('.aq-benchmark'))
   assert.ok(PANEL_CSS.includes('justify-content: space-between'))
   assert.ok(PANEL_CSS.includes('repeat(2, minmax(0, 1fr))'))
   assert.ok(PANEL_CSS.includes('@media (min-width: 460px)'))

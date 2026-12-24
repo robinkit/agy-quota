@@ -116,13 +116,14 @@ export function renderHeartbeatBadge(status, lastAt) {
 }
 
 export function renderQuotaStatusBadge(status, pct) {
-  if (status === 'over') {
-    return `<span class="badge badge-danger num">已超均摊 (${fmtPct(pct)})</span>`;
+  const p = Number(pct || 0);
+  if (status === 'over' || p >= 95) {
+    return `<span class="badge badge-danger num">接近/超额 (${fmtPct(p)})</span>`;
   }
-  if (status === 'warn') {
-    return `<span class="badge badge-warn num">接近上限 (${fmtPct(pct)})</span>`;
+  if (status === 'warn' || p >= 75) {
+    return `<span class="badge badge-warn num">偏高警戒 (${fmtPct(p)})</span>`;
   }
-  return `<span class="badge badge-ok num">健康 (${fmtPct(pct)})</span>`;
+  return `<span class="badge badge-ok num">健康 (${fmtPct(p)})</span>`;
 }
 
 export function renderAccountMatchBadge(m) {
@@ -153,12 +154,35 @@ export function roleLabel(role) {
 }
 
 export function renderMemberCardHTML(m, opts = {}) {
-  const fillCls = m.quota_status === 'over' ? 'fill-danger' : m.quota_status === 'warn' ? 'fill-warn' : 'fill-ok';
-  const quotaBarWidth = Math.min(100, Math.max(0, Number(m.quota_usage_pct || 0)));
+  const hasEff = typeof m.effective_cap_usd === 'number' && Number.isFinite(m.effective_cap_usd) && m.effective_cap_usd > 0;
+  const effCap = hasEff ? m.effective_cap_usd : Number(m.quota_cap_usd || 0);
+  const refCap =
+    typeof m.reference_cap_usd === 'number' && Number.isFinite(m.reference_cap_usd) && m.reference_cap_usd > 0
+      ? m.reference_cap_usd
+      : Number(m.quota_cap_usd || 0);
+  const isCalibrated = m.effective_cap_source === 'calibrated' && hasEff;
+  const effPct =
+    typeof m.effective_used_pct === 'number' && Number.isFinite(m.effective_used_pct)
+      ? m.effective_used_pct
+      : effCap > 0
+        ? (Number(m.cost_usd || 0) / effCap) * 100
+        : Number(m.quota_usage_pct || 0);
+  const effectiveStatus =
+    effPct >= 95 || m.quota_status === 'over'
+      ? 'over'
+      : effPct >= 75 || m.quota_status === 'warn'
+        ? 'warn'
+        : 'ok';
+  const fillCls = effectiveStatus === 'over' ? 'fill-danger' : effectiveStatus === 'warn' ? 'fill-warn' : 'fill-ok';
+  const quotaBarWidth = Math.min(100, Math.max(0, effPct));
   const teamShareWidth = Math.min(100, Math.max(0, Number(m.team_share_pct || 0)));
   const benchPct = Math.min(96, Math.max(4, Number(m.share_pct || 25)));
   const emailDisplay = m.email || m.email_mask || '';
   const deviceCount = Number(m.device_count || 0);
+  const capHTML = isCalibrated
+    ? `<div class="member-cap num" title="按官方实时校准反推满池均摊">实测均摊 ≈ ${fmtUSD(effCap)}</div><div class="member-cap-ref num">参考 ${fmtUSD(refCap)}</div>`
+    : `<div class="member-cap num">参考均摊 ${fmtUSD(effCap)}</div>`;
+  const personalProgressLabel = isCalibrated ? '个人实测额度进度' : '个人参考额度进度';
   const editSelfBtn = (opts.allowEditSelf && m.is_self)
     ? '<button class="btn btn-sm btn-inline-edit" data-edit-self-name="1" type="button">改备注</button>'
     : '';
@@ -193,14 +217,14 @@ export function renderMemberCardHTML(m, opts = {}) {
         </div>
         <div class="member-cost-box">
           <div class="member-cost num">${fmtUSD(m.cost_usd)}</div>
-          <div class="member-cap num">个人配额 ${fmtUSD(m.quota_cap_usd)}</div>
+          ${capHTML}
         </div>
       </div>
 
       <div class="progress-wrap" style="margin-top:2px">
         <div class="progress-meta">
-          <span>距离个人均摊上限进度</span>
-          ${renderQuotaStatusBadge(m.quota_status, m.quota_usage_pct)}
+          <span>${personalProgressLabel}</span>
+          ${renderQuotaStatusBadge(effectiveStatus, effPct)}
         </div>
         <div class="progress-track">
           <div class="progress-fill ${fillCls}" style="width:${quotaBarWidth}%"></div>

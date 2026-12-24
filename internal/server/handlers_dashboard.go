@@ -38,6 +38,10 @@ type MemberCard struct {
 	ShareWeight        float64          `json:"share_weight"`
 	SharePct           float64          `json:"share_pct"`
 	QuotaCapUSD        float64          `json:"quota_cap_usd"`
+	EffectiveCapUSD    float64          `json:"effective_cap_usd"`
+	EffectiveCapSource string           `json:"effective_cap_source"`
+	EffectiveUsedPct   float64          `json:"effective_used_pct"`
+	ReferenceCapUSD    float64          `json:"reference_cap_usd"`
 	CostUSD            float64          `json:"cost_usd"`
 	TeamSharePct       float64          `json:"team_share_pct"`
 	QuotaUsagePct      float64          `json:"quota_usage_pct"`
@@ -64,6 +68,8 @@ type PoolSummary struct {
 	CostUSD              float64  `json:"cost_usd"`
 	CapUSD               float64  `json:"cap_usd"`
 	ReferenceCapUSD      float64  `json:"reference_cap_usd"`
+	EffectiveCapUSD      float64  `json:"effective_cap_usd"`
+	CapSource            string   `json:"cap_source"`
 	CapCalibrated        bool     `json:"cap_calibrated"`
 	UsagePctOfCap        float64  `json:"usage_pct_of_cap"`
 	EventCount           int      `json:"event_count"`
@@ -103,6 +109,8 @@ type TrendBucket struct {
 type TeamSummary struct {
 	TotalCostUSD         float64                `json:"total_cost_usd"`
 	PoolCapUSD           float64                `json:"pool_cap_usd"`
+	EffectivePoolCapUSD  float64                `json:"effective_pool_cap_usd"`
+	EffectiveCapSource   string                 `json:"effective_cap_source"`
 	CapLabel             string                 `json:"cap_label"`
 	CapCalibrated        bool                   `json:"cap_calibrated"`
 	UsagePctOfCap        float64                `json:"usage_pct_of_cap"`
@@ -492,17 +500,25 @@ func (s *Server) handleDashboard(w http.ResponseWriter, r *http.Request, auth *A
 		if ps.CapUSD > 0 {
 			ps.UsagePctOfCap = round2(ps.CostUSD / ps.CapUSD * 100.0)
 		}
+		ps.EffectiveCapUSD = ps.CapUSD
+		ps.CapSource = "reference"
 		if pw, ok := poolWindows[k]; ok && pw.officialAvail {
 			// 官方已消耗 >= 1% 且本周期全车已上报等效金额 > 0 时，反推满池实时计算额度。
 			if pw.usedFrac >= 0.01 && rawPoolCost > 0 {
 				implied := round2(rawPoolCost / pw.usedFrac)
 				ps.ImpliedPoolUSD = &implied
+				if implied > 0 {
+					ps.EffectiveCapUSD = implied
+					ps.CapSource = "calibrated"
+				}
 			}
 		}
 		poolSummaries[k] = ps
 	}
 
 	var selectedCapUSD float64
+	var selectedEffectiveCapUSD float64
+	selectedEffectiveCapSource := "reference"
 	var selectedCalibrated bool
 	var teamOfficialAvail bool
 	var teamOfficialRemPct *float64
@@ -516,6 +532,8 @@ func (s *Server) handleDashboard(w http.ResponseWriter, r *http.Request, auth *A
 	case pricing.PoolGemini:
 		g := poolSummaries[pricing.PoolGemini]
 		selectedCapUSD = g.CapUSD
+		selectedEffectiveCapUSD = g.EffectiveCapUSD
+		selectedEffectiveCapSource = g.CapSource
 		selectedCalibrated = g.CapCalibrated
 		teamOfficialAvail = g.OfficialAvailable
 		teamOfficialRemPct = g.OfficialRemainingPct
@@ -527,6 +545,8 @@ func (s *Server) handleDashboard(w http.ResponseWriter, r *http.Request, auth *A
 	case pricing.PoolClaudeGPT:
 		c := poolSummaries[pricing.PoolClaudeGPT]
 		selectedCapUSD = c.CapUSD
+		selectedEffectiveCapUSD = c.EffectiveCapUSD
+		selectedEffectiveCapSource = c.CapSource
 		selectedCalibrated = c.CapCalibrated
 		teamOfficialAvail = c.OfficialAvailable
 		teamOfficialRemPct = c.OfficialRemainingPct
@@ -539,6 +559,10 @@ func (s *Server) handleDashboard(w http.ResponseWriter, r *http.Request, auth *A
 		g := poolSummaries[pricing.PoolGemini]
 		c := poolSummaries[pricing.PoolClaudeGPT]
 		selectedCapUSD = g.CapUSD + c.CapUSD
+		selectedEffectiveCapUSD = round2(g.EffectiveCapUSD + c.EffectiveCapUSD)
+		if g.CapSource == "calibrated" || c.CapSource == "calibrated" {
+			selectedEffectiveCapSource = "calibrated"
+		}
 		selectedCalibrated = g.CapCalibrated && c.CapCalibrated
 		teamOfficialAvail = g.OfficialAvailable || c.OfficialAvailable
 		if teamOfficialAvail {
@@ -575,10 +599,15 @@ func (s *Server) handleDashboard(w http.ResponseWriter, r *http.Request, auth *A
 		if quotaCap > 0 {
 			quotaPct = acc.cost / quotaCap * 100.0
 		}
+		effectiveCap := selectedEffectiveCapUSD * shareRatio
+		var effectiveUsedPct float64
+		if effectiveCap > 0 {
+			effectiveUsedPct = acc.cost / effectiveCap * 100.0
+		}
 		status := "ok"
-		if quotaPct > 100.0 {
+		if effectiveUsedPct >= 95.0 {
 			status = "over"
-		} else if quotaPct >= 80.0 {
+		} else if effectiveUsedPct >= 75.0 {
 			status = "warn"
 		}
 
@@ -608,6 +637,10 @@ func (s *Server) handleDashboard(w http.ResponseWriter, r *http.Request, auth *A
 			ShareWeight:        m.ShareWeight,
 			SharePct:           round2(shareRatio * 100.0),
 			QuotaCapUSD:        round2(quotaCap),
+			EffectiveCapUSD:    round2(effectiveCap),
+			EffectiveCapSource: selectedEffectiveCapSource,
+			EffectiveUsedPct:   round2(effectiveUsedPct),
+			ReferenceCapUSD:    round2(quotaCap),
 			CostUSD:            round4(acc.cost),
 			TeamSharePct:       round2(teamSharePct),
 			QuotaUsagePct:      round2(quotaPct),
@@ -672,6 +705,8 @@ func (s *Server) handleDashboard(w http.ResponseWriter, r *http.Request, auth *A
 		Team: TeamSummary{
 			TotalCostUSD:         round4(teamCost),
 			PoolCapUSD:           round2(selectedCapUSD),
+			EffectivePoolCapUSD:  round2(selectedEffectiveCapUSD),
+			EffectiveCapSource:   selectedEffectiveCapSource,
 			CapLabel:             capLabel,
 			CapCalibrated:        selectedCalibrated,
 			UsagePctOfCap:        teamCapPct,

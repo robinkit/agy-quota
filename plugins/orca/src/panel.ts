@@ -8,9 +8,11 @@ import {
   formatPercent,
   formatRelativeTime,
   formatResetShort,
-  formatTokensCompact,
+  formatSelfFocusTitle,
   formatUsd,
+  formatUsdCompact,
   POOL_OPTIONS,
+  resolveMemberEffectiveQuota,
   resolveProgressTone,
   shouldAutoExpandConfig,
   validateCoreConfigForm,
@@ -19,6 +21,7 @@ import {
 import { PANEL_CSS } from './panel-styles.ts'
 import {
   DEFAULT_SETTINGS,
+  normalizeEmail,
   type DashboardPool,
   type DashboardWindow,
   type MemberCard,
@@ -259,9 +262,93 @@ async function handleOpenWebDashboard(): Promise<void> {
   }
 }
 
-function renderStatusCard(snap: WorkerStatusSnapshot): string {
+/** 极简 1 行顶栏：仅保留品牌 + 绿点车队胶囊 + 3 个紧凑操作按钮。 */
+function renderTopBar(snap: WorkerStatusSnapshot): string {
   const conn = snap.connection
   const badge = formatConnectionBadge(conn.status, conn.paused)
+  const pillLabel =
+    conn.status === 'connected' && !conn.paused && conn.carpoolName ? conn.carpoolName : badge.label
+  const pillTitle =
+    conn.status === 'connected' && conn.memberEmail
+      ? `${pillLabel} · ${conn.memberEmail}`
+      : pillLabel
+
+  return `
+    <header class="aq-topbar">
+      <div class="aq-brand-wrap">
+        <span class="aq-brand">AGY Quota</span>
+        <span class="aq-pill tone-${badge.tone}" title="${esc(pillTitle)}">
+          <span class="aq-pill-dot"></span>
+          <span class="aq-pill-text">${esc(pillLabel)}</span>
+        </span>
+      </div>
+      <div class="aq-header-actions">
+        ${
+          conn.status !== 'unconfigured'
+            ? `<button
+                type="button"
+                class="aq-btn-icon"
+                data-action="sync-official"
+                title="单次只读执行 agy usage --json 对账官方剩余百分比"
+                ${uiState.syncingOfficial ? 'disabled' : ''}
+              >
+                <span class="${uiState.syncingOfficial ? 'aq-spin' : ''}">${SVG.gauge}</span>
+                <span>${uiState.syncingOfficial ? '查询中' : '查官方余量'}</span>
+              </button>`
+            : ''
+        }
+        <button
+          type="button"
+          class="aq-btn-icon"
+          data-action="sync-now"
+          title="立即扫描并同步"
+          ${uiState.syncing ? 'disabled' : ''}
+        >
+          <span class="${uiState.syncing ? 'aq-spin' : ''}">${SVG.refresh}</span>
+          <span>同步</span>
+        </button>
+        <button
+          type="button"
+          class="aq-btn-icon ${uiState.configOpen ? 'is-active' : ''}"
+          data-action="toggle-config"
+          title="展开或收起配置与本机同步详情"
+        >
+          ${SVG.settings}
+          <span>配置</span>
+        </button>
+      </div>
+    </header>
+  `
+}
+
+/** 仅当存在同步错误、暂停上报或本机账号不匹配时浮出一条紧凑提示条；正常态零噪音。 */
+function renderAlertStrip(snap: WorkerStatusSnapshot): string {
+  const conn = snap.connection
+  if (conn.error) {
+    return `<div class="aq-alert-strip tone-err" title="${esc(conn.error)}"><span class="aq-alert-strip-text">${esc(conn.error)}</span></div>`
+  }
+  if (conn.status !== 'unconfigured' && conn.paused) {
+    return `
+      <div class="aq-alert-strip tone-warn">
+        <span class="aq-alert-strip-text">已暂停上报（个人号模式 · 仅保持心跳）</span>
+        <button type="button" class="aq-btn-ghost aq-btn-xs" data-action="toggle-paused">恢复</button>
+      </div>
+    `
+  }
+  if (conn.status === 'connected' && snap.detectedAccount.matchStatus === 'mismatched') {
+    return `
+      <div class="aq-alert-strip tone-warn" title="当前本机 AGY 登录账号与绑定邮箱不一致，非绑定账号调用已自动跳过">
+        <span class="aq-alert-strip-text">本机登录非绑定账号 · 非拼车调用已自动跳过</span>
+      </div>
+    `
+  }
+  return ''
+}
+
+function renderConfigCard(snap: WorkerStatusSnapshot): string {
+  if (!uiState.configOpen) return ''
+  const d = uiState.draft
+  const conn = snap.connection
   const matchBanner = formatAccountMatchBanner(
     snap.detectedAccount.matchStatus,
     snap.detectedAccount.masked,
@@ -276,99 +363,46 @@ function renderStatusCard(snap: WorkerStatusSnapshot): string {
 
   return `
     <section class="aq-card">
-      <div class="aq-header">
-        <div class="aq-brand-wrap">
-          <span class="aq-brand">AGY Quota</span>
-          <span class="aq-pill tone-${badge.tone}">
-            <span class="aq-pill-dot"></span>
-            ${esc(badge.label)}
-          </span>
-        </div>
-        <div class="aq-header-actions">
-          ${
-            conn.status !== 'unconfigured'
-              ? `<button
-                  type="button"
-                  class="aq-btn-icon"
-                  data-action="sync-official"
-                  title="单次只读执行 agy usage --json 对账官方剩余百分比"
-                  ${uiState.syncingOfficial ? 'disabled' : ''}
-                >
-                  <span class="${uiState.syncingOfficial ? 'aq-spin' : ''}">${SVG.gauge}</span>
-                  <span>${uiState.syncingOfficial ? '查询中' : '查官方余量'}</span>
-                </button>`
-              : ''
-          }
-          <button
-            type="button"
-            class="aq-btn-icon"
-            data-action="sync-now"
-            title="立即扫描并同步"
-            ${uiState.syncing ? 'disabled' : ''}
-          >
-            <span class="${uiState.syncing ? 'aq-spin' : ''}">${SVG.refresh}</span>
-            <span>同步</span>
-          </button>
-          <button
-            type="button"
-            class="aq-btn-icon ${uiState.configOpen ? 'is-active' : ''}"
-            data-action="toggle-config"
-            title="展开或收起 3 参数配置"
-          >
-            ${SVG.settings}
-            <span>配置</span>
-          </button>
-        </div>
-      </div>
-
-      <div class="aq-identity-row">
-        <div class="aq-identity-main">
-          <div class="aq-carpool-line">
-            <span class="aq-carpool-name" title="${esc(carpoolDisplay)}">${esc(carpoolDisplay)}</span>
-            ${conn.memberRole === 'captain' ? '<span class="aq-tag aq-tag-captain">车主</span>' : ''}
+      ${
+        conn.status !== 'unconfigured'
+          ? `
+        <div class="aq-ops-box">
+          <div class="aq-identity-row">
+            <div class="aq-identity-main">
+              <div class="aq-carpool-line">
+                <span class="aq-carpool-name" title="${esc(carpoolDisplay)}">${esc(carpoolDisplay)}</span>
+                ${conn.memberRole === 'captain' ? '<span class="aq-tag aq-tag-captain">车主</span>' : ''}
+              </div>
+              <div class="aq-member-line" title="${esc(memberDisplay)}">${esc(memberDisplay)}</div>
+            </div>
+            <button
+              type="button"
+              class="aq-btn-icon"
+              data-action="toggle-paused"
+              title="${conn.paused ? '恢复后台自动上报' : '暂停后台上报'}"
+            >
+              ${conn.paused ? SVG.play : SVG.pause}
+              <span>${conn.paused ? '恢复' : '暂停'}</span>
+            </button>
           </div>
-          <div class="aq-member-line" title="${esc(memberDisplay)}">${esc(memberDisplay)}</div>
+          <div class="aq-match-strip tone-${matchBanner.tone}" title="${esc(matchBanner.label)}">
+            <span class="aq-match-text">${esc(matchBanner.label)}</span>
+          </div>
+          <div class="aq-sync-meta">
+            <span>已同步 ${snap.stats.syncedUsageTotal} · 待传 ${snap.stats.pendingUsage} · 已跳过 ${snap.stats.filteredCount}</span>
+            <span>${esc(formatRelativeTime(conn.lastSyncAt || conn.lastScanAt))}</span>
+          </div>
         </div>
-        ${
-          conn.status !== 'unconfigured'
-            ? `<button
-                type="button"
-                class="aq-btn-icon"
-                data-action="toggle-paused"
-                title="${conn.paused ? '恢复后台自动上报' : '暂停后台上报'}"
-              >
-                ${conn.paused ? SVG.play : SVG.pause}
-                <span>${conn.paused ? '恢复' : '暂停'}</span>
-              </button>`
-            : ''
-        }
-      </div>
+      `
+          : ''
+      }
 
-      <div class="aq-match-strip tone-${matchBanner.tone}" title="${esc(matchBanner.label)}">
-        <span class="aq-match-text">${esc(matchBanner.label)}</span>
-      </div>
-
-      <div class="aq-sync-meta">
-        <span>已同步 ${snap.stats.syncedUsageTotal} · 待传 ${snap.stats.pendingUsage} · 已跳过 ${snap.stats.filteredCount}</span>
-        <span>${esc(formatRelativeTime(conn.lastSyncAt || conn.lastScanAt))}</span>
-      </div>
-
-      ${conn.error ? `<div class="aq-alert-err">${esc(conn.error)}</div>` : ''}
-    </section>
-  `
-}
-
-function renderConfigCard(snap: WorkerStatusSnapshot): string {
-  if (!uiState.configOpen) return ''
-  const d = uiState.draft
-  return `
-    <section class="aq-card">
       <form class="aq-form" data-form="config">
         <div class="aq-form-title">
           <span>3 参数极简上车配置</span>
           ${
-            snap.connection.tokenPrefix
-              ? `<span class="aq-field-hint">凭据 ${esc(snap.connection.tokenPrefix)}</span>`
+            conn.tokenPrefix
+              ? `<span class="aq-field-hint">凭据 ${esc(conn.tokenPrefix)}</span>`
               : ''
           }
         </div>
@@ -463,7 +497,7 @@ function renderConfigCard(snap: WorkerStatusSnapshot): string {
             ${uiState.saving ? '正在自动上车...' : '保存并自动上车'}
           </button>
           ${
-            snap.connection.status !== 'unconfigured'
+            conn.status !== 'unconfigured'
               ? `<button
                   type="button"
                   class="aq-btn-ghost"
@@ -483,42 +517,250 @@ function renderConfigCard(snap: WorkerStatusSnapshot): string {
   `
 }
 
-function renderMemberCard(member: MemberCard): string {
-  const tone = resolveProgressTone(member.quota_usage_pct, member.quota_status)
-  const barWidth = clampProgressPct(member.quota_usage_pct)
-  const hb = formatHeartbeatLabel(member.heartbeat_status)
+/** 渲染共享池真实水位主卡（Gemini 主池高亮，Claude 池以独立紧凑副条收于底部，绝不混加 $2450 当大标题）。 */
+function renderSharedPoolHero(
+  pool: DashboardPool,
+  geminiPool: PoolSummary | undefined,
+  claudePool: PoolSummary | undefined,
+  enabledMembers: number
+): string {
+  const memberDivisor = Math.max(1, enabledMembers)
+  const isClaudeOnly = pool === 'claude_gpt'
+  const primaryPool = isClaudeOnly ? claudePool : geminiPool
+  const primaryLabel = isClaudeOnly ? 'Claude & GPT 共享池' : 'Gemini 共享池'
+  const primaryDotTone = isClaudeOnly ? 'tone-claude' : 'tone-gemini'
+
+  const costUsd = primaryPool?.cost_usd ?? 0
+  const refCapUsd = primaryPool?.cap_usd ?? 0
+  const hasOfficial = Boolean(
+    primaryPool?.official_available && primaryPool.official_remaining_pct !== undefined
+  )
+  const remPct = Number(primaryPool?.official_remaining_pct ?? 100)
+  const usedPct = Number(primaryPool?.official_used_pct ?? 0)
+  const impliedUsd =
+    typeof primaryPool?.implied_pool_usd === 'number' && primaryPool.implied_pool_usd > 0
+      ? primaryPool.implied_pool_usd
+      : 0
+  const effectivePoolUsd = impliedUsd > 0 ? impliedUsd : refCapUsd
+  const perMemberUsd = effectivePoolUsd > 0 ? effectivePoolUsd / memberDivisor : 0
+  const refUsagePct = primaryPool?.usage_pct_of_cap ?? 0
+  const barPct = hasOfficial ? clampProgressPct(usedPct) : clampProgressPct(refUsagePct)
+  const barTone = resolveProgressTone(hasOfficial ? usedPct : refUsagePct)
+  const resetShort = hasOfficial ? formatResetShort(primaryPool?.official_reset_at) : ''
+  const sourceLabel =
+    primaryPool?.quota_source === 'manual_official' ? '手填校准' : 'CLI 校准'
+
+  const renderClaudeSubBar = (): string => {
+    if (pool !== 'all' || !claudePool) return ''
+    const cHasOfficial = Boolean(
+      claudePool.official_available && claudePool.official_remaining_pct !== undefined
+    )
+    const cRem = Number(claudePool.official_remaining_pct ?? 100)
+    const cUsed = Number(claudePool.official_used_pct ?? 0)
+    const cBarPct = cHasOfficial
+      ? clampProgressPct(cUsed)
+      : clampProgressPct(claudePool.usage_pct_of_cap)
+    const cTone = resolveProgressTone(cHasOfficial ? cUsed : claudePool.usage_pct_of_cap)
+    const cFillCls = cTone === 'ok' ? 'tone-claude' : `tone-${cTone}`
+    const cImplied =
+      typeof claudePool.implied_pool_usd === 'number' && claudePool.implied_pool_usd > 0
+        ? claudePool.implied_pool_usd
+        : 0
+    const rightText = cHasOfficial
+      ? `剩余 ${formatPercent(cRem)} · ${formatUsd(claudePool.cost_usd)} / ${cImplied > 0 ? `算 ${formatUsdCompact(cImplied)}` : `参 ${formatUsdCompact(claudePool.cap_usd)}`}`
+      : `${formatUsd(claudePool.cost_usd)} / 参 ${formatUsdCompact(claudePool.cap_usd)} · ${formatPercent(claudePool.usage_pct_of_cap)}`
+
+    return `
+      <div class="aq-subpool-row">
+        <span class="aq-subpool-name">
+          <span class="aq-pool-dot tone-claude"></span>
+          Claude 池
+        </span>
+        <div class="aq-subpool-bar-wrap">
+          <div class="aq-bar-track aq-bar-thin">
+            <div class="aq-bar-fill ${cFillCls}" style="width: ${cBarPct}%"></div>
+          </div>
+        </div>
+        <span class="aq-subpool-val aq-num" title="Claude & GPT 独立配额池">${esc(rightText)}</span>
+      </div>
+    `
+  }
 
   return `
-    <div class="aq-member-card ${member.is_self ? 'is-self' : ''}">
+    <section class="aq-card aq-hero-card">
+      <div class="aq-hero-head">
+        <div class="aq-hero-title-wrap">
+          <span class="aq-pool-dot ${primaryDotTone}"></span>
+          <span class="aq-hero-title">${esc(primaryLabel)}</span>
+          <span class="aq-mini-pill ${hasOfficial ? 'tone-ok' : 'tone-muted'}">
+            ${esc(hasOfficial ? sourceLabel : '静态参考')}
+          </span>
+        </div>
+        ${
+          hasOfficial
+            ? `<span class="aq-hero-reset aq-num">${esc(resetShort ? `${resetShort} 重置` : '实时校准')}</span>`
+            : `<button
+                type="button"
+                class="aq-btn-ghost aq-btn-xs"
+                data-action="sync-official"
+                ${uiState.syncingOfficial ? 'disabled' : ''}
+              >${uiState.syncingOfficial ? '查询中...' : '查官方余量'}</button>`
+        }
+      </div>
+
+      <div class="aq-hero-body">
+        ${
+          hasOfficial
+            ? `
+          <div class="aq-hero-primary">
+            <span class="aq-hero-big tone-${barTone} aq-num">${esc(formatPercent(remPct))}</span>
+            <span class="aq-hero-big-label">官方剩余</span>
+          </div>
+          <div class="aq-hero-caps">
+            <div class="aq-hero-cap-item" title="实时计算满池 = 全车已报 ÷ 官方已用%">
+              <span class="aq-hero-cap-label">实测满池</span>
+              <span class="aq-hero-cap-val aq-num">${esc(impliedUsd > 0 ? `≈ ${formatUsdCompact(impliedUsd)}` : '待≥1%')}</span>
+            </div>
+            <div class="aq-hero-cap-item" title="按当前 ${memberDivisor} 位在车成员均摊">
+              <span class="aq-hero-cap-label">${impliedUsd > 0 ? '人均可用' : '人均参考'}</span>
+              <span class="aq-hero-cap-val aq-num">${esc(impliedUsd > 0 ? `≈ ${formatUsdCompact(perMemberUsd)}` : formatUsdCompact(perMemberUsd))}</span>
+            </div>
+          </div>
+        `
+            : `
+          <div class="aq-hero-primary">
+            <span class="aq-hero-big tone-${barTone} aq-num">${esc(formatUsd(costUsd))}</span>
+            <span class="aq-hero-big-label aq-num">/ 参考 ${esc(formatUsdCompact(refCapUsd))}</span>
+          </div>
+          <div class="aq-hero-caps">
+            <div class="aq-hero-cap-item">
+              <span class="aq-hero-cap-label">参考进度</span>
+              <span class="aq-hero-cap-val aq-num">${esc(formatPercent(refUsagePct))}</span>
+            </div>
+            <div class="aq-hero-cap-item">
+              <span class="aq-hero-cap-label">人均参考</span>
+              <span class="aq-hero-cap-val aq-num">${esc(formatUsdCompact(perMemberUsd))}</span>
+            </div>
+          </div>
+        `
+        }
+      </div>
+
+      <div class="aq-bar-track">
+        <div class="aq-bar-fill tone-${barTone}" style="width: ${barPct}%"></div>
+      </div>
+
+      <div class="aq-hero-foot aq-num">
+        ${
+          hasOfficial
+            ? `<span>全车已报 ${esc(formatUsd(costUsd))}（已用 ${esc(formatPercent(usedPct))}） · 参考 ${esc(formatUsdCompact(refCapUsd))}</span>`
+            : `<span>未校准官方余量 · 点击「查官方余量」获取真实满池与重置倒计时</span>`
+        }
+      </div>
+
+      ${renderClaudeSubBar()}
+    </section>
+  `
+}
+
+/** 紧贴共享池主卡下方的「我的本周配额」聚焦高亮条。 */
+function renderSelfFocusStrip(
+  win: DashboardWindow,
+  members: MemberCard[],
+  memberEmail: string
+): string {
+  const normEmail = normalizeEmail(memberEmail)
+  const selfCard =
+    members.find((m) => m.is_self) ??
+    (normEmail ? members.find((m) => normalizeEmail(m.email ?? '') === normEmail) : undefined)
+  if (!selfCard) return ''
+
+  const q = resolveMemberEffectiveQuota(selfCard)
+  const capText = q.isCalibrated
+    ? `/ 个人可用 ≈ ${formatUsdCompact(q.effectiveCapUsd)}`
+    : `/ 个人参考 ${formatUsdCompact(q.effectiveCapUsd)}`
+  const capTitle = q.isCalibrated
+    ? `实测满池均摊 ${formatUsd(q.effectiveCapUsd)}（静态参考均摊 ${formatUsd(q.referenceCapUsd)}）`
+    : `静态参考均摊 ${formatUsd(q.effectiveCapUsd)}`
+
+  return `
+    <section class="aq-self-focus" aria-label="我的配额聚焦">
+      <div class="aq-self-left">
+        <div class="aq-self-kicker-row">
+          <span class="aq-self-kicker">${esc(formatSelfFocusTitle(win))}</span>
+          <span class="aq-self-name" title="${esc(selfCard.name)}">· ${esc(selfCard.name)}</span>
+        </div>
+        <div class="aq-self-money">
+          <span class="aq-self-cost aq-num">${esc(formatUsd(selfCard.cost_usd))}</span>
+          <span class="aq-self-cap aq-num" title="${esc(capTitle)}">${esc(capText)}</span>
+        </div>
+      </div>
+
+      <div class="aq-self-ratios">
+        <div class="aq-self-metric" title="${esc(q.personalLabel)}：本人已用 ÷ 个人可用额度">
+          <span class="aq-self-pct tone-${q.tone} aq-num">${esc(formatPercent(q.effectiveUsedPct))}</span>
+          <span class="aq-self-pct-label">个人额度</span>
+        </div>
+        <span class="aq-self-sep" aria-hidden="true"></span>
+        <div class="aq-self-metric" title="占全队比例：本人已用 ÷ 全车已报总和（均摊基准 ${esc(formatPercent(selfCard.share_pct))}）">
+          <span class="aq-self-pct tone-accent aq-num">${esc(formatPercent(q.teamSharePct))}</span>
+          <span class="aq-self-pct-label">占全队</span>
+        </div>
+      </div>
+    </section>
+  `
+}
+
+/** 清爽双列成员卡片：清晰呈现「个人实测/参考额度」与「占全队已用（带均摊竖线）」双比例条。 */
+function renderMemberCard(member: MemberCard): string {
+  const q = resolveMemberEffectiveQuota(member)
+  const hb = formatHeartbeatLabel(member.heartbeat_status)
+  const personalBarW = clampProgressPct(q.effectiveUsedPct)
+  const teamBarW = clampProgressPct(q.teamSharePct)
+  const capShort = q.isCalibrated
+    ? `均摊 ≈ ${formatUsdCompact(q.effectiveCapUsd)}`
+    : `均摊 ${formatUsdCompact(q.effectiveCapUsd)}`
+  const footTitle = q.isCalibrated
+    ? `实测满池均摊 ${formatUsd(q.effectiveCapUsd)} · 静态参考均摊 ${formatUsd(q.referenceCapUsd)}`
+    : `静态参考均摊 ${formatUsd(q.effectiveCapUsd)}`
+
+  return `
+    <article class="aq-member-card ${member.is_self ? 'is-self' : ''}">
       <div class="aq-member-top">
         <div class="aq-member-name-wrap">
+          <span class="aq-hb-dot tone-${hb.tone}" title="${esc(hb.label)}"></span>
           <span class="aq-member-name" title="${esc(member.name)}">${esc(member.name)}</span>
           ${member.is_self ? '<span class="aq-tag aq-tag-self">我</span>' : ''}
-          ${member.role === 'captain' ? '<span class="aq-tag aq-tag-captain">车主</span>' : ''}
         </div>
-        <span class="aq-hb tone-${hb.tone}">
-          <span class="aq-hb-dot"></span>
-          ${esc(hb.label)}
-        </span>
+        <span class="aq-member-cost aq-num">${esc(formatUsd(member.cost_usd))}</span>
       </div>
 
-      <div class="aq-member-metrics">
-        <div class="aq-member-money">
-          <span class="aq-member-cost">${esc(formatUsd(member.cost_usd))}</span>
-          <span class="aq-member-cap">/ ${esc(formatUsd(member.quota_cap_usd))}</span>
+      <div class="aq-ratio-block">
+        <div class="aq-ratio-meta">
+          <span>${esc(q.personalLabel)}</span>
+          <strong class="aq-ratio-val tone-${q.tone} aq-num">${esc(formatPercent(q.effectiveUsedPct))}</strong>
         </div>
-        <span class="aq-member-pct tone-${tone}">${esc(formatPercent(member.quota_usage_pct))}</span>
+        <div class="aq-bar-track aq-bar-thin">
+          <div class="aq-bar-fill tone-${q.tone}" style="width: ${personalBarW}%"></div>
+        </div>
       </div>
 
-      <div class="aq-bar-track aq-bar-track-sm">
-        <div class="aq-bar-fill tone-${tone}" style="width: ${barWidth}%"></div>
+      <div class="aq-ratio-block">
+        <div class="aq-ratio-meta">
+          <span>占全队已用</span>
+          <strong class="aq-ratio-val tone-accent aq-num">${esc(formatPercent(q.teamSharePct))}</strong>
+        </div>
+        <div class="aq-bar-track aq-bar-thin has-benchmark">
+          <div class="aq-bar-fill tone-accent" style="width: ${teamBarW}%"></div>
+          <span class="aq-benchmark" style="left: ${q.benchmarkPct}%" title="均摊基准 ${esc(formatPercent(member.share_pct))}"></span>
+        </div>
       </div>
 
-      <div class="aq-member-sub">
-        <span class="aq-member-sub-item">占全队 ${esc(formatPercent(member.team_share_pct))} · 均摊 ${esc(formatPercent(member.share_pct))}</span>
-        <span class="aq-member-sub-item">${member.event_count} 次 · 缓存 ${esc(formatPercent(member.cache_hit_rate))}</span>
+      <div class="aq-member-foot aq-num">
+        <span class="aq-member-foot-item" title="${esc(footTitle)}">${esc(capShort)}</span>
+        <span class="aq-member-foot-item">${member.event_count} 次</span>
       </div>
-    </div>
+    </article>
   `
 }
 
@@ -573,142 +815,27 @@ function renderDashboardArea(snap: WorkerStatusSnapshot): string {
   }
 
   const team = snap.dashboard.team
+  const members = snap.dashboard.members ?? []
   const geminiPool = team.pools?.gemini
   const claudePool = team.pools?.claude_gpt
-  const totalTokens = team.input_tokens + team.cache_read_tokens + team.output_tokens
-
-  const renderOrcaPoolMini = (label: string, p: PoolSummary | undefined): string => {
-    if (!p) return ''
-    const hasOfficial = Boolean(p.official_available && p.official_remaining_pct !== undefined)
-    const remPct = Number(p.official_remaining_pct ?? 100)
-    const usedPct = Number(p.official_used_pct ?? 0)
-    const barPct = hasOfficial ? clampProgressPct(usedPct) : clampProgressPct(p.usage_pct_of_cap)
-    const tone = resolveProgressTone(hasOfficial ? usedPct : p.usage_pct_of_cap)
-    const resetShort = hasOfficial ? formatResetShort(p.official_reset_at) : ''
-    const impliedTxt =
-      p.implied_pool_usd && p.implied_pool_usd > 0
-        ? formatUsd(p.implied_pool_usd)
-        : hasOfficial
-          ? '待≥1%'
-          : '待校准'
-    const topRight = hasOfficial
-      ? `剩余 ${formatPercent(remPct)}`
-      : formatPercent(p.usage_pct_of_cap)
-    const sourceTag = p.quota_source === 'manual_official' ? '手填' : 'CLI'
-    const subLine = hasOfficial
-      ? resetShort
-        ? `已用 ${formatPercent(usedPct)} · 重置 ${resetShort} · ${sourceTag}`
-        : `已用 ${formatPercent(usedPct)} · ${sourceTag}校准`
-      : `已报 ${formatUsd(p.cost_usd)} · 静态参考`
-
-    return `
-      <div class="aq-pool-mini">
-        <div class="aq-pool-mini-top">
-          <span class="aq-pool-mini-name">${esc(label)}</span>
-          <span class="aq-pool-mini-val">${esc(topRight)}</span>
-        </div>
-        <div class="aq-pool-mini-sub" title="${esc(subLine)}">${esc(subLine)}</div>
-        <div class="aq-bar-track">
-          <div class="aq-bar-fill tone-${tone}" style="width: ${barPct}%"></div>
-        </div>
-        <div class="aq-pool-mini-dual">
-          <span title="全车已上报等效金额">报 ${esc(formatUsd(p.cost_usd))}</span>
-          <span title="官方参考额度（站长可调）">参 ${esc(formatUsd(p.cap_usd))}</span>
-          <span title="实时计算额度 = 全车已上报 ÷ 官方已用%">算 ${esc(impliedTxt)}</span>
-        </div>
-      </div>
-    `
-  }
-
-  const singlePool = pool === 'gemini' ? geminiPool : pool === 'claude_gpt' ? claudePool : undefined
-  const singleOfficial = Boolean(
-    singlePool && singlePool.official_available && singlePool.official_remaining_pct !== undefined
-  )
-  const overviewPct = singleOfficial
-    ? Number(singlePool?.official_used_pct ?? 0)
-    : team.usage_pct_of_cap
-  const teamTone = resolveProgressTone(overviewPct)
-  const teamBarWidth = clampProgressPct(overviewPct)
-  const anyOfficial = Boolean(geminiPool?.official_available || claudePool?.official_available)
-  const anyManualOnly =
-    anyOfficial &&
-    geminiPool?.quota_source !== 'official_agy_usage' &&
-    claudePool?.quota_source !== 'official_agy_usage'
+  const enabledMembers = team.enabled_members || members.length || 1
 
   return `
     ${filtersHtml}
     ${snap.dashboardError ? `<div class="aq-alert-err">${esc(snap.dashboardError)}</div>` : ''}
 
-    <section class="aq-card">
-      <div class="aq-overview-top">
-        <span class="aq-overview-title">${esc(pool === 'all' ? '全队已上报消耗（双池独立计额）' : (team.cap_label || '20x 池子概览'))}</span>
-        <span class="aq-pct-badge tone-${singleOfficial ? teamTone : anyOfficial ? 'ok' : teamTone}">
-          ${esc(singleOfficial ? `剩余 ${formatPercent(Number(singlePool?.official_remaining_pct ?? 100))}` : anyOfficial ? (anyManualOnly ? '手填校准' : '官方校准') : formatPercent(team.usage_pct_of_cap))}
-        </span>
-      </div>
-      <div class="aq-cost-row">
-        <div>
-          <span class="aq-cost-big">${esc(formatUsd(team.total_cost_usd))}</span>
-          <span class="aq-cost-cap">/ 参考 ${esc(formatUsd(team.pool_cap_usd))}</span>
-        </div>
-        <span class="aq-field-hint">
-          ${esc(
-            singleOfficial && singlePool?.implied_pool_usd
-              ? `计算 ${formatUsd(singlePool.implied_pool_usd)}`
-              : anyOfficial
-                ? anyManualOnly
-                  ? '网页手填校准'
-                  : 'agy CLI 校准'
-                : '静态参考值'
-          )}
-        </span>
-      </div>
-      ${
-        pool !== 'all'
-          ? `
-        <div class="aq-bar-track">
-          <div class="aq-bar-fill tone-${teamTone}" style="width: ${teamBarWidth}%"></div>
-        </div>
-      `
-          : ''
-      }
-
-      <div class="aq-kpi-grid">
-        <div class="aq-kpi-box">
-          <div class="aq-kpi-label">调用 / Token</div>
-          <div class="aq-kpi-val">${team.event_count} · ${esc(formatTokensCompact(totalTokens))}</div>
-        </div>
-        <div class="aq-kpi-box">
-          <div class="aq-kpi-label">缓存命中率</div>
-          <div class="aq-kpi-val">${esc(formatPercent(team.cache_hit_rate))}</div>
-        </div>
-        <div class="aq-kpi-box">
-          <div class="aq-kpi-label">在车成员</div>
-          <div class="aq-kpi-val">${team.enabled_members} 人</div>
-        </div>
-      </div>
-
-      ${
-        pool === 'all' && (geminiPool || claudePool)
-          ? `
-        <div class="aq-pool-split">
-          ${renderOrcaPoolMini('Gemini 池', geminiPool)}
-          ${renderOrcaPoolMini('Claude & GPT 池', claudePool)}
-        </div>
-      `
-          : ''
-      }
-    </section>
+    ${renderSharedPoolHero(pool, geminiPool, claudePool, enabledMembers)}
+    ${renderSelfFocusStrip(win, members, snap.connection.memberEmail)}
 
     <div class="aq-section-head">
-      <span class="aq-section-title">全队成员均摊进度（${snap.dashboard.members.length}）</span>
-      <span class="aq-field-hint">${snap.connection.strictAccountMatch ? '严格邮箱过滤' : '宽松过滤'}</span>
+      <span class="aq-section-title">全队成员（${members.length}）</span>
+      <span class="aq-field-hint aq-num">${team.event_count} 次 · 缓存 ${esc(formatPercent(team.cache_hit_rate))}</span>
     </div>
 
     <div class="aq-member-list">
       ${
-        snap.dashboard.members.length > 0
-          ? snap.dashboard.members.map(renderMemberCard).join('')
+        members.length > 0
+          ? members.map(renderMemberCard).join('')
           : '<div class="aq-card aq-empty">当前时间窗口暂无成员用量记录</div>'
       }
     </div>
@@ -740,7 +867,8 @@ function render(): void {
   const snap = uiState.snapshot
   rootEl.innerHTML = `
     <div class="aq-app">
-      ${renderStatusCard(snap)}
+      ${renderTopBar(snap)}
+      ${renderAlertStrip(snap)}
       ${
         uiState.notice
           ? `<div class="aq-notice tone-${uiState.notice.tone}">${esc(uiState.notice.text)}</div>`

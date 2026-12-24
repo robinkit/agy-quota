@@ -398,3 +398,170 @@ func TestManualOfficialQuotaEndpointAndCSRF(t *testing.T) {
 		t.Fatalf("expected implied pool $2400 from manual input without reset_time, got %v", gem.ImpliedPoolUSD)
 	}
 }
+
+func TestEffectivePersonalCapCalibratedAndReferenceFallback(t *testing.T) {
+	store, err := storage.OpenServerStore(filepath.Join(t.TempDir(), "effective_cap.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	boot, err := store.EnsureBootstrap("agy_own_effective_cap_test_key")
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := New(store)
+	fixedNow := time.Date(2026, 12, 24, 12, 0, 0, 0, time.UTC)
+	srv.nowFunc = func() time.Time { return fixedNow }
+	ts := httptest.NewServer(srv)
+	defer ts.Close()
+
+	// 4 位等权重成员（默认参考池：Gemini 7d=$2400，Claude 7d=$50，合计 $2450，每人参考 $612.50）
+	_, tokA, _, err := store.JoinCarpoolByEmail(boot.DefaultCarpool.ID, "alice@gmail.com", "Alice", "agent")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, tokB, _, err := store.JoinCarpoolByEmail(boot.DefaultCarpool.ID, "bob@gmail.com", "Bob", "agent")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, tokC, _, err := store.JoinCarpoolByEmail(boot.DefaultCarpool.ID, "carol@gmail.com", "Carol", "agent")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, tokD, _, err := store.JoinCarpoolByEmail(boot.DefaultCarpool.ID, "dave@gmail.com", "Dave", "agent")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 上报 4 位成员的 Gemini 用量：
+	// Alice=$370 (output 18.5M @ $20/M), Bob=$300 (15M), Carol=$100 (5M), Dave=$30 (1.5M) => 合计 $800
+	// 再给 Alice 报一点 Claude 用量 $10 (claude-sonnet-5-5 output 1M @ $10/M)
+	ingestCost := func(tok, sess, model string, outTok int64) {
+		r := mustJSONReq(t, http.MethodPost, ts.URL+"/api/ingest", tok, map[string]any{
+			"usage": []scanner.UsageRecord{
+				{
+					SessionHash:  sess,
+					StepIndex:    1,
+					CreatedAt:    fixedNow.Add(-2 * time.Hour).Format(time.RFC3339),
+					Model:        model,
+					OutputTokens: outTok,
+				},
+			},
+		})
+		if r.StatusCode != http.StatusOK {
+			t.Fatalf("ingest %s want 200, got %d", sess, r.StatusCode)
+		}
+	}
+	ingestCost(tokA, "eff-a-gem", "gemini-4-carbon-high", 18_500_000) // $370
+	ingestCost(tokA, "eff-a-cld", "claude-sonnet-5-5-medium", 1_000_000) // $10
+	ingestCost(tokB, "eff-b-gem", "gemini-4-carbon-high", 15_000_000) // $300
+	ingestCost(tokC, "eff-c-gem", "gemini-4-carbon-high", 5_000_000)  // $100
+	ingestCost(tokD, "eff-d-gem", "gemini-4-carbon-high", 1_500_000)  // $30
+
+	// 1. 未校准状态：全部回退静态参考均摊（$2450/4 = $612.50），status 按 effective_used_pct 判断
+	dashRef := fetchDashboard(t, ts.URL+"/api/dashboard?window=7d&pool=all", tokA)
+	if dashRef.Team.EffectiveCapSource != "reference" || math.Abs(dashRef.Team.EffectivePoolCapUSD-2450.0) > 1e-2 {
+		t.Fatalf("uncalibrated team effective cap mismatch: cap=%v source=%s", dashRef.Team.EffectivePoolCapUSD, dashRef.Team.EffectiveCapSource)
+	}
+	byName := func(cards []MemberCard) map[string]MemberCard {
+		m := make(map[string]MemberCard, len(cards))
+		for _, c := range cards {
+			m[c.Name] = c
+		}
+		return m
+	}
+	refMembers := byName(dashRef.Members)
+	aliceRef := refMembers["Alice"]
+	if aliceRef.EffectiveCapSource != "reference" ||
+		math.Abs(aliceRef.EffectiveCapUSD-612.50) > 1e-2 ||
+		math.Abs(aliceRef.ReferenceCapUSD-612.50) > 1e-2 ||
+		math.Abs(aliceRef.QuotaCapUSD-612.50) > 1e-2 ||
+		math.Abs(aliceRef.EffectiveUsedPct-62.04) > 0.05 ||
+		aliceRef.QuotaStatus != "ok" {
+		t.Fatalf("uncalibrated Alice mismatch: %+v", aliceRef)
+	}
+
+	// 2. 上报 Gemini 官方剩余 50%（已用 50%）-> Gemini 实测满池 = $800 / 0.50 = $1600
+	// Claude 未校准 -> 回退静态参考 $50
+	gemReset := fixedNow.Add(5 * 24 * time.Hour)
+	calResp := mustJSONReq(t, http.MethodPost, ts.URL+"/api/ingest", tokA, map[string]any{
+		"official_quotas": []storage.OfficialQuotaSnapshot{
+			{
+				BucketID:          "gemini-weekly",
+				RemainingFraction: 0.50,
+				ResetTime:         gemReset.Format(time.RFC3339),
+				ObservedAt:        fixedNow.Add(-2 * time.Minute).Format(time.RFC3339),
+			},
+		},
+	})
+	if calResp.StatusCode != http.StatusOK {
+		t.Fatalf("official ingest want 200, got %d", calResp.StatusCode)
+	}
+
+	// 2a. 筛选 pool=gemini：有效满池 = $1600，每人实测均摊 = $400（参考均摊 = $600）
+	// Alice=$370 => 370/400 = 92.5% (warn, 75~95%)
+	// Bob=$300 => 300/400 = 75.0% (warn, >=75%)
+	// Carol=$100 => 100/400 = 25.0% (ok, <75%)
+	dashGem := fetchDashboard(t, ts.URL+"/api/dashboard?window=7d&pool=gemini", tokA)
+	gemPool := dashGem.Team.Pools[pricing.PoolGemini]
+	if gemPool.CapSource != "calibrated" || math.Abs(gemPool.EffectiveCapUSD-1600.0) > 1e-2 {
+		t.Fatalf("calibrated gemini pool mismatch: %+v", gemPool)
+	}
+	if dashGem.Team.EffectiveCapSource != "calibrated" || math.Abs(dashGem.Team.EffectivePoolCapUSD-1600.0) > 1e-2 {
+		t.Fatalf("calibrated gemini team summary mismatch: cap=%v source=%s", dashGem.Team.EffectivePoolCapUSD, dashGem.Team.EffectiveCapSource)
+	}
+	gemMembers := byName(dashGem.Members)
+	if m := gemMembers["Alice"]; m.EffectiveCapSource != "calibrated" ||
+		math.Abs(m.EffectiveCapUSD-400.0) > 1e-2 ||
+		math.Abs(m.ReferenceCapUSD-600.0) > 1e-2 ||
+		math.Abs(m.QuotaCapUSD-600.0) > 1e-2 ||
+		math.Abs(m.EffectiveUsedPct-92.5) > 0.05 ||
+		m.QuotaStatus != "warn" {
+		t.Fatalf("calibrated gemini Alice mismatch: %+v", m)
+	}
+	if m := gemMembers["Bob"]; math.Abs(m.EffectiveUsedPct-75.0) > 0.05 || m.QuotaStatus != "warn" {
+		t.Fatalf("calibrated gemini Bob (75%%) should be warn: %+v", m)
+	}
+	if m := gemMembers["Carol"]; math.Abs(m.EffectiveUsedPct-25.0) > 0.05 || m.QuotaStatus != "ok" {
+		t.Fatalf("calibrated gemini Carol (25%%) should be ok: %+v", m)
+	}
+
+	// 2b. 筛选 pool=all：有效满池 = $1600(实测) + $50(参考) = $1650，每人有效额度 = $412.50，参考额度 = $612.50
+	// Alice 总计 $380 => 380 / 412.50 = 92.12% (warn)，同时保留 legacy quota_cap_usd=$612.50 & quota_usage_pct=62.04%
+	dashAll := fetchDashboard(t, ts.URL+"/api/dashboard?window=7d&pool=all", tokA)
+	if dashAll.Team.EffectiveCapSource != "calibrated" || math.Abs(dashAll.Team.EffectivePoolCapUSD-1650.0) > 1e-2 {
+		t.Fatalf("calibrated all team summary mismatch: cap=%v source=%s", dashAll.Team.EffectivePoolCapUSD, dashAll.Team.EffectiveCapSource)
+	}
+	allMembers := byName(dashAll.Members)
+	if m := allMembers["Alice"]; m.EffectiveCapSource != "calibrated" ||
+		math.Abs(m.EffectiveCapUSD-412.50) > 1e-2 ||
+		math.Abs(m.ReferenceCapUSD-612.50) > 1e-2 ||
+		math.Abs(m.QuotaCapUSD-612.50) > 1e-2 ||
+		math.Abs(m.QuotaUsagePct-62.04) > 0.05 ||
+		math.Abs(m.EffectiveUsedPct-92.12) > 0.05 ||
+		m.QuotaStatus != "warn" {
+		t.Fatalf("calibrated all Alice mismatch: %+v", m)
+	}
+
+	// 2c. 筛选 pool=claude_gpt：Claude 池未校准，回退静态参考 ($50 / 4 = $12.50)，Alice=$10 => 80% (warn)
+	dashCld := fetchDashboard(t, ts.URL+"/api/dashboard?window=7d&pool=claude_gpt", tokA)
+	if dashCld.Team.EffectiveCapSource != "reference" || math.Abs(dashCld.Team.EffectivePoolCapUSD-50.0) > 1e-2 {
+		t.Fatalf("uncalibrated claude team summary mismatch: cap=%v source=%s", dashCld.Team.EffectivePoolCapUSD, dashCld.Team.EffectiveCapSource)
+	}
+	cldMembers := byName(dashCld.Members)
+	if m := cldMembers["Alice"]; m.EffectiveCapSource != "reference" ||
+		math.Abs(m.EffectiveCapUSD-12.50) > 1e-2 ||
+		math.Abs(m.EffectiveUsedPct-80.0) > 0.05 ||
+		m.QuotaStatus != "warn" {
+		t.Fatalf("claude Alice mismatch: %+v", m)
+	}
+
+	// 3. 验证 >=95% 触发 over 状态：给 Alice 再补 $20 Gemini 用量 -> Gemini 总计 $820 (implied $1640, 人均 $410), Alice=$390 => 390/410 = 95.12% -> over
+	ingestCost(tokA, "eff-a-gem-over", "gemini-4-carbon-high", 1_000_000) // +$20
+	dashOver := fetchDashboard(t, ts.URL+"/api/dashboard?window=7d&pool=gemini", tokA)
+	overMembers := byName(dashOver.Members)
+	if m := overMembers["Alice"]; m.EffectiveUsedPct < 95.0 || m.QuotaStatus != "over" {
+		t.Fatalf("Alice >=95%% should have status=over, got pct=%v status=%s", m.EffectiveUsedPct, m.QuotaStatus)
+	}
+}
