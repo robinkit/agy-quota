@@ -1172,8 +1172,11 @@ test('POST /api/sync-official 与 syncOfficialQuota 开关保存（防串号、�
     try {
       const { token, html } = await fetchDashboardToken(inst.url);
       assert.ok(html.includes('id="input-sync-official-quota"'), 'dashboard.html 应包含官方余量开关');
-      assert.ok(html.includes('id="btn-sync-official-config"'), 'dashboard.html 应包含配置区手动查询按钮');
-      assert.ok(html.includes('id="btn-sync-official-board"'), 'dashboard.html 应包含看板区手动查询按钮');
+      assert.ok(html.includes('自动低频上传官方余量'), 'dashboard.html 应使用「自动低频上传官方余量」开关文案');
+      assert.ok(html.includes('id="btn-sync-official-config"'), 'dashboard.html 应包含配置区手动上传按钮');
+      assert.ok(html.includes('立即上传官方余量'), 'dashboard.html 配置区应使用「立即上传官方余量」文案');
+      assert.ok(html.includes('id="btn-sync-official-board"'), 'dashboard.html 应包含看板区手动上传按钮');
+      assert.ok(html.includes('>上传官方余量</button>'), 'dashboard.html 看板区应使用「上传官方余量」文案');
 
       // 1. 无 token 拒 403
       const noTok = await fetch(`${inst.url}/api/sync-official`, { method: 'POST', body: '{}' });
@@ -1214,7 +1217,7 @@ test('POST /api/sync-official 与 syncOfficialQuota 开关保存（防串号、�
       const manualBody = await manualRes.json();
       assert.equal(manualBody.ok, true);
       assert.equal(runnerCalls, 1);
-      assert.match(manualBody.message, /Gemini 剩 69%/);
+      assert.match(manualBody.message, /已上传官方余量：Gemini 剩 69%/);
       assert.match(manualBody.message, /Claude\/GPT 剩 48%/);
       assert.equal(manualBody.officialQuotas.length, 3);
       const latestIngest = remote.ingests[remote.ingests.length - 1].body;

@@ -99,7 +99,7 @@ test('resolveMemberEffectiveQuota 在已校准与未校准状态下精确解析�
     event_count: 120,
     heartbeat_status: 'online',
     last_heartbeat_at: '2026-12-24T00:00:00Z',
-    agent_version: '0.5.6',
+    agent_version: '0.5.7',
     agent_os: 'windows/amd64',
     account_match_status: 'matched',
     account_masked: 'al***@gmail.com',
@@ -182,12 +182,13 @@ test('formatOfficialQuotaSummary 正确格式化官方余量提示', () => {
       { bucket_id: 'gemini-weekly', remaining_fraction: 0.69, observed_at: '2026-12-24T00:00:00Z' },
       { bucket_id: '3p-weekly', remaining_fraction: 0.48, observed_at: '2026-12-24T00:00:00Z' }
     ]),
-    '已同步官方余量：Gemini 剩 69% · Claude/GPT 剩 48%'
+    '已上传官方余量：Gemini 剩 69% · Claude/GPT 剩 48%'
   )
   assert.equal(
     formatOfficialQuotaSummary([
       { bucket_id: 'gemini-5h', remaining_fraction: 0.82, observed_at: '2026-12-24T00:00:00Z' }
     ]),
-    '已同步官方余量：Gemini 剩 82%'
+    '已上传官方余量：Gemini 剩 82%'
   )
+  assert.equal(formatOfficialQuotaSummary([]), '已上传官方余量')
 })

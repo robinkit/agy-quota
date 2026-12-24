@@ -8,6 +8,7 @@ import {
   normalizeCarpoolCode,
   normalizeServerUrl,
   STORAGE_AUTH_KEY,
+  STORAGE_PANEL_PREFS_KEY,
   type DashboardResponse,
   type WorkerStatusSnapshot
 } from './protocol'
@@ -670,6 +671,98 @@ test('首次通过 settings.json 自动上车后自动拉取 /api/dashboard 填�
       assert.equal(snap.dashboard.carpool?.name, '极客 20x 家庭组')
       const dashCalls = fake.requests.filter((r) => r.url.includes('/api/dashboard'))
       assert.ok(dashCalls.length >= 1)
+    } finally {
+      await worker.deactivate()
+    }
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('连续轮询值未变化不重复调用 storage.set，值真正变化时正常落盘', async () => {
+  const dir = makeTempDir('agy-quota-storage-dedup-')
+  try {
+    const fake = createFakeServer()
+    const stateFile = path.join(dir, 'orca-plugin-state.json')
+    let currentNow = cstTimeMs(2026, 12, 24, 10, 0, 0)
+
+    const host = mockHost({
+      capabilities: ['storage:own', 'settings:own'],
+      settings: {
+        serverUrl: 'quota.example.com',
+        carpoolCode: 'AGY-ABCD-2345-WXYZ',
+        email: 'alice@gmail.com',
+        syncIntervalSec: 15,
+        paused: false,
+        statusBarEnabled: false
+      }
+    })
+
+    const storageSetCalls: Array<{ key: string; value: unknown }> = []
+    const baseActivate = createWorkerActivation({
+      transport: fake.transport,
+      sourceRoots: [],
+      appStoragePath: path.join(dir, 'missing-app-storage.json'),
+      stateFilePath: stateFile,
+      tzOffsetMinutes: CST_OFFSET_MIN,
+      nowMs: () => currentNow,
+      autoStartBackground: false
+    })
+
+    const worker = await mountWorker(
+      {
+        default: async (orca) => {
+          const origSet = orca.storage.set.bind(orca.storage)
+          return baseActivate({
+            ...orca,
+            storage: {
+              ...orca.storage,
+              set: async (key, value) => {
+                storageSetCalls.push({ key, value })
+                return origSet(key, value)
+              }
+            }
+          })
+        },
+        deactivate
+      },
+      { host }
+    )
+
+    try {
+      const countByKey = (key: string) => storageSetCalls.filter((c) => c.key === key).length
+
+      // 1. 首次同步触发 join 并写入一次 agyQuota.auth.v1，紧随其后的 pullRemoteConfig 未变更不重复写盘
+      await worker.request('quota.syncNow')
+      assert.equal(countByKey(STORAGE_AUTH_KEY), 1)
+
+      // 2. 模拟连续 3 轮 15 秒轮询（时间推进，但远端配置未变）：0 次额外 storage.set
+      for (let i = 1; i <= 3; i++) {
+        currentNow += 15_000
+        await worker.request('quota.syncNow')
+      }
+      assert.equal(countByKey(STORAGE_AUTH_KEY), 1)
+
+      // 3. 远端配置真正变化（strict_account_match: true -> false）：正常触发 1 次 storage.set
+      fake.setStrict(false)
+      currentNow += 15_000
+      await worker.request('quota.syncNow')
+      assert.equal(countByKey(STORAGE_AUTH_KEY), 2)
+      const storedAfterChange = host.data().storage[STORAGE_AUTH_KEY] as Record<string, unknown>
+      assert.equal(storedAfterChange.strictAccountMatch, false)
+
+      // 4. 变更后再轮询且无新变化：不再重复写盘
+      currentNow += 15_000
+      await worker.request('quota.syncNow')
+      assert.equal(countByKey(STORAGE_AUTH_KEY), 2)
+
+      // 5. 面板偏好相同值重复请求不重复写盘，切换窗口/池子后正常写盘
+      await worker.request('quota.fetchDashboard', { window: '5h', pool: 'gemini' })
+      assert.equal(countByKey(STORAGE_PANEL_PREFS_KEY), 1)
+      await worker.request('quota.fetchDashboard', { window: '5h', pool: 'gemini' })
+      assert.equal(countByKey(STORAGE_PANEL_PREFS_KEY), 1)
+      await worker.request('quota.fetchDashboard', { window: '7d', pool: 'all' })
+      assert.equal(countByKey(STORAGE_PANEL_PREFS_KEY), 2)
     } finally {
       await worker.deactivate()
     }

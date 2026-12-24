@@ -154,9 +154,9 @@ async function handleSyncOfficialQuota(): Promise<void> {
     if (res?.snapshot) {
       applySnapshot(res.snapshot)
     }
-    showNotice(res?.message || (res?.ok ? '已同步官方余量' : '查询官方余量失败'), res?.ok ? 'ok' : 'err')
+    showNotice(res?.message || (res?.ok ? '已上传官方余量' : '上传官方余量失败'), res?.ok ? 'ok' : 'err')
   } catch (err) {
-    showNotice(err instanceof Error ? err.message : '查询官方余量失败', 'err')
+    showNotice(err instanceof Error ? err.message : '上传官方余量失败', 'err')
   } finally {
     uiState.syncingOfficial = false
     render()
@@ -289,11 +289,11 @@ function renderTopBar(snap: WorkerStatusSnapshot): string {
                 type="button"
                 class="aq-btn-icon"
                 data-action="sync-official"
-                title="单次只读执行 agy usage --json 对账官方剩余百分比"
+                title="单次只读采集 agy usage --json 并上传官方剩余百分比与重置时间"
                 ${uiState.syncingOfficial ? 'disabled' : ''}
               >
                 <span class="${uiState.syncingOfficial ? 'aq-spin' : ''}">${SVG.gauge}</span>
-                <span>${uiState.syncingOfficial ? '查询中' : '查官方余量'}</span>
+                <span>${uiState.syncingOfficial ? '上传中…' : '上传官方余量'}</span>
               </button>`
             : ''
         }
@@ -479,17 +479,17 @@ function renderConfigCard(snap: WorkerStatusSnapshot): string {
                 data-field="syncOfficialQuota"
                 ${d.syncOfficialQuota ? 'checked' : ''}
               />
-              <span>低频同步官方余量 (agy usage)</span>
+              <span>自动低频上传官方余量 (agy usage)</span>
             </label>
             <button
               type="button"
               class="aq-btn-ghost aq-btn-xs"
               data-action="sync-official"
-              title="手动执行一次只读 agy usage --json 并上报官方余量"
+              title="手动执行一次只读 agy usage --json 并上传官方余量"
               ${uiState.syncingOfficial ? 'disabled' : ''}
-            >${uiState.syncingOfficial ? '查询中...' : '查官方余量'}</button>
+            >${uiState.syncingOfficial ? '上传中…' : '上传官方余量'}</button>
           </div>
-          <div class="aq-field-hint">全车 4 人只需 1 人开启，≥30 分钟且有新用量时低频只读同步（默认关闭）</div>
+          <div class="aq-field-hint">全车 4 人只需 1 人开启，默认关闭，≥30 分钟且有新用量时低频只读采集并上传官方剩余百分比与重置时间</div>
         </div>
 
         <div class="aq-form-actions">
@@ -604,7 +604,7 @@ function renderSharedPoolHero(
                 class="aq-btn-ghost aq-btn-xs"
                 data-action="sync-official"
                 ${uiState.syncingOfficial ? 'disabled' : ''}
-              >${uiState.syncingOfficial ? '查询中...' : '查官方余量'}</button>`
+              >${uiState.syncingOfficial ? '上传中…' : '上传官方余量'}</button>`
         }
       </div>
 
@@ -654,7 +654,7 @@ function renderSharedPoolHero(
         ${
           hasOfficial
             ? `<span>全车已报 ${esc(formatUsd(costUsd))}（已用 ${esc(formatPercent(usedPct))}） · 参考 ${esc(formatUsdCompact(refCapUsd))}</span>`
-            : `<span>未校准官方余量 · 点击「查官方余量」获取真实满池与重置倒计时</span>`
+            : `<span>未校准官方余量 · 点击「上传官方余量」获取真实满池与重置倒计时</span>`
         }
       </div>
 

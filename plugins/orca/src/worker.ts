@@ -306,6 +306,8 @@ export function createWorkerActivation(deps: WorkerDependencies = {}) {
 
     let settings: PluginSettings = { ...DEFAULT_SETTINGS }
     let auth: CachedAuthRecord = emptyAuthRecord()
+    let lastPersistedAuthJson = ''
+    let lastPersistedPanelPrefsJson = ''
     let connectionStatus: ConnectionState = 'unconfigured'
     let lastError = ''
     let lastScanAt = ''
@@ -336,6 +338,9 @@ export function createWorkerActivation(deps: WorkerDependencies = {}) {
       try {
         const storedAuth = await orca.storage.get(STORAGE_AUTH_KEY)
         auth = parseCachedAuth(storedAuth)
+        if (storedAuth && typeof storedAuth === 'object' && !Array.isArray(storedAuth)) {
+          lastPersistedAuthJson = JSON.stringify(auth)
+        }
       } catch {
         auth = emptyAuthRecord()
       }
@@ -346,6 +351,10 @@ export function createWorkerActivation(deps: WorkerDependencies = {}) {
           const prefs = rawPrefs as Record<string, unknown>
           dashboardWindow = normalizeDashboardWindow(prefs.window)
           dashboardPool = normalizeDashboardPool(prefs.pool)
+          lastPersistedPanelPrefsJson = JSON.stringify({
+            window: dashboardWindow,
+            pool: dashboardPool
+          })
         }
       } catch {
         // 使用默认 7d / all
@@ -444,10 +453,29 @@ export function createWorkerActivation(deps: WorkerDependencies = {}) {
     }
 
     async function persistAuth(): Promise<void> {
+      const serialized = JSON.stringify(auth)
+      if (serialized === lastPersistedAuthJson) {
+        return
+      }
       try {
         await orca.storage.set(STORAGE_AUTH_KEY, auth as unknown as JsonValue)
+        lastPersistedAuthJson = serialized
       } catch {
         // 忽略临时存储错误
+      }
+    }
+
+    async function persistPanelPrefs(win: DashboardWindow, pool: DashboardPool): Promise<void> {
+      const payload = { window: win, pool }
+      const serialized = JSON.stringify(payload)
+      if (serialized === lastPersistedPanelPrefsJson) {
+        return
+      }
+      try {
+        await orca.storage.set(STORAGE_PANEL_PREFS_KEY, payload)
+        lastPersistedPanelPrefsJson = serialized
+      } catch {
+        // 忽略偏好持久化异常
       }
     }
 
@@ -544,19 +572,33 @@ export function createWorkerActivation(deps: WorkerDependencies = {}) {
         ? [nextEmail]
         : (cfg.bound_accounts ?? []).map(normalizeEmail).filter(Boolean)
 
-      auth = {
-        ...auth,
-        carpoolName: cfg.carpool_name || auth.carpoolName,
-        memberName: cfg.member_name || auth.memberName,
-        memberEmail: nextEmail,
-        memberRole: cfg.member_role || auth.memberRole,
-        strictAccountMatch: Boolean(cfg.strict_account_match),
-        boundAccounts: nextBound,
-        remoteConfigSyncedAt: formatIsoNow(nowMs)
+      const nextCarpoolName = cfg.carpool_name || auth.carpoolName
+      const nextMemberName = cfg.member_name || auth.memberName
+      const nextMemberRole = cfg.member_role || auth.memberRole
+      const nextStrict = Boolean(cfg.strict_account_match)
+      const authChanged =
+        nextCarpoolName !== auth.carpoolName ||
+        nextMemberName !== auth.memberName ||
+        nextEmail !== auth.memberEmail ||
+        nextMemberRole !== auth.memberRole ||
+        nextStrict !== auth.strictAccountMatch ||
+        nextBound.join(',') !== prevBound
+
+      if (authChanged) {
+        auth = {
+          ...auth,
+          carpoolName: nextCarpoolName,
+          memberName: nextMemberName,
+          memberEmail: nextEmail,
+          memberRole: nextMemberRole,
+          strictAccountMatch: nextStrict,
+          boundAccounts: nextBound,
+          remoteConfigSyncedAt: formatIsoNow(nowMs)
+        }
       }
       await persistAuth()
 
-      if (prevStrict !== auth.strictAccountMatch || prevBound !== nextBound.join(',')) {
+      if (prevStrict !== nextStrict || prevBound !== nextBound.join(',')) {
         stateStore.resetForRescan(false)
         stateStore.save()
       }
@@ -1039,7 +1081,7 @@ export function createWorkerActivation(deps: WorkerDependencies = {}) {
 
         return makeResult(true, formatOfficialQuotaSummary(records), records)
       } catch (err) {
-        const msg = err instanceof Error ? err.message : '查询官方余量失败'
+        const msg = err instanceof Error ? err.message : '上传官方余量失败'
         return makeResult(false, msg)
       }
     }
@@ -1068,11 +1110,7 @@ export function createWorkerActivation(deps: WorkerDependencies = {}) {
         const pool = normalizeDashboardPool(req.pool ?? dashboardPool)
         dashboardWindow = win
         dashboardPool = pool
-        try {
-          await orca.storage.set(STORAGE_PANEL_PREFS_KEY, { window: win, pool })
-        } catch {
-          // 忽略偏好持久化异常
-        }
+        await persistPanelPrefs(win, pool)
         if (auth.serverUrl && auth.deviceToken) {
           await refreshDashboardInternal(win, pool)
         } else if (hasCompleteCoreSettings(settings)) {

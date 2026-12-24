@@ -164,8 +164,8 @@
                   id="btn-sync-official-board"
                   class="btn btn-xs"
                   type="button"
-                  title="单次只读执行 agy usage --json 同步官方剩余百分比"
-                >查官方余量</button>
+                  title="单次只读采集 agy usage --json 并上传官方剩余百分比与重置时间"
+                >上传官方余量</button>
                 <span id="team-events-badge" class="badge badge-neutral num">0 次调用</span>
               </div>
             </div>
@@ -290,16 +290,16 @@
             <div class="official-quota-toggle-wrap">
               <label class="official-toggle-label" for="input-sync-official-quota">
                 <input id="input-sync-official-quota" type="checkbox" />
-                <span>低频同步官方余量 (<code>agy usage</code>)</span>
+                <span>自动低频上传官方余量 (<code>agy usage</code>)</span>
               </label>
-              <span class="official-toggle-hint">全车 4 人只需 1 人开启，≥30 分钟且有新用量时低频只读同步（默认关闭，0 自动 CLI 调用）</span>
+              <span class="official-toggle-hint">全车 4 人只需 1 人开启，默认关闭，≥30 分钟且有新用量时低频只读采集并上传官方剩余百分比与重置时间</span>
             </div>
             <button
               id="btn-sync-official-config"
               class="btn btn-sm"
               type="button"
-              title="手动触发一次只读 agy usage --json 查询并同步至全队看板"
-            >立即查询官方余量</button>
+              title="手动触发一次只读 agy usage --json 采集并上传至全队看板"
+            >立即上传官方余量</button>
           </div>
 
           <div class="config-footer">

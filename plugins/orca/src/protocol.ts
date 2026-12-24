@@ -1,6 +1,6 @@
 // 面板与后台 Worker 共享的协议类型、配置默认值与规范化工具函数（纯跨环境实现，无 Node 依赖）。
 
-export const PLUGIN_VERSION = '0.5.6'
+export const PLUGIN_VERSION = '0.5.7'
 export const PANEL_ID = 'agy-quota'
 export const STATUS_BAR_ITEM_ID = 'agy-quota-status'
 
@@ -263,10 +263,10 @@ export interface SyncOfficialQuotaResult {
   snapshot: WorkerStatusSnapshot
 }
 
-/** 将官方配额桶快照格式化为简洁易读的中文提示（如「已同步官方余量：Gemini 剩 69% · Claude/GPT 剩 100%」）。 */
+/** 将官方配额桶快照格式化为简洁易读的中文提示（如「已上传官方余量：Gemini 剩 69% · Claude/GPT 剩 100%」）。 */
 export function formatOfficialQuotaSummary(records: readonly OfficialQuotaWire[]): string {
   if (!Array.isArray(records) || records.length === 0) {
-    return '已同步官方余量'
+    return '已上传官方余量'
   }
   const byId = new Map<string, number>()
   for (const r of records) {
@@ -284,7 +284,7 @@ export function formatOfficialQuotaSummary(records: readonly OfficialQuotaWire[]
   if (claudePct !== undefined) {
     parts.push(`Claude/GPT 剩 ${claudePct}%`)
   }
-  return parts.length > 0 ? `已同步官方余量：${parts.join(' · ')}` : `已同步 ${records.length} 项官方余量`
+  return parts.length > 0 ? `已上传官方余量：${parts.join(' · ')}` : `已上传 ${records.length} 项官方余量`
 }
 
 export interface FetchDashboardInput {

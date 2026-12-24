@@ -2,7 +2,7 @@
   "manifestVersion": 2,
   "id": "agy-quota",
   "name": "AGY Quota",
-  "version": "0.5.6",
+  "version": "0.5.7",
   "description": "AGY 20x 拼车配额统计与后台只读上报插件：3 参数极简上车、常驻纯只读脱敏扫描本地 AGY/Orca 日志（默认 0 次调用 agy CLI）、右侧栏全队配额看板。",
   "license": "MIT",
   "repository": "https://github.com/robinkit/agy-quota",
@@ -92,8 +92,8 @@
       },
       {
         "key": "syncOfficialQuota",
-        "title": "低频同步官方 agy 配额（默认关闭）",
-        "description": "默认关闭（对 Google 0 次额外请求，推荐网页手填或按需手动运行 agy-quota sync-official）。仅在手动开启后，才会于首次同步或有新增本地用量时低频（≥30 分钟）只读调用 agy usage --json。",
+        "title": "自动低频上传官方余量 (agy usage)",
+        "description": "全车 4 人只需 1 人开启，默认关闭（对 Google 0 次额外请求），≥30 分钟且有新用量时低频只读采集并上传官方剩余百分比与重置时间。",
         "type": "boolean",
         "default": false
       }

@@ -1,6 +1,6 @@
 {
   "name": "agy-quota",
-  "version": "0.5.6",
+  "version": "0.5.7",
   "description": "AGY Quota unified package: read-only local Antigravity usage collector (zero default CLI calls) and team dashboard plugin for Magpie.",
   "author": "robinkit",
   "homepage": "https://github.com/robinkit/agy-quota#readme",

@@ -53,9 +53,9 @@ const PKG_VERSION = (() => {
   try {
     const pkgPath = fileURLToPath(new URL('../../../package.json', import.meta.url));
     const pkg = JSON.parse(fs.readFileSync(pkgPath, 'utf8'));
-    return String(pkg.version || '0.5.6');
+    return String(pkg.version || '0.5.7');
   } catch {
-    return '0.5.6';
+    return '0.5.7';
   }
 })();
 
@@ -111,13 +111,13 @@ function round4(v) {
 }
 
 /**
- * 将官方配额桶快照格式化为简洁易读的中文提示（如「已同步官方余量：Gemini 剩 88% · Claude/GPT 剩 100%」）。
+ * 将官方配额桶快照格式化为简洁易读的中文提示（如「已上传官方余量：Gemini 剩 88% · Claude/GPT 剩 100%」）。
  * @param {Array<{ bucket_id?: string, remaining_fraction?: number }>} records
  * @returns {string}
  */
 export function formatOfficialQuotaSummary(records) {
   if (!Array.isArray(records) || records.length === 0) {
-    return '已同步官方余量';
+    return '已上传官方余量';
   }
   const byId = new Map();
   for (const r of records) {
@@ -135,7 +135,7 @@ export function formatOfficialQuotaSummary(records) {
   if (claudePct !== undefined) {
     parts.push(`Claude/GPT 剩 ${claudePct}%`);
   }
-  return parts.length > 0 ? `已同步官方余量：${parts.join(' · ')}` : `已同步 ${records.length} 项官方余量`;
+  return parts.length > 0 ? `已上传官方余量：${parts.join(' · ')}` : `已上传 ${records.length} 项官方余量`;
 }
 
 export class Collector {

@@ -1053,26 +1053,26 @@
     if (state.syncingOfficial) return;
     const cfgBtn = byId('btn-sync-official-config');
     const boardBtn = byId('btn-sync-official-board');
-    const cfgOrig = cfgBtn?.textContent || '立即查询官方余量';
-    const boardOrig = boardBtn?.textContent || '查官方余量';
+    const cfgOrig = cfgBtn?.textContent || '立即上传官方余量';
+    const boardOrig = boardBtn?.textContent || '上传官方余量';
 
     state.syncingOfficial = true;
     if (cfgBtn) {
       cfgBtn.disabled = true;
-      cfgBtn.textContent = '查询中...';
+      cfgBtn.textContent = '上传中…';
     }
     if (boardBtn) {
       boardBtn.disabled = true;
-      boardBtn.textContent = '查询中...';
+      boardBtn.textContent = '上传中…';
     }
     try {
       const res = await apiFetch('/api/sync-official', { method: 'POST', body: '{}' }, OFFICIAL_SYNC_TIMEOUT_MS);
       if (res.status) renderStatus(res.status);
-      showToast(res.message || '已同步官方余量');
+      showToast(res.message || '已上传官方余量');
       await refreshAll();
     } catch (err) {
       if (err?.tokenReloadTriggered) return;
-      showToast(err?.message || '查询官方余量失败', true);
+      showToast(err?.message || '上传官方余量失败', true);
     } finally {
       state.syncingOfficial = false;
       if (cfgBtn) {
