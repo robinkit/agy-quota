@@ -99,14 +99,12 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("POST /api/auth/logout", s.handleLogout)
 	s.mux.HandleFunc("GET /api/auth/me", s.handleMe)
 
-	// 看板、顶栏点选自己身份邮箱、网页手动填入官方剩余%、成员备注与校准（严格按 carpool_id 隔离）
+	// 看板、顶栏点选自己身份邮箱、网页手动填入官方剩余%与成员备注（严格按 carpool_id 隔离）
 	s.mux.HandleFunc("GET /api/dashboard", s.requireAuth(s.handleDashboard))
 	s.mux.HandleFunc("POST /api/official-quotas/manual", s.requireAuth(s.handleManualOfficialQuota))
 	s.mux.HandleFunc("POST /api/carpool/select-identity", s.requireAuth(s.handleSelectIdentity))
 	s.mux.HandleFunc("POST /api/carpool/bind-self", s.requireAuth(s.handleCarpoolBindSelf))
 	s.mux.HandleFunc("PUT /api/member/profile", s.requireWritableMember(s.handleMemberUpdateProfile))
-	s.mux.HandleFunc("POST /api/calibrations", s.requireWritableMember(s.handleCreateCalibration))
-	s.mux.HandleFunc("POST /api/rate-limits/{id}/adopt", s.requireWritableMember(s.handleAdoptRateLimit))
 
 	// 采集器配置同步与上报（Bearer agy_dev_... 认证，无 Cookie CSRF）
 	s.mux.HandleFunc("GET /api/agent/config", s.requireBearer(s.handleAgentConfig))

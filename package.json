@@ -1,7 +1,7 @@
 {
   "name": "agy-quota",
   "version": "0.5.7",
-  "description": "AGY Quota unified package: read-only local Antigravity usage collector (zero default CLI calls) and team dashboard plugin for Magpie.",
+  "description": "AGY Quota unified package: read-only local Antigravity log collector, on-demand official quota sync/manual calibration, and dual-ratio carpool dashboard for Magpie.",
   "author": "robinkit",
   "homepage": "https://github.com/robinkit/agy-quota#readme",
   "type": "module",
@@ -31,8 +31,8 @@
   "magpie": {
     "name": "AGY Quota",
     "summary": {
-      "en": "Read-only Antigravity local log collector (zero default CLI calls) & carpool dashboard for agy-quota.",
-      "zh": "纯只读增量扫描本机 AGY 日志（默认 0 次 CLI 调用）并静默上报至 agy-quota 拼车看板。"
+      "en": "Read-only local logs + on-demand official quota calibration + dual-ratio carpool dashboard for agy-quota.",
+      "zh": "纯只读本地日志 + 官方余量按需上传/手填校准 + 实测均摊双比例拼车看板。"
     },
     "page": {
       "title": "AGY Quota",

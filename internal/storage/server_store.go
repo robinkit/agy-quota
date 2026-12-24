@@ -40,7 +40,7 @@ const (
 	SessionTypeViewer = "viewer"
 )
 
-// Carpool 表示一个独立的拼车车队（所有用量/成员/限流/池子配置严格按 carpool_id 隔离）。
+// Carpool 表示一个独立的拼车车队（所有用量/成员/池子配置严格按 carpool_id 隔离）。
 type Carpool struct {
 	ID                 int64  `json:"id"`
 	Name               string `json:"name"`
@@ -134,46 +134,13 @@ type UsageEventRow struct {
 	OutputTokens    int64  `json:"output_tokens"`
 }
 
-// RateLimitEventRow 表示服务端持久化的脱敏限流事件。
-type RateLimitEventRow struct {
-	ID             int64   `json:"id"`
-	CarpoolID      int64   `json:"carpool_id"`
-	MemberID       int64   `json:"member_id"`
-	MemberName     string  `json:"member_name"`
-	SessionHash    string  `json:"session_hash"`
-	StepIndex      int     `json:"step_index"`
-	CreatedAt      string  `json:"created_at"`
-	Pool           string  `json:"pool"`
-	ErrorCategory  string  `json:"error_category"`
-	TotalCost5hUSD float64 `json:"total_cost_5h_usd"`
-	TotalCost7dUSD float64 `json:"total_cost_7d_usd"`
-	AdoptedWindow  string  `json:"adopted_window"`
-}
-
-// PoolSetting 表示单个车队内单个配额池的 20x 容量基准设置。
+// PoolSetting 表示单个车队内单个配额池的 20x 官方参考额度设置。
 type PoolSetting struct {
-	CarpoolID       int64   `json:"carpool_id"`
-	Pool            string  `json:"pool"`
-	Cap5hUSD        float64 `json:"cap_5h_usd"`
-	Cap7dUSD        float64 `json:"cap_7d_usd"`
-	Cap5hCalibrated bool    `json:"cap_5h_calibrated"`
-	Cap7dCalibrated bool    `json:"cap_7d_calibrated"`
-	UpdatedAt       string  `json:"updated_at"`
-}
-
-// PoolCalibration 表示单个车队的一次 20x 池子容量校准样本快照。
-type PoolCalibration struct {
-	ID             int64   `json:"id"`
-	CarpoolID      int64   `json:"carpool_id"`
-	Pool           string  `json:"pool"`
-	WindowType     string  `json:"window_type"`
-	TotalCostUSD   float64 `json:"total_cost_usd"`
-	Source         string  `json:"source"`
-	ReportedBy     int64   `json:"reported_by"`
-	ReportedByName string  `json:"reported_by_name"`
-	Note           string  `json:"note"`
-	Adopted        bool    `json:"adopted"`
-	CreatedAt      string  `json:"created_at"`
+	CarpoolID int64   `json:"carpool_id"`
+	Pool      string  `json:"pool"`
+	Cap5hUSD  float64 `json:"cap_5h_usd"`
+	Cap7dUSD  float64 `json:"cap_7d_usd"`
+	UpdatedAt string  `json:"updated_at"`
 }
 
 // OfficialQuotaSnapshot 表示官方共享池配额快照（来源可为手动单次 `agy-quota sync-official`/CLI 或网页手动填入）。
@@ -340,23 +307,6 @@ CREATE TABLE IF NOT EXISTS usage_events (
 CREATE INDEX IF NOT EXISTS idx_usage_events_carpool_time ON usage_events(carpool_id, created_at);
 CREATE INDEX IF NOT EXISTS idx_usage_events_carpool_member ON usage_events(carpool_id, member_id, created_at);
 
-CREATE TABLE IF NOT EXISTS rate_limit_events (
-	id INTEGER PRIMARY KEY AUTOINCREMENT,
-	carpool_id INTEGER NOT NULL REFERENCES carpools(id) ON DELETE CASCADE,
-	member_id INTEGER NOT NULL REFERENCES members(id) ON DELETE CASCADE,
-	session_hash TEXT NOT NULL,
-	step_index INTEGER NOT NULL,
-	created_at TEXT NOT NULL,
-	pool TEXT NOT NULL,
-	error_category TEXT NOT NULL,
-	total_cost_5h_usd REAL NOT NULL DEFAULT 0,
-	total_cost_7d_usd REAL NOT NULL DEFAULT 0,
-	adopted_window TEXT NOT NULL DEFAULT '',
-	ingested_at TEXT NOT NULL,
-	UNIQUE(carpool_id, member_id, session_hash, step_index)
-);
-CREATE INDEX IF NOT EXISTS idx_rate_limit_carpool_time ON rate_limit_events(carpool_id, created_at);
-
 CREATE TABLE IF NOT EXISTS model_pricing (
 	id INTEGER PRIMARY KEY AUTOINCREMENT,
 	carpool_id INTEGER NOT NULL REFERENCES carpools(id) ON DELETE CASCADE,
@@ -381,21 +331,6 @@ CREATE TABLE IF NOT EXISTS pool_settings (
 	PRIMARY KEY(carpool_id, pool)
 );
 
-CREATE TABLE IF NOT EXISTS pool_calibrations (
-	id INTEGER PRIMARY KEY AUTOINCREMENT,
-	carpool_id INTEGER NOT NULL REFERENCES carpools(id) ON DELETE CASCADE,
-	pool TEXT NOT NULL,
-	window_type TEXT NOT NULL,
-	total_cost_usd REAL NOT NULL,
-	source TEXT NOT NULL,
-	reported_by INTEGER NOT NULL DEFAULT 0,
-	reported_by_name TEXT NOT NULL DEFAULT '',
-	note TEXT NOT NULL DEFAULT '',
-	adopted INTEGER NOT NULL DEFAULT 0,
-	created_at TEXT NOT NULL
-);
-CREATE INDEX IF NOT EXISTS idx_pool_calibrations_carpool_time ON pool_calibrations(carpool_id, created_at);
-
 CREATE TABLE IF NOT EXISTS carpool_quota_snapshots (
 	carpool_id INTEGER NOT NULL REFERENCES carpools(id) ON DELETE CASCADE,
 	bucket_id TEXT NOT NULL,
@@ -410,6 +345,10 @@ CREATE TABLE IF NOT EXISTS carpool_quota_snapshots (
 `
 	if _, err := s.db.Exec(schema); err != nil {
 		return fmt.Errorf("数据库建表失败: %w", err)
+	}
+	// 安全清理历史已废弃的撞限流事件与手动校准旧表（平滑兼容线上既有数据库，不触碰任何业务表）。
+	if _, err := s.db.Exec(`DROP TABLE IF EXISTS rate_limit_events; DROP TABLE IF EXISTS pool_calibrations;`); err != nil {
+		return fmt.Errorf("清理历史废弃表失败: %w", err)
 	}
 	// 无损自动迁移旧库表结构（v0.3.x -> v0.4.0 / v0.5.0 -> v0.5.1）
 	if err := ensureTableColumn(s.db, "members", "email", "TEXT NOT NULL DEFAULT ''"); err != nil {
@@ -1611,40 +1550,6 @@ func (s *ServerStore) IngestUsageEvents(carpoolID, memberID int64, records []sca
 	return inserted, nil
 }
 
-// IngestRateLimitEvents 幂等写入成员自动扫描到的脱敏限流事件，附带本车队当时窗口消耗快照。
-func (s *ServerStore) IngestRateLimitEvents(carpoolID, memberID int64, records []scanner.RateLimitRecord, calcSnapshot func(pool string, at time.Time) (cost5h, cost7d float64)) (inserted int, err error) {
-	if len(records) == 0 {
-		return 0, nil
-	}
-	now := time.Now().UTC().Format(time.RFC3339)
-	for _, r := range records {
-		if strings.TrimSpace(r.SessionHash) == "" {
-			continue
-		}
-		at, parseErr := time.Parse(time.RFC3339, r.CreatedAt)
-		if parseErr != nil {
-			at = time.Now().UTC()
-		}
-		var cost5h, cost7d float64
-		if calcSnapshot != nil {
-			cost5h, cost7d = calcSnapshot(r.Pool, at)
-		}
-		res, execErr := s.db.Exec(`
-			INSERT OR IGNORE INTO rate_limit_events(
-				carpool_id, member_id, session_hash, step_index, created_at, pool, error_category,
-				total_cost_5h_usd, total_cost_7d_usd, ingested_at
-			) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-		`, carpoolID, memberID, r.SessionHash, r.StepIndex, r.CreatedAt, r.Pool, r.ErrorCategory, cost5h, cost7d, now)
-		if execErr != nil {
-			return inserted, execErr
-		}
-		if n, _ := res.RowsAffected(); n > 0 {
-			inserted++
-		}
-	}
-	return inserted, nil
-}
-
 // QueryUsageEventsSince 查询指定车队在时间段内的全部调用事件。
 func (s *ServerStore) QueryUsageEventsSince(carpoolID int64, startUTC, endUTC time.Time) ([]UsageEventRow, error) {
 	rows, err := s.db.Query(`
@@ -1745,10 +1650,10 @@ func (s *ServerStore) DeletePricing(carpoolID, id int64) error {
 	return nil
 }
 
-// ListPoolSettings 返回指定车队各配额池的 20x 容量基准设置。
+// ListPoolSettings 返回指定车队各配额池的 20x 官方参考额度设置。
 func (s *ServerStore) ListPoolSettings(carpoolID int64) (map[string]PoolSetting, error) {
 	rows, err := s.db.Query(`
-		SELECT carpool_id, pool, cap_5h_usd, cap_7d_usd, cap_5h_calibrated, cap_7d_calibrated, updated_at
+		SELECT carpool_id, pool, cap_5h_usd, cap_7d_usd, updated_at
 		FROM pool_settings WHERE carpool_id=?
 	`, carpoolID)
 	if err != nil {
@@ -1759,175 +1664,25 @@ func (s *ServerStore) ListPoolSettings(carpoolID int64) (map[string]PoolSetting,
 	out := make(map[string]PoolSetting)
 	for rows.Next() {
 		var ps PoolSetting
-		var c5, c7 int
-		if err := rows.Scan(&ps.CarpoolID, &ps.Pool, &ps.Cap5hUSD, &ps.Cap7dUSD, &c5, &c7, &ps.UpdatedAt); err != nil {
+		if err := rows.Scan(&ps.CarpoolID, &ps.Pool, &ps.Cap5hUSD, &ps.Cap7dUSD, &ps.UpdatedAt); err != nil {
 			return nil, err
 		}
-		ps.Cap5hCalibrated = c5 == 1
-		ps.Cap7dCalibrated = c7 == 1
 		out[ps.Pool] = ps
 	}
 	return out, rows.Err()
 }
 
-// UpdatePoolCap 更新指定车队某池子 5h 或 7d 的 20x 容量基准。
-func (s *ServerStore) UpdatePoolCap(carpoolID int64, pool, windowType string, capUSD float64, calibrated bool) error {
-	if capUSD <= 0 {
-		return errors.New("容量基准必须大于 0")
-	}
-	pool = pricing.NormalizePool(pool)
-	now := time.Now().UTC().Format(time.RFC3339)
-	calInt := 0
-	if calibrated {
-		calInt = 1
-	}
-	switch windowType {
-	case "5h":
-		_, err := s.db.Exec(`UPDATE pool_settings SET cap_5h_usd=?, cap_5h_calibrated=?, updated_at=? WHERE carpool_id=? AND pool=?`, capUSD, calInt, now, carpoolID, pool)
-		return err
-	case "7d":
-		_, err := s.db.Exec(`UPDATE pool_settings SET cap_7d_usd=?, cap_7d_calibrated=?, updated_at=? WHERE carpool_id=? AND pool=?`, capUSD, calInt, now, carpoolID, pool)
-		return err
-	default:
-		return errors.New("窗口类型仅支持 5h 或 7d")
-	}
-}
-
-// UpdatePoolSetting 车主或站长同时更新某池子的 5h 与 7d 容量基准。
+// UpdatePoolSetting 站长同时更新某池子的 5h 与 7d 官方参考额度。
 func (s *ServerStore) UpdatePoolSetting(carpoolID int64, pool string, cap5h, cap7d float64) error {
 	if cap5h <= 0 || cap7d <= 0 {
-		return errors.New("容量基准必须大于 0")
+		return errors.New("官方参考额度必须大于 0")
 	}
 	pool = pricing.NormalizePool(pool)
 	now := time.Now().UTC().Format(time.RFC3339)
 	_, err := s.db.Exec(`
-		UPDATE pool_settings SET cap_5h_usd=?, cap_7d_usd=?, cap_5h_calibrated=1, cap_7d_calibrated=1, updated_at=?
+		UPDATE pool_settings SET cap_5h_usd=?, cap_7d_usd=?, updated_at=?
 		WHERE carpool_id=? AND pool=?
 	`, cap5h, cap7d, now, carpoolID, pool)
-	return err
-}
-
-// AddCalibration 记录指定车队的一条 20x 池子容量校准样本。
-func (s *ServerStore) AddCalibration(carpoolID int64, c PoolCalibration) (*PoolCalibration, error) {
-	c.CarpoolID = carpoolID
-	c.Pool = pricing.NormalizePool(c.Pool)
-	if c.WindowType != "5h" && c.WindowType != "7d" {
-		return nil, errors.New("校准窗口仅支持 5h 或 7d")
-	}
-	if c.TotalCostUSD <= 0 {
-		return nil, errors.New("校准金额必须大于 0")
-	}
-	if c.CreatedAt == "" {
-		c.CreatedAt = time.Now().UTC().Format(time.RFC3339)
-	}
-	adoptedInt := 0
-	if c.Adopted {
-		adoptedInt = 1
-	}
-	res, err := s.db.Exec(`
-		INSERT INTO pool_calibrations(carpool_id, pool, window_type, total_cost_usd, source, reported_by, reported_by_name, note, adopted, created_at)
-		VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-	`, carpoolID, c.Pool, c.WindowType, c.TotalCostUSD, c.Source, c.ReportedBy, c.ReportedByName, strings.TrimSpace(c.Note), adoptedInt, c.CreatedAt)
-	if err != nil {
-		return nil, err
-	}
-	c.ID, _ = res.LastInsertId()
-	if c.Adopted {
-		if err := s.UpdatePoolCap(carpoolID, c.Pool, c.WindowType, c.TotalCostUSD, true); err != nil {
-			return nil, err
-		}
-	}
-	return &c, nil
-}
-
-// ListRecentCalibrations 返回指定车队近期池子校准样本。
-func (s *ServerStore) ListRecentCalibrations(carpoolID int64, limit int) ([]PoolCalibration, error) {
-	if limit <= 0 {
-		limit = 20
-	}
-	rows, err := s.db.Query(`
-		SELECT id, carpool_id, pool, window_type, total_cost_usd, source, reported_by, reported_by_name, note, adopted, created_at
-		FROM pool_calibrations WHERE carpool_id=? ORDER BY created_at DESC, id DESC LIMIT ?
-	`, carpoolID, limit)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-
-	list := make([]PoolCalibration, 0)
-	for rows.Next() {
-		var c PoolCalibration
-		var adopted int
-		if err := rows.Scan(
-			&c.ID, &c.CarpoolID, &c.Pool, &c.WindowType, &c.TotalCostUSD, &c.Source,
-			&c.ReportedBy, &c.ReportedByName, &c.Note, &adopted, &c.CreatedAt,
-		); err != nil {
-			return nil, err
-		}
-		c.Adopted = adopted == 1
-		list = append(list, c)
-	}
-	return list, rows.Err()
-}
-
-// ListRecentRateLimits 返回指定车队近期成员自动上报的限流事件。
-func (s *ServerStore) ListRecentRateLimits(carpoolID int64, limit int) ([]RateLimitEventRow, error) {
-	if limit <= 0 {
-		limit = 20
-	}
-	rows, err := s.db.Query(`
-		SELECT r.id, r.carpool_id, r.member_id, m.name, r.session_hash, r.step_index, r.created_at,
-		       r.pool, r.error_category, r.total_cost_5h_usd, r.total_cost_7d_usd, r.adopted_window
-		FROM rate_limit_events r
-		JOIN members m ON m.id = r.member_id
-		WHERE r.carpool_id = ?
-		ORDER BY r.created_at DESC, r.id DESC
-		LIMIT ?
-	`, carpoolID, limit)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-
-	list := make([]RateLimitEventRow, 0)
-	for rows.Next() {
-		var r RateLimitEventRow
-		if err := rows.Scan(
-			&r.ID, &r.CarpoolID, &r.MemberID, &r.MemberName, &r.SessionHash, &r.StepIndex, &r.CreatedAt,
-			&r.Pool, &r.ErrorCategory, &r.TotalCost5hUSD, &r.TotalCost7dUSD, &r.AdoptedWindow,
-		); err != nil {
-			return nil, err
-		}
-		list = append(list, r)
-	}
-	return list, rows.Err()
-}
-
-// GetRateLimitEventByID 严格按 carpool_id + id 获取一条自动限流事件。
-func (s *ServerStore) GetRateLimitEventByID(carpoolID, id int64) (*RateLimitEventRow, error) {
-	var r RateLimitEventRow
-	err := s.db.QueryRow(`
-		SELECT r.id, r.carpool_id, r.member_id, m.name, r.session_hash, r.step_index, r.created_at,
-		       r.pool, r.error_category, r.total_cost_5h_usd, r.total_cost_7d_usd, r.adopted_window
-		FROM rate_limit_events r
-		JOIN members m ON m.id = r.member_id
-		WHERE r.carpool_id = ? AND r.id = ?
-	`, carpoolID, id).Scan(
-		&r.ID, &r.CarpoolID, &r.MemberID, &r.MemberName, &r.SessionHash, &r.StepIndex, &r.CreatedAt,
-		&r.Pool, &r.ErrorCategory, &r.TotalCost5hUSD, &r.TotalCost7dUSD, &r.AdoptedWindow,
-	)
-	if errors.Is(err, sql.ErrNoRows) {
-		return nil, nil
-	}
-	if err != nil {
-		return nil, err
-	}
-	return &r, nil
-}
-
-// MarkRateLimitAdopted 将车队内某条自动限流事件标记为已采纳。
-func (s *ServerStore) MarkRateLimitAdopted(carpoolID, id int64, windowType string) error {
-	_, err := s.db.Exec(`UPDATE rate_limit_events SET adopted_window=? WHERE carpool_id=? AND id=?`, windowType, carpoolID, id)
 	return err
 }
 

@@ -843,10 +843,8 @@
       ? anyManualOnly
         ? '手动填入官方 %'
         : '官方 agy 同步'
-      : team.cap_calibrated
-        ? '实测校准'
-        : '静态参考池';
-    calBadge.className = anyOfficial || team.cap_calibrated ? 'badge badge-ok' : 'badge badge-neutral';
+      : '静态参考池';
+    calBadge.className = anyOfficial ? 'badge badge-ok' : 'badge badge-neutral';
 
     const teamEffCal =
       team.effective_cap_source === 'calibrated' && Number(team.effective_pool_cap_usd || 0) > 0;

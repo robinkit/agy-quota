@@ -6,7 +6,6 @@ import type {
   DashboardResponse,
   DashboardWindow,
   OfficialQuotaWire,
-  RateLimitRecordWire,
   UsageRecordWire
 } from './protocol'
 
@@ -71,7 +70,6 @@ export interface IngestPayload {
   agent_version: string
   agent_os: string
   usage: UsageRecordWire[]
-  rate_limits: RateLimitRecordWire[]
   official_quotas?: OfficialQuotaWire[]
   detected_account_match?: boolean
   matched_account_mask?: string
@@ -85,7 +83,6 @@ export interface IngestResponse {
   member_name: string
   member_email: string
   usage_inserted: number
-  rate_limits_inserted: number
   agent_config?: {
     member_email: string
     bound_accounts: string[]
@@ -242,7 +239,7 @@ export class QuotaApiClient {
     return parseJsonOrError<AgentConfigResponse>(resp, '拉取车队配置失败')
   }
 
-  /** 批量幂等上报脱敏后的用量记录、限流事件与心跳状态。 */
+  /** 批量幂等上报脱敏后的用量记录、官方配额快照与心跳状态。 */
   async postIngest(
     serverUrl: string,
     token: string,

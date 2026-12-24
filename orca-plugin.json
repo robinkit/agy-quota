@@ -3,7 +3,7 @@
   "id": "agy-quota",
   "name": "AGY Quota",
   "version": "0.5.7",
-  "description": "AGY 20x 拼车配额统计与后台只读上报插件：3 参数极简上车、常驻纯只读脱敏扫描本地 AGY/Orca 日志（默认 0 次调用 agy CLI）、右侧栏全队配额看板。",
+  "description": "AGY 20x 拼车配额统计插件：纯只读本地日志 + 官方余量按需上传/手填校准 + 实测均摊双比例，3 参数极简上车，默认 0 次调用 agy CLI。",
   "license": "MIT",
   "repository": "https://github.com/robinkit/agy-quota",
   "engines": {

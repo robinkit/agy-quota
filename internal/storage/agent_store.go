@@ -37,31 +37,14 @@ type LocalUsageRow struct {
 	AccountFiltered bool   `json:"account_filtered"`
 }
 
-// LocalRateLimitRow 表示采集器本地缓存的一条脱敏限流记录。
-type LocalRateLimitRow struct {
-	ID              int64  `json:"id"`
-	SessionHash     string `json:"session_hash"`
-	StepIndex       int    `json:"step_index"`
-	CreatedAt       string `json:"created_at"`
-	Pool            string `json:"pool"`
-	ErrorCategory   string `json:"error_category"`
-	AccountEmail    string `json:"account_email"`
-	Synced          bool   `json:"synced"`
-	UploadSkipped   bool   `json:"upload_skipped"`
-	AccountFiltered bool   `json:"account_filtered"`
-}
-
 // LocalSyncStats 汇总本机缓存记录的同步与账号过滤计数。
 type LocalSyncStats struct {
-	TotalUsage            int `json:"total_usage"`
-	IncludedUsage         int `json:"included_usage"`
-	SyncedUsage           int `json:"synced_usage"`
-	PendingUsage          int `json:"pending_usage"`
-	SkippedUsage          int `json:"skipped_usage"`
-	AccountFilteredUsage  int `json:"account_filtered_usage"`
-	TotalRateLimits       int `json:"total_rate_limits"`
-	PendingLimits         int `json:"pending_rate_limits"`
-	AccountFilteredLimits int `json:"account_filtered_rate_limits"`
+	TotalUsage           int `json:"total_usage"`
+	IncludedUsage        int `json:"included_usage"`
+	SyncedUsage          int `json:"synced_usage"`
+	PendingUsage         int `json:"pending_usage"`
+	SkippedUsage         int `json:"skipped_usage"`
+	AccountFilteredUsage int `json:"account_filtered_usage"`
 }
 
 // AgentStore 封装采集器本机 SQLite 缓存。
@@ -139,30 +122,17 @@ CREATE TABLE IF NOT EXISTS local_usage_events (
 );
 CREATE INDEX IF NOT EXISTS idx_local_usage_created_at ON local_usage_events(created_at);
 CREATE INDEX IF NOT EXISTS idx_local_usage_sync ON local_usage_events(synced, upload_skipped);
-
-CREATE TABLE IF NOT EXISTS local_rate_limit_events (
-	id INTEGER PRIMARY KEY AUTOINCREMENT,
-	session_hash TEXT NOT NULL,
-	step_index INTEGER NOT NULL,
-	created_at TEXT NOT NULL,
-	pool TEXT NOT NULL,
-	error_category TEXT NOT NULL,
-	account_email TEXT NOT NULL DEFAULT '',
-	synced INTEGER NOT NULL DEFAULT 0,
-	upload_skipped INTEGER NOT NULL DEFAULT 0,
-	account_filtered INTEGER NOT NULL DEFAULT 0,
-	UNIQUE(session_hash, step_index)
-);
-CREATE INDEX IF NOT EXISTS idx_local_rl_sync ON local_rate_limit_events(synced, upload_skipped);
 `
 	if _, err := s.db.Exec(schema); err != nil {
+		return err
+	}
+	// 平滑清理旧版 local.db 遗留表，保证老用户升级不崩溃且不触碰 scan_offsets / local_usage_events。
+	if _, err := s.db.Exec(`DROP TABLE IF EXISTS local_rate_limit_events;`); err != nil {
 		return err
 	}
 	alterCols := [][3]string{
 		{"local_usage_events", "account_email", "TEXT NOT NULL DEFAULT ''"},
 		{"local_usage_events", "account_filtered", "INTEGER NOT NULL DEFAULT 0"},
-		{"local_rate_limit_events", "account_email", "TEXT NOT NULL DEFAULT ''"},
-		{"local_rate_limit_events", "account_filtered", "INTEGER NOT NULL DEFAULT 0"},
 	}
 	for _, c := range alterCols {
 		if err := ensureTableColumn(s.db, c[0], c[1], c[2]); err != nil {
@@ -205,22 +175,21 @@ func (s *AgentStore) ResetAllScanOffsets() error {
 
 // SaveScannedRecords 将一次增量扫描产出的脱敏记录写入本机缓存（按 session_hash + step_index 去重）。
 // 当 uploadSkipped=true（暂停上报/个人号模式）时，记录被标记为跳过上报，恢复上报后也不会上传。
-func (s *AgentStore) SaveScannedRecords(usage []scanner.UsageRecord, limits []scanner.RateLimitRecord, uploadSkipped bool) (usageAdded, limitAdded int, err error) {
-	return s.SaveScannedRecordsWithFilter(usage, limits, uploadSkipped, nil, false, false)
+func (s *AgentStore) SaveScannedRecords(usage []scanner.UsageRecord, uploadSkipped bool) (usageAdded int, err error) {
+	return s.SaveScannedRecordsWithFilter(usage, uploadSkipped, nil, false, false)
 }
 
 // SaveScannedRecordsWithFilter 写入增量或全量重扫记录，同时落库本机 account_email 与实时账号过滤标记。
 // 当 backfillAccount=true（全量重扫）时，对已存在的记录更新 account_email 与 account_filtered，绝不改动 synced 与 upload_skipped。
 func (s *AgentStore) SaveScannedRecordsWithFilter(
 	usage []scanner.UsageRecord,
-	limits []scanner.RateLimitRecord,
 	uploadSkipped bool,
 	boundAccounts []string,
 	strict bool,
 	backfillAccount bool,
-) (usageAdded, limitAdded int, err error) {
-	if len(usage) == 0 && len(limits) == 0 {
-		return 0, 0, nil
+) (usageAdded int, err error) {
+	if len(usage) == 0 {
+		return 0, nil
 	}
 	skipInt := 0
 	if uploadSkipped {
@@ -229,7 +198,7 @@ func (s *AgentStore) SaveScannedRecordsWithFilter(
 
 	tx, err := s.db.Begin()
 	if err != nil {
-		return 0, 0, err
+		return 0, err
 	}
 	defer func() {
 		if err != nil {
@@ -237,103 +206,56 @@ func (s *AgentStore) SaveScannedRecordsWithFilter(
 		}
 	}()
 
-	if len(usage) > 0 {
-		q := `
-			INSERT OR IGNORE INTO local_usage_events(
+	q := `
+		INSERT OR IGNORE INTO local_usage_events(
+			session_hash, step_index, created_at, model,
+			input_tokens, cache_read_tokens, output_tokens, account_email,
+			synced, upload_skipped, account_filtered
+		) VALUES(?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)
+	`
+	if backfillAccount {
+		q = `
+			INSERT INTO local_usage_events(
 				session_hash, step_index, created_at, model,
 				input_tokens, cache_read_tokens, output_tokens, account_email,
 				synced, upload_skipped, account_filtered
 			) VALUES(?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)
+			ON CONFLICT(session_hash, step_index) DO UPDATE SET
+				account_email = excluded.account_email,
+				account_filtered = excluded.account_filtered
 		`
-		if backfillAccount {
-			q = `
-				INSERT INTO local_usage_events(
-					session_hash, step_index, created_at, model,
-					input_tokens, cache_read_tokens, output_tokens, account_email,
-					synced, upload_skipped, account_filtered
-				) VALUES(?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)
-				ON CONFLICT(session_hash, step_index) DO UPDATE SET
-					account_email = excluded.account_email,
-					account_filtered = excluded.account_filtered
-			`
-		}
-		stmt, prepErr := tx.Prepare(q)
-		if prepErr != nil {
-			err = prepErr
-			return 0, 0, err
-		}
-		for _, r := range usage {
-			email := scanner.NormalizeEmail(r.AccountEmail)
-			filteredInt := 0
-			if !scanner.MatchesBoundAccounts(email, boundAccounts, strict) {
-				filteredInt = 1
-			}
-			res, execErr := stmt.Exec(
-				r.SessionHash, r.StepIndex, r.CreatedAt, r.Model,
-				r.InputTokens, r.CacheReadTokens, r.OutputTokens, email,
-				skipInt, filteredInt,
-			)
-			if execErr != nil {
-				_ = stmt.Close()
-				err = execErr
-				return 0, 0, err
-			}
-			if n, _ := res.RowsAffected(); n > 0 {
-				usageAdded++
-			}
-		}
-		_ = stmt.Close()
 	}
-
-	if len(limits) > 0 {
-		q := `
-			INSERT OR IGNORE INTO local_rate_limit_events(
-				session_hash, step_index, created_at, pool, error_category, account_email,
-				synced, upload_skipped, account_filtered
-			) VALUES(?, ?, ?, ?, ?, ?, 0, ?, ?)
-		`
-		if backfillAccount {
-			q = `
-				INSERT INTO local_rate_limit_events(
-					session_hash, step_index, created_at, pool, error_category, account_email,
-					synced, upload_skipped, account_filtered
-				) VALUES(?, ?, ?, ?, ?, ?, 0, ?, ?)
-				ON CONFLICT(session_hash, step_index) DO UPDATE SET
-					account_email = excluded.account_email,
-					account_filtered = excluded.account_filtered
-			`
-		}
-		stmt, prepErr := tx.Prepare(q)
-		if prepErr != nil {
-			err = prepErr
-			return 0, 0, err
-		}
-		for _, r := range limits {
-			email := scanner.NormalizeEmail(r.AccountEmail)
-			filteredInt := 0
-			if !scanner.MatchesBoundAccounts(email, boundAccounts, strict) {
-				filteredInt = 1
-			}
-			res, execErr := stmt.Exec(
-				r.SessionHash, r.StepIndex, r.CreatedAt, r.Pool, r.ErrorCategory, email,
-				skipInt, filteredInt,
-			)
-			if execErr != nil {
-				_ = stmt.Close()
-				err = execErr
-				return 0, 0, err
-			}
-			if n, _ := res.RowsAffected(); n > 0 {
-				limitAdded++
-			}
-		}
-		_ = stmt.Close()
+	stmt, prepErr := tx.Prepare(q)
+	if prepErr != nil {
+		err = prepErr
+		return 0, err
 	}
+	for _, r := range usage {
+		email := scanner.NormalizeEmail(r.AccountEmail)
+		filteredInt := 0
+		if !scanner.MatchesBoundAccounts(email, boundAccounts, strict) {
+			filteredInt = 1
+		}
+		res, execErr := stmt.Exec(
+			r.SessionHash, r.StepIndex, r.CreatedAt, r.Model,
+			r.InputTokens, r.CacheReadTokens, r.OutputTokens, email,
+			skipInt, filteredInt,
+		)
+		if execErr != nil {
+			_ = stmt.Close()
+			err = execErr
+			return 0, err
+		}
+		if n, _ := res.RowsAffected(); n > 0 {
+			usageAdded++
+		}
+	}
+	_ = stmt.Close()
 
 	if err = tx.Commit(); err != nil {
-		return 0, 0, err
+		return 0, err
 	}
-	return usageAdded, limitAdded, nil
+	return usageAdded, nil
 }
 
 // ReevaluateAccountFilter 根据最新生效的绑定账号与严格模式，重算本机缓存全部记录的 account_filtered 标记。
@@ -402,9 +324,6 @@ func (s *AgentStore) ReevaluateAccountFilter(boundAccounts []string, strict bool
 	if err != nil {
 		return 0, 0, err
 	}
-	if _, _, err = reEvalTable("local_rate_limit_events"); err != nil {
-		return 0, 0, err
-	}
 	if err = tx.Commit(); err != nil {
 		return 0, 0, err
 	}
@@ -438,51 +357,14 @@ func (s *AgentStore) GetPendingUsage(limit int) ([]LocalUsageRow, error) {
 	return list, rows.Err()
 }
 
-// GetPendingRateLimits 获取待上报的限流事件批次（自动排除手动暂停与非绑定账号记录）。
-func (s *AgentStore) GetPendingRateLimits(limit int) ([]LocalRateLimitRow, error) {
-	if limit <= 0 {
-		limit = 100
-	}
-	rows, err := s.db.Query(`
-		SELECT id, session_hash, step_index, created_at, pool, error_category, account_email
-		FROM local_rate_limit_events
-		WHERE synced = 0 AND upload_skipped = 0 AND account_filtered = 0
-		ORDER BY id ASC LIMIT ?
-	`, limit)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-
-	list := make([]LocalRateLimitRow, 0)
-	for rows.Next() {
-		var r LocalRateLimitRow
-		if err := rows.Scan(&r.ID, &r.SessionHash, &r.StepIndex, &r.CreatedAt, &r.Pool, &r.ErrorCategory, &r.AccountEmail); err != nil {
-			return nil, err
-		}
-		list = append(list, r)
-	}
-	return list, rows.Err()
-}
-
 // MarkUsageAccountFiltered 将指定调用记录标记为账号过滤跳过。
 func (s *AgentStore) MarkUsageAccountFiltered(ids []int64) error {
 	return markTableColumnFlag(s.db, "local_usage_events", "account_filtered", 1, ids)
 }
 
-// MarkRateLimitsAccountFiltered 将指定限流记录标记为账号过滤跳过。
-func (s *AgentStore) MarkRateLimitsAccountFiltered(ids []int64) error {
-	return markTableColumnFlag(s.db, "local_rate_limit_events", "account_filtered", 1, ids)
-}
-
 // MarkUsageSynced 将一批调用记录标记为已同步。
 func (s *AgentStore) MarkUsageSynced(ids []int64) error {
 	return markTableColumnFlag(s.db, "local_usage_events", "synced", 1, ids)
-}
-
-// MarkRateLimitsSynced 将一批限流事件标记为已同步。
-func (s *AgentStore) MarkRateLimitsSynced(ids []int64) error {
-	return markTableColumnFlag(s.db, "local_rate_limit_events", "synced", 1, ids)
 }
 
 func markTableColumnFlag(db *sql.DB, table, column string, val int, ids []int64) error {
@@ -548,15 +430,6 @@ func (s *AgentStore) GetSyncStats() (LocalSyncStats, error) {
 			COALESCE(SUM(CASE WHEN account_filtered = 1 THEN 1 ELSE 0 END), 0)
 		FROM local_usage_events
 	`).Scan(&st.TotalUsage, &st.IncludedUsage, &st.SyncedUsage, &st.PendingUsage, &st.SkippedUsage, &st.AccountFilteredUsage); err != nil {
-		return st, err
-	}
-	if err := s.db.QueryRow(`
-		SELECT
-			COUNT(1),
-			COALESCE(SUM(CASE WHEN synced = 0 AND upload_skipped = 0 AND account_filtered = 0 THEN 1 ELSE 0 END), 0),
-			COALESCE(SUM(CASE WHEN account_filtered = 1 THEN 1 ELSE 0 END), 0)
-		FROM local_rate_limit_events
-	`).Scan(&st.TotalRateLimits, &st.PendingLimits, &st.AccountFilteredLimits); err != nil {
 		return st, err
 	}
 	return st, nil

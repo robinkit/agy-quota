@@ -5,7 +5,6 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import {
-  classifyRateLimit,
   defaultSourceRoots,
   discoverTranscripts,
   extractConversationId,
@@ -92,7 +91,6 @@ test('scanFileIncremental 增量偏移、多字节 UTF-8、半行不推进、截
 
     const res1 = scanFileIncremental(fp, 0, '');
     assert.equal(res1.usageRecords.length, 1);
-    assert.equal(res1.rateLimits.length, 1);
     assert.equal(res1.lastModel, 'gemini-4-neon-high');
 
     // 验证严格隐私字段白名单：绝不包含正文、思维链、文件路径或原始错误内容
@@ -111,18 +109,6 @@ test('scanFileIncremental 增量偏移、多字节 UTF-8、半行不推进、截
     assert.equal(JSON.stringify(res1).includes('TOP_SECRET'), false);
     assert.equal(JSON.stringify(res1).includes('PRIVATE_CHAIN'), false);
     assert.equal(JSON.stringify(res1).includes('secret-project'), false);
-
-    // 验证限流记录脱敏
-    const rl1 = res1.rateLimits[0];
-    assert.deepEqual(Object.keys(rl1).sort(), [
-      'created_at',
-      'error_category',
-      'pool',
-      'session_hash',
-      'step_index',
-    ]);
-    assert.equal(rl1.error_category, 'resource_exhausted');
-    assert.equal(rl1.pool, 'gemini');
 
     // 半行不推进偏移，补齐后再次增量扫描可完整读取
     const restOfLine3 = ',"created_at":"2026-12-20T10:02:00Z","input_tokens":500,"cache_read_tokens":0,"output_tokens":200}\n';
@@ -180,11 +166,4 @@ test('discoverTranscripts 发现桌面端、CLI 与 Orca 目录', () => {
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
-});
-
-test('classifyRateLimit 正确分类且不泄露原文', () => {
-  const r = classifyRateLimit(429, null, 'Claude quota exceeded for private-user@company.com');
-  assert.equal(r.matched, true);
-  assert.equal(r.category, 'http_429');
-  assert.equal(r.inferredPool, 'claude_gpt');
 });

@@ -510,7 +510,7 @@ function renderConfigCard(snap: WorkerStatusSnapshot): string {
         </div>
 
         <div class="aq-privacy-note">
-          纯只读扫描本地日志：仅上传脱敏 Token 计数与限流标签，绝不读取或上传对话正文、思维链、代码路径或非绑定账号信息。
+          纯只读扫描本地日志：仅上传脱敏 Token 计数，绝不读取或上传对话正文、思维链、代码路径或非绑定账号信息。
         </div>
       </form>
     </section>

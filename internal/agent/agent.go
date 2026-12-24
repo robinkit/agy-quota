@@ -115,7 +115,6 @@ type ScanSummary struct {
 	FilesDiscovered int `json:"files_discovered"`
 	FilesUpdated    int `json:"files_updated"`
 	UsageAdded      int `json:"usage_added"`
-	RateLimitsAdded int `json:"rate_limits_added"`
 	UsageIncluded   int `json:"usage_included"`
 	UsageFiltered   int `json:"usage_filtered"`
 }
@@ -692,19 +691,13 @@ func (a *Agent) scanInternal(backfillAccount bool) (ScanSummary, error) {
 				summary.UsageFiltered++
 			}
 		}
-		for i := range res.RateLimits {
-			email := a.accountResolver.ResolveAccountForTimeString(f.SourceKind, f.Path, res.RateLimits[i].CreatedAt)
-			res.RateLimits[i].AccountEmail = email
-		}
-
-		uAdded, lAdded, err := a.store.SaveScannedRecordsWithFilter(
-			res.UsageRecords, res.RateLimits, paused, boundAccounts, strict, backfillAccount,
+		uAdded, err := a.store.SaveScannedRecordsWithFilter(
+			res.UsageRecords, paused, boundAccounts, strict, backfillAccount,
 		)
 		if err != nil {
 			continue
 		}
 		summary.UsageAdded += uAdded
-		summary.RateLimitsAdded += lAdded
 		_ = a.store.SaveFileOffset(f.Path, res.NewOffset, res.LastModel)
 	}
 
@@ -889,7 +882,7 @@ func (a *Agent) SyncOnce() error {
 
 	// 暂停上报（个人号模式）时仅发送空心跳告知“已暂停”，绝不向拼车账本上传任何用量数据。
 	if paused {
-		ingestRes, err := a.postIngest(serverURL, token, nil, nil, hbMeta)
+		ingestRes, err := a.postIngest(serverURL, token, nil, hbMeta)
 		if err != nil {
 			a.mu.Lock()
 			a.remoteConnected = false
@@ -925,11 +918,7 @@ func (a *Agent) SyncOnce() error {
 		if err != nil {
 			return err
 		}
-		rlRows, err := a.store.GetPendingRateLimits(50)
-		if err != nil {
-			return err
-		}
-		if len(usageRows) == 0 && len(rlRows) == 0 && sentAny {
+		if len(usageRows) == 0 && sentAny {
 			break
 		}
 
@@ -955,30 +944,6 @@ func (a *Agent) SyncOnce() error {
 		}
 		if len(filteredUsageIDs) > 0 {
 			_ = a.store.MarkUsageAccountFiltered(filteredUsageIDs)
-		}
-
-		rlPayload := make([]scanner.RateLimitRecord, 0, len(rlRows))
-		rlIDs := make([]int64, 0, len(rlRows))
-		filteredRLIDs := make([]int64, 0)
-		for _, r := range rlRows {
-			if !scanner.MatchesBoundAccounts(r.AccountEmail, boundAccounts, strict) {
-				filteredRLIDs = append(filteredRLIDs, r.ID)
-				continue
-			}
-			rlPayload = append(rlPayload, scanner.RateLimitRecord{
-				SessionHash:   r.SessionHash,
-				StepIndex:     r.StepIndex,
-				CreatedAt:     r.CreatedAt,
-				Pool:          r.Pool,
-				ErrorCategory: r.ErrorCategory,
-			})
-			rlIDs = append(rlIDs, r.ID)
-		}
-		if len(filteredRLIDs) > 0 {
-			_ = a.store.MarkRateLimitsAccountFiltered(filteredRLIDs)
-		}
-
-		if len(filteredUsageIDs) > 0 || len(filteredRLIDs) > 0 {
 			if latestStats, sErr := a.store.GetSyncStats(); sErr == nil {
 				hbMeta.FilteredCount = latestStats.AccountFilteredUsage
 			}
@@ -991,7 +956,7 @@ func (a *Agent) SyncOnce() error {
 			hbMeta.OfficialQuotas = nil
 		}
 
-		ingestRes, err := a.postIngest(serverURL, token, usagePayload, rlPayload, hbMeta)
+		ingestRes, err := a.postIngest(serverURL, token, usagePayload, hbMeta)
 		if err != nil {
 			a.mu.Lock()
 			a.remoteConnected = false
@@ -1001,7 +966,6 @@ func (a *Agent) SyncOnce() error {
 		}
 
 		_ = a.store.MarkUsageSynced(usageIDs)
-		_ = a.store.MarkRateLimitsSynced(rlIDs)
 
 		if sendingOfficial {
 			a.mu.Lock()
@@ -1021,7 +985,7 @@ func (a *Agent) SyncOnce() error {
 		a.mu.Unlock()
 
 		sentAny = true
-		if len(usageRows) < 200 && len(rlRows) < 50 {
+		if len(usageRows) < 200 {
 			break
 		}
 	}
@@ -1245,7 +1209,7 @@ func (a *Agent) SyncOfficialOnce(ctx context.Context) (OfficialSyncResult, error
 	}
 
 	matchTrue := true
-	ingestRes, err := a.postIngest(serverURL, token, []scanner.UsageRecord{}, []scanner.RateLimitRecord{}, ingestHeartbeatMeta{
+	ingestRes, err := a.postIngest(serverURL, token, []scanner.UsageRecord{}, ingestHeartbeatMeta{
 		DetectedAccountMatch: &matchTrue,
 		MatchedAccountMask:   scanner.MaskEmail(postCLI),
 		OfficialQuotas:       records,
@@ -1352,14 +1316,12 @@ type ingestHeartbeatMeta struct {
 func (a *Agent) postIngest(
 	serverURL, token string,
 	usage []scanner.UsageRecord,
-	limits []scanner.RateLimitRecord,
 	meta ingestHeartbeatMeta,
 ) (ingestResult, error) {
 	payload := map[string]any{
 		"agent_version":  version.Version,
 		"agent_os":       runtime.GOOS + "/" + runtime.GOARCH,
 		"usage":          usage,
-		"rate_limits":    limits,
 		"filtered_count": meta.FilteredCount,
 		"paused":         meta.Paused,
 	}

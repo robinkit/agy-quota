@@ -163,7 +163,6 @@ async function startMockRemoteServer() {
           member_name: member.name,
           member_email: member.email,
           usage_inserted: Array.isArray(body.usage) ? body.usage.length : 0,
-          rate_limits_inserted: Array.isArray(body.rate_limits) ? body.rate_limits.length : 0,
           agent_config: {
             member_email: member.email,
             bound_accounts: [member.email],
@@ -188,7 +187,6 @@ async function startMockRemoteServer() {
             total_cost_usd: 42.5,
             pool_cap_usd: 200,
             cap_label: '7 天 20x 滚动总容量',
-            cap_calibrated: true,
             usage_pct_of_cap: 21.25,
             input_tokens: 1500000,
             cache_read_tokens: 4500000,

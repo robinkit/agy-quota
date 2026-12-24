@@ -8,10 +8,13 @@ import {
   fmtUSD,
   poolBadgeClass,
   poolLabel,
+  renderAccountMatchBadge,
+  renderHeartbeatBadge,
   renderMemberCardHTML,
-  roleLabel,
   showToast,
 } from '/static/js/utils.js?v=0.5.7';
+
+const OWNER_PAGES = ['dashboard', 'members', 'pricing', 'carpool'];
 
 const state = {
   role: '',
@@ -22,10 +25,14 @@ const state = {
   carpool: null,
   carpools: [],
   carpoolMembers: [],
+  adminMembers: [],
+  adminPricing: [],
+  editingMemberId: null,
+  activePage: 'dashboard',
   window: '7d',
   pool: 'all',
   dashboard: null,
-  adminTab: 'carpool',
+  confirmAction: null,
 };
 
 function byId(id) {
@@ -46,6 +53,25 @@ function hideBootView() {
   byId('boot-view')?.classList.add('hidden');
 }
 
+function resolvePageFromHash() {
+  const raw = String(window.location.hash || '').replace(/^#/, '').trim().toLowerCase();
+  if (state.isOwner && OWNER_PAGES.includes(raw)) {
+    return raw;
+  }
+  return 'dashboard';
+}
+
+function setUrlHash(page) {
+  const targetHash = `#${page}`;
+  if (window.location.hash !== targetHash) {
+    try {
+      window.history.replaceState(null, '', targetHash);
+    } catch {
+      window.location.hash = targetHash;
+    }
+  }
+}
+
 async function init() {
   let bindError = null;
   try {
@@ -58,8 +84,9 @@ async function init() {
     const me = await apiFetch('/api/auth/me');
     if (me.authenticated && me.carpool) {
       applyAuthState(me);
-      showDashboardView();
-      await loadDashboard();
+      state.activePage = resolvePageFromHash();
+      showAppView();
+      await loadActivePage(false);
     } else {
       showLoginView(bindError ? '部分页面控件初始化异常，若刚升级版本请按 Ctrl+F5 强制刷新' : '');
     }
@@ -81,12 +108,17 @@ function applyAuthState(me) {
   state.carpool = me.carpool || null;
   state.carpools = Array.isArray(me.carpools) ? me.carpools : [];
   state.carpoolMembers = Array.isArray(me.carpool_members) ? me.carpool_members : [];
+  if (!state.isOwner) {
+    state.activePage = 'dashboard';
+    state.editingMemberId = null;
+  }
 }
 
 function showLoginView(errorMsg = '') {
   hideBootView();
   byId('login-view')?.classList.remove('hidden');
   byId('app-view')?.classList.add('hidden');
+  byId('one-time-token-box')?.classList.add('hidden');
   const errEl = byId('login-error');
   if (errEl) {
     if (errorMsg) {
@@ -99,17 +131,16 @@ function showLoginView(errorMsg = '') {
   }
 }
 
-function showDashboardView() {
+function showAppView() {
   hideBootView();
   byId('login-view')?.classList.add('hidden');
   byId('app-view')?.classList.remove('hidden');
 
-  const isViewer = state.role === 'viewer';
   const hasMember = Boolean(state.member);
-  byId('btn-open-admin')?.classList.toggle('hidden', !state.isOwner);
+  byId('owner-nav-bar')?.classList.toggle('hidden', !state.isOwner);
   byId('btn-banner-pricing')?.classList.toggle('hidden', !state.isOwner);
-  byId('btn-open-calibrate')?.classList.toggle('hidden', isViewer || (!state.isOwner && !hasMember));
-  byId('btn-topbar-profile')?.classList.toggle('hidden', !hasMember);
+  byId('btn-topbar-profile')?.classList.toggle('hidden', state.isOwner || !hasMember);
+  byId('btn-topbar-owner-login')?.classList.toggle('hidden', state.isOwner);
 
   const cpName = state.carpool?.name || 'AGY 拼车额度监控';
   const cpTitleEl = byId('topbar-carpool-name');
@@ -131,8 +162,77 @@ function showDashboardView() {
   if (userInfoEl) userInfoEl.textContent = `${who} · Google 家庭组 Ultra 20x 账本`;
 
   renderOwnerCarpoolSwitcher();
+  renderOwnerNavMeta();
   renderIdentitySwitcher();
   renderIdentityArea();
+  syncPrimaryNavUI();
+}
+
+function syncPrimaryNavUI() {
+  const effectivePage = state.isOwner && OWNER_PAGES.includes(state.activePage) ? state.activePage : 'dashboard';
+  state.activePage = effectivePage;
+
+  for (const page of OWNER_PAGES) {
+    const panel = byId(`page-${page}`);
+    if (panel) {
+      panel.classList.toggle('hidden', page !== effectivePage);
+    }
+    const tabBtn = byId(`nav-tab-${page}`);
+    if (tabBtn) {
+      const active = page === effectivePage;
+      tabBtn.classList.toggle('active', active);
+      tabBtn.setAttribute('aria-selected', active ? 'true' : 'false');
+    }
+  }
+}
+
+async function switchPage(page, { updateHash = true } = {}) {
+  const target = state.isOwner && OWNER_PAGES.includes(page) ? page : 'dashboard';
+  state.activePage = target;
+  if (state.isOwner && updateHash) {
+    setUrlHash(target);
+  }
+  syncPrimaryNavUI();
+  await loadActivePage(false);
+}
+
+async function loadActivePage(showFeedback = false) {
+  if (state.activePage === 'dashboard' || !state.isOwner) {
+    await loadDashboard(showFeedback);
+    return;
+  }
+  if (state.activePage === 'members') {
+    await loadAdminMembers();
+    if (showFeedback) showToast('成员列表已刷新');
+    return;
+  }
+  if (state.activePage === 'pricing') {
+    await Promise.all([loadDashboard(false), loadAdminPricing()]);
+    loadAdminPools();
+    if (showFeedback) showToast('池子参考额度与模型单价已刷新');
+    return;
+  }
+  if (state.activePage === 'carpool') {
+    await Promise.all([loadAdminCarpoolSettings(), loadOwnerCarpools()]);
+    if (showFeedback) showToast('车队与安全配置已刷新');
+  }
+}
+
+function renderOwnerNavMeta() {
+  const metaEl = byId('owner-nav-meta');
+  if (!metaEl || !state.isOwner || !state.carpool) return;
+  const strict = state.carpool.strict_account_match !== false;
+  const locked = Boolean(state.carpool.locked);
+  metaEl.innerHTML =
+    `<span class="badge ${locked ? 'badge-warn' : 'badge-ok'}"><span class="dot ${locked ? 'dot-warn' : 'dot-ok'}"></span>${locked ? '已手动锁车' : '开放上车'}</span>` +
+    `<span class="badge badge-neutral">${strict ? '严格邮箱过滤' : '宽松过滤'}</span>`;
+
+  const cntEl = byId('nav-members-count');
+  if (cntEl) {
+    const used = Number(state.carpool.used_seats ?? state.carpoolMembers?.length ?? 0);
+    cntEl.textContent = String(used);
+    cntEl.classList.toggle('hidden', used <= 0);
+  }
 }
 
 function renderIdentitySwitcher() {
@@ -157,7 +257,8 @@ function renderIdentitySwitcher() {
 }
 
 function renderOwnerCarpoolSwitcher() {
-  const sel = document.getElementById('owner-carpool-switcher');
+  const sel = byId('owner-carpool-switcher');
+  if (!sel) return;
   if (!state.isOwner || !state.carpools.length) {
     sel.classList.add('hidden');
     return;
@@ -165,52 +266,35 @@ function renderOwnerCarpoolSwitcher() {
   sel.classList.remove('hidden');
   sel.innerHTML = state.carpools.map((cp) => `
     <option value="${cp.id}" ${state.carpool && cp.id === state.carpool.id ? 'selected' : ''}>
-      ${escapeHTML(cp.name)}（当前 ${cp.used_seats} 人）
+      ${escapeHTML(cp.name)}（${cp.used_seats}人）
     </option>
   `).join('');
 }
 
 function renderIdentityArea() {
   const memberBar = byId('member-identity-bar');
-  const ownerBar = byId('owner-filter-bar');
+  if (!memberBar) return;
 
-  if (state.isOwner) {
-    memberBar?.classList.add('hidden');
-    ownerBar?.classList.remove('hidden');
-    const strict = state.carpool?.strict_account_match !== false;
-    const ownerSummary = byId('owner-filter-summary');
-    if (ownerSummary) {
-      ownerSummary.innerHTML =
-        `<span class="badge badge-ok"><span class="dot dot-ok"></span>家庭组模式</span> ` +
-        `<span>每位成员自动按本人 Google 邮箱过滤</span> ` +
-        `<span class="badge badge-neutral">${strict ? '严格过滤' : '宽松过滤'}</span>`;
-    }
+  if (state.isOwner || !state.member) {
+    memberBar.classList.add('hidden');
     return;
   }
 
-  ownerBar?.classList.add('hidden');
-
-  if (state.member) {
-    memberBar?.classList.remove('hidden');
-    const nameEl = byId('identity-member-name');
-    if (nameEl) nameEl.textContent = state.member.name || '成员';
-    const emailEl = byId('identity-member-email');
-    if (emailEl) {
-      if (state.member.email) {
-        emailEl.textContent = state.member.email;
-        emailEl.classList.remove('hidden');
-      } else {
-        emailEl.classList.add('hidden');
-      }
+  memberBar.classList.remove('hidden');
+  const nameEl = byId('identity-member-name');
+  if (nameEl) nameEl.textContent = state.member.name || '成员';
+  const emailEl = byId('identity-member-email');
+  if (emailEl) {
+    if (state.member.email) {
+      emailEl.textContent = state.member.email;
+      emailEl.classList.remove('hidden');
+    } else {
+      emailEl.classList.add('hidden');
     }
-    const devCount = Number(state.member.device_count || 1);
-    const devEl = byId('identity-device-badge');
-    if (devEl) devEl.textContent = `${devCount} 台设备`;
-    return;
   }
-
-  // 纯拼车码直看全队模式（未选身份）：不展示阻塞引导横幅，直接清爽看全队看板
-  memberBar?.classList.add('hidden');
+  const devCount = Number(state.member.device_count || 1);
+  const devEl = byId('identity-device-badge');
+  if (devEl) devEl.textContent = `${devCount} 台设备`;
 }
 
 function normalizeCodeInput(raw) {
@@ -219,10 +303,66 @@ function normalizeCodeInput(raw) {
 
 function openProfileModal() {
   if (!state.member) return;
-  document.getElementById('profile-error').classList.add('hidden');
-  document.getElementById('profile-nickname-input').value = state.member.name || '';
-  document.getElementById('profile-modal').classList.remove('hidden');
-  setTimeout(() => document.getElementById('profile-nickname-input').focus(), 20);
+  byId('profile-error')?.classList.add('hidden');
+  const input = byId('profile-nickname-input');
+  if (input) input.value = state.member.name || '';
+  byId('profile-modal')?.classList.remove('hidden');
+  setTimeout(() => input?.focus(), 20);
+}
+
+function openOwnerLoginModal() {
+  byId('modal-owner-login-error')?.classList.add('hidden');
+  const input = byId('modal-owner-key-input');
+  if (input) input.value = '';
+  byId('owner-login-modal')?.classList.remove('hidden');
+  setTimeout(() => input?.focus(), 20);
+}
+
+function openCreateCarpoolModal() {
+  byId('create-carpool-error')?.classList.add('hidden');
+  const input = byId('new-carpool-name');
+  if (input) input.value = '';
+  byId('create-carpool-modal')?.classList.remove('hidden');
+  setTimeout(() => input?.focus(), 20);
+}
+
+function openConfirmModal({ title, desc, okText = '确认执行', danger = true, onConfirm }) {
+  const titleEl = byId('confirm-modal-title');
+  const descEl = byId('confirm-modal-desc');
+  const okBtn = byId('confirm-modal-ok');
+  if (titleEl) titleEl.textContent = title;
+  if (descEl) descEl.textContent = desc;
+  if (okBtn) {
+    okBtn.textContent = okText;
+    okBtn.className = danger ? 'btn btn-danger' : 'btn btn-warn';
+    okBtn.disabled = false;
+  }
+  state.confirmAction = onConfirm;
+  byId('confirm-modal')?.classList.remove('hidden');
+}
+
+function closeConfirmModal() {
+  state.confirmAction = null;
+  byId('confirm-modal')?.classList.add('hidden');
+}
+
+function revealOneTimeToken(title, token) {
+  const titleEl = byId('one-time-token-title');
+  const valEl = byId('one-time-token-value');
+  if (titleEl) titleEl.textContent = title;
+  if (valEl) valEl.textContent = token;
+  byId('one-time-token-box')?.classList.remove('hidden');
+  window.scrollTo({ top: 0, behavior: 'smooth' });
+}
+
+function resolveHeartbeatStatusLocal(lastHeartbeatAt) {
+  if (!lastHeartbeatAt) return 'never';
+  const t = Date.parse(lastHeartbeatAt);
+  if (Number.isNaN(t)) return 'never';
+  const diffMs = Date.now() - t;
+  if (diffMs <= 5 * 60 * 1000) return 'online';
+  if (diffMs <= 24 * 60 * 60 * 1000) return 'recent';
+  return 'offline_warn';
 }
 
 function bindEvents() {
@@ -255,7 +395,8 @@ function bindEvents() {
       if (codeInput) codeInput.value = '';
       const me = await apiFetch('/api/auth/me');
       applyAuthState(me);
-      showDashboardView();
+      state.activePage = 'dashboard';
+      showAppView();
       await loadDashboard();
       showToast(`已进入「${state.carpool.name}」`);
     } catch (err) {
@@ -280,7 +421,7 @@ function bindEvents() {
       });
       const me = await apiFetch('/api/auth/me');
       applyAuthState(me);
-      showDashboardView();
+      showAppView();
       await loadDashboard();
       if (state.member) {
         showToast(`已切换为「${state.member.name}」（${state.member.email}）`);
@@ -295,33 +436,32 @@ function bindEvents() {
     }
   });
 
-  // 站长登录
+  // 首屏折叠站长登录
   on('owner-login-form', 'submit', async (e) => {
     e.preventDefault();
-    const errEl = byId('owner-login-error');
-    const btn = byId('owner-login-submit');
-    const keyInput = byId('owner-key-input');
-    const ownerKey = (keyInput?.value || '').trim();
-    errEl?.classList.add('hidden');
-    if (btn) btn.disabled = true;
-    try {
-      await apiFetch('/api/owner/login', {
-        method: 'POST',
-        body: JSON.stringify({ owner_key: ownerKey }),
-      });
-      if (keyInput) keyInput.value = '';
-      const me = await apiFetch('/api/auth/me');
-      applyAuthState(me);
-      showDashboardView();
-      await loadDashboard();
-      showToast('站长登录成功');
-    } catch (err) {
-      if (errEl) {
-        errEl.textContent = err.message;
-        errEl.classList.remove('hidden');
-      }
-    } finally {
-      if (btn) btn.disabled = false;
+    await handleOwnerLoginSubmit('owner-key-input', 'owner-login-error', 'owner-login-submit', false);
+  });
+
+  // 顶栏站长入口弹窗登录
+  on('btn-topbar-owner-login', 'click', openOwnerLoginModal);
+  on('modal-owner-login-form', 'submit', async (e) => {
+    e.preventDefault();
+    await handleOwnerLoginSubmit('modal-owner-key-input', 'modal-owner-login-error', 'modal-owner-login-submit', true);
+  });
+
+  // 一级主导航 Tab 切换（仅站长）
+  on('primary-tabs', 'click', (e) => {
+    const btn = e.target.closest('button[data-page]');
+    if (!btn || !state.isOwner) return;
+    switchPage(btn.dataset.page);
+  });
+
+  // URL hash 变更联动（支持浏览器前进/后退与直链）
+  window.addEventListener('hashchange', () => {
+    if (!state.isOwner) return;
+    const next = resolvePageFromHash();
+    if (next !== state.activePage) {
+      switchPage(next, { updateHash: false });
     }
   });
 
@@ -356,7 +496,7 @@ function bindEvents() {
         state.member = res.member;
       }
       byId('profile-modal')?.classList.add('hidden');
-      showDashboardView();
+      showAppView();
       await loadDashboard();
       showToast(`昵称备注已更新为「${state.member?.name || name}」`);
     } catch (err) {
@@ -381,12 +521,17 @@ function bindEvents() {
     state.member = null;
     state.carpool = null;
     state.carpools = [];
+    state.activePage = 'dashboard';
+    state.editingMemberId = null;
+    try {
+      window.history.replaceState(null, '', window.location.pathname);
+    } catch {}
     showLoginView();
     showToast('已退出登录');
   });
 
-  // 刷新
-  on('btn-refresh', 'click', () => loadDashboard(true));
+  // 刷新当前一级页面
+  on('btn-refresh', 'click', () => loadActivePage(true));
 
   // 时间窗口切换
   on('window-filter', 'click', (e) => {
@@ -406,14 +551,42 @@ function bindEvents() {
     loadDashboard();
   });
 
-  // 通用弹窗关闭
+  // 未配置单价提醒 → 直接跳转到一级「池子与费率」Tab
+  on('btn-banner-pricing', 'click', () => {
+    if (state.isOwner) switchPage('pricing');
+  });
+
+  // 通用弹窗关闭（含点遮罩关闭与 ESC 关闭）
   document.querySelectorAll('[data-close-modal]').forEach((btn) => {
     btn.addEventListener('click', () => {
-      byId(btn.dataset.closeModal)?.classList.add('hidden');
+      const targetId = btn.dataset.closeModal;
+      if (targetId === 'confirm-modal') {
+        closeConfirmModal();
+      } else {
+        byId(targetId)?.classList.add('hidden');
+      }
     });
   });
 
-  // 手动填入官方剩余百分比弹窗（0 CLI 调用，全队访客/成员/站长均可按需校准）
+  on('confirm-modal-cancel', 'click', closeConfirmModal);
+  on('confirm-modal-ok', 'click', async () => {
+    const fn = state.confirmAction;
+    if (!fn) {
+      closeConfirmModal();
+      return;
+    }
+    const okBtn = byId('confirm-modal-ok');
+    if (okBtn) okBtn.disabled = true;
+    try {
+      await fn();
+      closeConfirmModal();
+    } catch (err) {
+      showToast(err.message, true);
+      if (okBtn) okBtn.disabled = false;
+    }
+  });
+
+  // 手动填入官方剩余百分比弹窗
   const openOfficialManualModal = (prefPool, prefWindow) => {
     byId('om-error')?.classList.add('hidden');
     const poolSel = byId('om-pool');
@@ -442,7 +615,7 @@ function bindEvents() {
     pctInput?.focus();
   };
 
-  on('btn-open-official-manual', 'click', () => openOfficialManualModal());
+  on('btn-topbar-official', 'click', () => openOfficialManualModal());
 
   on('summary-grid', 'click', (e) => {
     const btn = e.target.closest('button[data-open-manual-pool]');
@@ -505,131 +678,7 @@ function bindEvents() {
     }
   });
 
-  // 撞限流校准弹窗
-  on('btn-open-calibrate', 'click', () => {
-    byId('cal-error')?.classList.add('hidden');
-    if (state.pool === 'gemini' || state.pool === 'claude_gpt') {
-      const calPool = byId('cal-pool');
-      if (calPool) calPool.value = state.pool;
-    }
-    if (state.window === '5h' || state.window === '7d') {
-      const calWindow = byId('cal-window');
-      if (calWindow) calWindow.value = state.window;
-    }
-    byId('calibrate-modal')?.classList.remove('hidden');
-  });
-
-  on('calibrate-form', 'submit', async (e) => {
-    e.preventDefault();
-    const errEl = byId('cal-error');
-    errEl?.classList.add('hidden');
-    try {
-      const res = await apiFetch('/api/calibrations', {
-        method: 'POST',
-        body: JSON.stringify({
-          pool: byId('cal-pool')?.value,
-          window_type: byId('cal-window')?.value,
-          note: (byId('cal-note')?.value || '').trim(),
-          adopt: Boolean(byId('cal-adopt')?.checked),
-        }),
-      });
-      const noteEl = byId('cal-note');
-      if (noteEl) noteEl.value = '';
-      byId('calibrate-modal')?.classList.add('hidden');
-      showToast(`已记录 ${poolLabel(res.calibration.pool)} 校准快照：${fmtUSD(res.calibration.total_cost_usd)}`);
-      await loadDashboard();
-    } catch (err) {
-      if (errEl) {
-        errEl.textContent = err.message;
-        errEl.classList.remove('hidden');
-      }
-    }
-  });
-
-  // 管理弹窗
-  on('btn-open-admin', 'click', () => openAdminModal('carpool'));
-  on('btn-owner-carpool-setting', 'click', () => openAdminModal('carpool'));
-  on('btn-banner-pricing', 'click', () => openAdminModal('pricing'));
-
-  on('admin-tabs', 'click', (e) => {
-    const btn = e.target.closest('button[data-tab]');
-    if (!btn) return;
-    switchAdminTab(btn.dataset.tab);
-  });
-
-  // 车队名称与严格过滤设置
-  on('carpool-settings-form', 'submit', async (e) => {
-    e.preventDefault();
-    try {
-      const name = (byId('setting-carpool-name')?.value || '').trim();
-      const strict = Boolean(byId('setting-strict-match')?.checked);
-      const res = await apiFetch('/api/carpool/settings', {
-        method: 'PUT',
-        body: JSON.stringify({ name, strict_account_match: strict }),
-      });
-      if (res.carpool) state.carpool = res.carpool;
-      renderCarpoolMgmtTab();
-      showDashboardView();
-      if (state.isOwner) await loadOwnerCarpools();
-      await loadDashboard();
-      showToast('车队设置已保存，在线采集器 15 秒内自动同步');
-    } catch (err) {
-      showToast(err.message, true);
-    }
-  });
-
-  // 车队锁车 / 解锁
-  on('btn-toggle-lock', 'click', async () => {
-    const currentlyLocked = Boolean(state.carpool?.locked);
-    try {
-      const res = await apiFetch('/api/carpool/lock', {
-        method: 'POST',
-        body: JSON.stringify({ locked: !currentlyLocked }),
-      });
-      state.carpool = res.carpool;
-      renderCarpoolMgmtTab();
-      showToast(res.carpool.locked ? '已手动锁车，暂停新成员与新设备绑定' : '已解除手动锁车，恢复自由绑定');
-      if (state.isOwner) await loadOwnerCarpools();
-      await loadDashboard();
-    } catch (err) {
-      showToast(err.message, true);
-    }
-  });
-
-  // 重设拼车码
-  on('btn-rotate-code', 'click', async () => {
-    if (!confirm('确认重设当前车队的拼车码？旧拼车码将立即作废（已绑定设备的凭据不受影响）。')) return;
-    try {
-      const res = await apiFetch('/api/carpool/rotate-code', { method: 'POST', body: '{}' });
-      state.carpool = res.carpool;
-      renderCarpoolMgmtTab();
-      revealOneTimeToken(`「${res.carpool.name}」的新拼车码（仅展示一次，旧码已失效）`, res.carpool_code);
-      if (state.isOwner) await loadOwnerCarpools();
-    } catch (err) {
-      showToast(err.message, true);
-    }
-  });
-
-  // 站长创建新车队（默认不限人数）
-  on('create-carpool-form', 'submit', async (e) => {
-    e.preventDefault();
-    try {
-      const input = byId('new-carpool-name');
-      const name = (input?.value || '').trim();
-      const res = await apiFetch('/api/owner/carpools', {
-        method: 'POST',
-        body: JSON.stringify({ name, max_seats: 0 }),
-      });
-      if (input) input.value = '';
-      revealOneTimeToken(`新车队「${res.carpool.name}」的拼车码（仅展示一次，请发给家庭组成员）`, res.carpool_code);
-      await loadOwnerCarpools();
-      showToast(`已创建新车队「${res.carpool.name}」`);
-    } catch (err) {
-      showToast(err.message, true);
-    }
-  });
-
-  // 复制一次性凭据
+  // 一次性凭据复制与收起
   on('btn-copy-token', 'click', async () => {
     const val = byId('one-time-token-value')?.textContent || '';
     try {
@@ -639,8 +688,11 @@ function bindEvents() {
       showToast('请手动选中上方内容复制');
     }
   });
+  on('btn-dismiss-token', 'click', () => {
+    byId('one-time-token-box')?.classList.add('hidden');
+  });
 
-  // 新增成员
+  // === 成员管理 Tab 事件 ===
   on('add-member-form', 'submit', async (e) => {
     e.preventDefault();
     try {
@@ -657,16 +709,121 @@ function bindEvents() {
       });
       if (emailInput) emailInput.value = '';
       if (nameInput) nameInput.value = '';
-      showToast(`已新增成员「${res.member.name}」（${res.member.email}），成员可直接用拼车码+邮箱上车`);
-      await loadAdminMembers();
-      if (state.isOwner) await loadOwnerCarpools();
-      await loadDashboard();
+      showToast(`已新增成员「${res.member.name}」（${res.member.email}）`);
+      await Promise.all([loadAdminMembers(), loadOwnerCarpools()]);
     } catch (err) {
       showToast(err.message, true);
     }
   });
 
-  // 保存单价
+  // 成员列表事件委托（行内编辑 / 启用禁用 / 吊销设备 / 移出成员）
+  on('admin-members-list', 'click', async (e) => {
+    const btn = e.target.closest('button[data-act]');
+    if (!btn) return;
+    const id = Number(btn.dataset.id);
+    const m = state.adminMembers.find((x) => Number(x.id) === id);
+    if (!m) return;
+
+    const act = btn.dataset.act;
+    if (act === 'open-edit') {
+      state.editingMemberId = state.editingMemberId === id ? null : id;
+      renderAdminMembersList();
+      return;
+    }
+    if (act === 'cancel-edit') {
+      state.editingMemberId = null;
+      renderAdminMembersList();
+      return;
+    }
+    if (act === 'toggle-member') {
+      try {
+        await apiFetch(`/api/admin/members/${m.id}`, {
+          method: 'PUT',
+          body: JSON.stringify({
+            email: m.email,
+            name: m.name,
+            role: m.role,
+            share_weight: m.share_weight,
+            enabled: !m.enabled,
+          }),
+        });
+        showToast(`已${m.enabled ? '禁用并清空全部设备凭据：' : '启用 '}${m.name}`);
+        await Promise.all([loadAdminMembers(), loadOwnerCarpools()]);
+      } catch (err) {
+        showToast(err.message, true);
+      }
+      return;
+    }
+    if (act === 'reset-token') {
+      openConfirmModal({
+        title: `吊销「${m.name}」的全部设备凭据`,
+        desc: `确认吊销并重置「${m.name}」（${m.email || '未填邮箱'}）名下的全部设备凭据？其所有已绑定设备的 Token 将立即失效，需重新用拼车码+邮箱自动上车。`,
+        okText: '确认吊销',
+        danger: false,
+        onConfirm: async () => {
+          const r = await apiFetch(`/api/admin/members/${m.id}/reset-token`, { method: 'POST', body: '{}' });
+          revealOneTimeToken(
+            `「${r.member.name}」的新设备 Token（原有全部设备已下线，重填拼车码+邮箱可自动重新绑定）`,
+            r.device_token || r.token,
+          );
+          await loadAdminMembers();
+          showToast(`已吊销并重置「${r.member.name}」的设备凭据`);
+        },
+      });
+      return;
+    }
+    if (act === 'delete-member') {
+      openConfirmModal({
+        title: `移出成员「${m.name}」`,
+        desc: `确认将「${m.name}」（${m.email || '未填邮箱'}）移出当前车队？其全部设备凭据与历史记录将被永久删除，此操作不可恢复。`,
+        okText: '确认移出',
+        danger: true,
+        onConfirm: async () => {
+          await apiFetch(`/api/admin/members/${m.id}`, { method: 'DELETE' });
+          if (state.editingMemberId === m.id) state.editingMemberId = null;
+          await Promise.all([loadAdminMembers(), loadOwnerCarpools()]);
+          showToast(`已移出成员 ${m.name}`);
+        },
+      });
+    }
+  });
+
+  on('admin-members-list', 'submit', async (e) => {
+    const form = e.target.closest('form[data-edit-member-form]');
+    if (!form) return;
+    e.preventDefault();
+    const id = Number(form.dataset.editMemberForm);
+    const m = state.adminMembers.find((x) => Number(x.id) === id);
+    if (!m) return;
+
+    const name = (form.querySelector('[name="name"]')?.value || '').trim();
+    const email = (form.querySelector('[name="email"]')?.value || '').trim();
+    const shareWeight = Number(form.querySelector('[name="share_weight"]')?.value || m.share_weight);
+    const role = form.querySelector('[name="role"]')?.value || m.role;
+
+    try {
+      await apiFetch(`/api/admin/members/${m.id}`, {
+        method: 'PUT',
+        body: JSON.stringify({
+          email,
+          name,
+          role,
+          share_weight: Number.isFinite(shareWeight) && shareWeight > 0 ? shareWeight : 1.0,
+          enabled: m.enabled,
+        }),
+      });
+      state.editingMemberId = null;
+      await loadAdminMembers();
+      showToast(`已更新成员「${name || m.name}」信息`);
+    } catch (err) {
+      showToast(err.message, true);
+    }
+  });
+
+  // === 池子与费率 Tab 事件 ===
+  on('pool-form-gemini', 'submit', (e) => savePoolSetting(e, 'gemini'));
+  on('pool-form-claude', 'submit', (e) => savePoolSetting(e, 'claude_gpt'));
+
   on('upsert-pricing-form', 'submit', async (e) => {
     e.preventDefault();
     try {
@@ -681,17 +838,183 @@ function bindEvents() {
           note: (byId('price-note')?.value || '').trim(),
         }),
       });
-      showToast('单价已保存，历史统计已按新单价实时重算');
+      showToast('模型单价已保存，历史与实时统计已按新单价重算');
       await loadAdminPricing();
-      await loadDashboard();
     } catch (err) {
       showToast(err.message, true);
     }
   });
 
-  // 保存池子容量基准
-  on('pool-form-gemini', 'submit', (e) => savePoolSetting(e, 'gemini'));
-  on('pool-form-claude', 'submit', (e) => savePoolSetting(e, 'claude_gpt'));
+  on('admin-pricing-tbody', 'click', (e) => {
+    const fillBtn = e.target.closest('button[data-fill-price]');
+    if (fillBtn) {
+      const p = state.adminPricing.find((x) => String(x.id) === fillBtn.dataset.fillPrice);
+      if (!p) return;
+      byId('price-pattern').value = p.model_pattern;
+      byId('price-pool').value = p.pool;
+      byId('price-in').value = p.input_price;
+      byId('price-cache').value = p.cache_read_price;
+      byId('price-out').value = p.output_price;
+      byId('price-note').value = p.note || '';
+      byId('price-pattern')?.focus();
+      return;
+    }
+    const delBtn = e.target.closest('button[data-del-price]');
+    if (delBtn) {
+      const p = state.adminPricing.find((x) => String(x.id) === delBtn.dataset.delPrice);
+      openConfirmModal({
+        title: `删除模型单价「${p?.model_pattern || ''}」`,
+        desc: '确认删除该模型单价规则？删除后命中该模型的调用将按其他前缀或兜底单价重算。',
+        okText: '确认删除',
+        danger: true,
+        onConfirm: async () => {
+          await apiFetch(`/api/admin/pricing/${delBtn.dataset.delPrice}`, { method: 'DELETE' });
+          await loadAdminPricing();
+          showToast('已删除模型单价规则');
+        },
+      });
+    }
+  });
+
+  // === 车队与安全 Tab 事件 ===
+  on('carpool-settings-form', 'submit', async (e) => {
+    e.preventDefault();
+    try {
+      const name = (byId('setting-carpool-name')?.value || '').trim();
+      const strict = Boolean(byId('setting-strict-match')?.checked);
+      const res = await apiFetch('/api/carpool/settings', {
+        method: 'PUT',
+        body: JSON.stringify({ name, strict_account_match: strict }),
+      });
+      if (res.carpool) state.carpool = res.carpool;
+      renderCarpoolMgmtPage();
+      showAppView();
+      await loadOwnerCarpools();
+      showToast('车队设置已保存，在线采集器 15 秒内自动同步');
+    } catch (err) {
+      showToast(err.message, true);
+    }
+  });
+
+  on('btn-toggle-lock', 'click', async () => {
+    const currentlyLocked = Boolean(state.carpool?.locked);
+    try {
+      const res = await apiFetch('/api/carpool/lock', {
+        method: 'POST',
+        body: JSON.stringify({ locked: !currentlyLocked }),
+      });
+      state.carpool = res.carpool;
+      renderCarpoolMgmtPage();
+      renderOwnerNavMeta();
+      await loadOwnerCarpools();
+      showToast(res.carpool.locked ? '已手动锁车，暂停新成员与新设备绑定' : '已解除手动锁车，恢复自由绑定');
+    } catch (err) {
+      showToast(err.message, true);
+    }
+  });
+
+  on('btn-rotate-code', 'click', () => {
+    openConfirmModal({
+      title: '轮换当前车队拼车码',
+      desc: `确认轮换「${state.carpool?.name || '当前车队'}」的拼车码？旧拼车码将立即作废（已绑定设备的凭据不受影响，新成员与新设备需使用新拼车码）。`,
+      okText: '确认轮换',
+      danger: false,
+      onConfirm: async () => {
+        const res = await apiFetch('/api/carpool/rotate-code', { method: 'POST', body: '{}' });
+        state.carpool = res.carpool;
+        renderCarpoolMgmtPage();
+        revealOneTimeToken(`「${res.carpool.name}」的新拼车码（仅展示一次，旧码已失效）`, res.carpool_code);
+        await loadOwnerCarpools();
+        showToast('已生成新拼车码');
+      },
+    });
+  });
+
+  on('btn-open-create-carpool', 'click', openCreateCarpoolModal);
+
+  on('create-carpool-form', 'submit', async (e) => {
+    e.preventDefault();
+    const errEl = byId('create-carpool-error');
+    const btn = byId('create-carpool-submit');
+    errEl?.classList.add('hidden');
+    if (btn) btn.disabled = true;
+    try {
+      const input = byId('new-carpool-name');
+      const name = (input?.value || '').trim();
+      const res = await apiFetch('/api/owner/carpools', {
+        method: 'POST',
+        body: JSON.stringify({ name, max_seats: 0 }),
+      });
+      if (input) input.value = '';
+      byId('create-carpool-modal')?.classList.add('hidden');
+      revealOneTimeToken(`新车队「${res.carpool.name}」的拼车码（仅展示一次，请发给家庭组成员）`, res.carpool_code);
+      await loadOwnerCarpools();
+      showToast(`已创建新车队「${res.carpool.name}」`);
+    } catch (err) {
+      if (errEl) {
+        errEl.textContent = err.message;
+        errEl.classList.remove('hidden');
+      }
+    } finally {
+      if (btn) btn.disabled = false;
+    }
+  });
+
+  on('owner-carpools-list', 'click', (e) => {
+    const switchBtn = e.target.closest('button[data-switch-cp]');
+    if (switchBtn) {
+      switchOwnerCarpool(Number(switchBtn.dataset.switchCp));
+      return;
+    }
+    const delBtn = e.target.closest('button[data-del-cp]');
+    if (delBtn) {
+      const cp = state.carpools.find((c) => String(c.id) === delBtn.dataset.delCp);
+      openConfirmModal({
+        title: `删除车队「${cp?.name || ''}」`,
+        desc: `确认永久删除车队「${cp?.name || ''}」及其全部成员、设备凭据与用量记录？此操作不可恢复。`,
+        okText: '确认删除车队',
+        danger: true,
+        onConfirm: async () => {
+          await apiFetch(`/api/owner/carpools/${delBtn.dataset.delCp}`, { method: 'DELETE' });
+          await loadOwnerCarpools();
+          showToast('已删除车队');
+        },
+      });
+    }
+  });
+}
+
+async function handleOwnerLoginSubmit(inputId, errorId, submitId, closeModal) {
+  const errEl = byId(errorId);
+  const btn = byId(submitId);
+  const keyInput = byId(inputId);
+  const ownerKey = (keyInput?.value || '').trim();
+  errEl?.classList.add('hidden');
+  if (btn) btn.disabled = true;
+  try {
+    await apiFetch('/api/owner/login', {
+      method: 'POST',
+      body: JSON.stringify({ owner_key: ownerKey }),
+    });
+    if (keyInput) keyInput.value = '';
+    if (closeModal) {
+      byId('owner-login-modal')?.classList.add('hidden');
+    }
+    const me = await apiFetch('/api/auth/me');
+    applyAuthState(me);
+    state.activePage = resolvePageFromHash();
+    setUrlHash(state.activePage);
+    showAppView();
+    await loadActivePage(false);
+    showToast('站长登录成功');
+  } catch (err) {
+    if (errEl) {
+      errEl.textContent = err.message;
+      errEl.classList.remove('hidden');
+    }
+  } finally {
+    if (btn) btn.disabled = false;
+  }
 }
 
 async function switchOwnerCarpool(cpId) {
@@ -702,11 +1025,9 @@ async function switchOwnerCarpool(cpId) {
     });
     const me = await apiFetch('/api/auth/me');
     applyAuthState(me);
-    showDashboardView();
-    await loadDashboard();
-    if (!document.getElementById('admin-modal').classList.contains('hidden')) {
-      await refreshAdminModalData();
-    }
+    state.editingMemberId = null;
+    showAppView();
+    await loadActivePage(false);
     showToast(`已切换到「${state.carpool.name}」`);
   } catch (err) {
     showToast(err.message, true);
@@ -717,15 +1038,17 @@ async function savePoolSetting(e, pool) {
   e.preventDefault();
   const prefix = pool === 'gemini' ? 'gemini' : 'claude';
   try {
-    await apiFetch(`/api/admin/pools/${pool}`, {
+    const res = await apiFetch(`/api/admin/pools/${pool}`, {
       method: 'PUT',
       body: JSON.stringify({
-        cap_5h_usd: Number(document.getElementById(`cap-${prefix}-5h`).value),
-        cap_7d_usd: Number(document.getElementById(`cap-${prefix}-7d`).value),
+        cap_5h_usd: Number(byId(`cap-${prefix}-5h`)?.value),
+        cap_7d_usd: Number(byId(`cap-${prefix}-7d`)?.value),
       }),
     });
-    showToast(`已更新 ${poolLabel(pool)} 20x 容量基准`);
-    await loadDashboard();
+    if (state.dashboard && res.pool_settings) {
+      state.dashboard.pool_settings = res.pool_settings;
+    }
+    showToast(`已更新 ${poolLabel(pool)} 官方参考额度`);
   } catch (err) {
     showToast(err.message, true);
   }
@@ -737,7 +1060,8 @@ async function loadDashboard(showFeedback = false) {
     state.dashboard = data;
     if (data.carpool) {
       state.carpool = data.carpool;
-      document.getElementById('topbar-carpool-name').textContent = data.carpool.name;
+      const cpTitle = byId('topbar-carpool-name');
+      if (cpTitle) cpTitle.textContent = data.carpool.name;
     }
     if (Array.isArray(data.carpool_members)) {
       state.carpoolMembers = data.carpool_members;
@@ -745,6 +1069,7 @@ async function loadDashboard(showFeedback = false) {
     state.member = data.current_member || null;
     renderIdentitySwitcher();
     renderIdentityArea();
+    renderOwnerNavMeta();
     renderDashboard(data);
     if (showFeedback) showToast('看板数据已刷新');
   } catch (err) {
@@ -823,7 +1148,7 @@ function renderPoolSummaryCard(poolKey, ps, badgeCls, badgeText, fillCls) {
     ? isManualOfficial
       ? '来源：手动填入官方剩余 % · 实时计算额度 = 全车已上报 ÷ 官方已用%'
       : '来源：官方 agy usage 同步 · 实时计算额度 = 全车已上报 ÷ 官方已用%'
-    : '使用静态参考池（可点击「填入官方 %」手动校准，或手动运行 agy-quota sync-official）';
+    : '使用静态参考池（可点击「填入官方 %」手动校准，或按需运行 agy-quota sync-official）';
 
   return `
     <article class="card pool-summary-card">
@@ -864,19 +1189,21 @@ function renderPoolSummaryCard(poolKey, ps, badgeCls, badgeText, fillCls) {
 }
 
 function renderDashboard(data) {
-  const { team, members, models, unconfigured_models, trend, recent_rate_limits, recent_calibrations } = data;
+  const { team, members, models, unconfigured_models, trend } = data;
 
   // 未配置单价提醒
-  const banner = document.getElementById('unconfigured-banner');
-  if (unconfigured_models && unconfigured_models.length > 0) {
-    document.getElementById('unconfigured-text').textContent =
-      `检测到未配置单价的模型：${unconfigured_models.join('、')}（当前暂按兜底单价估算，建议站长补充精确单价）`;
-    banner.classList.remove('hidden');
-  } else {
-    banner.classList.add('hidden');
+  const banner = byId('unconfigured-banner');
+  if (banner) {
+    if (unconfigured_models && unconfigured_models.length > 0) {
+      byId('unconfigured-text').textContent =
+        `检测到未配置单价的模型：${unconfigured_models.join('、')}（当前暂按兜底单价估算，建议站长补充精确单价）`;
+      banner.classList.remove('hidden');
+    } else {
+      banner.classList.add('hidden');
+    }
   }
 
-  // 顶部三张概览卡（总上报卡 + Gemini 独立池卡 + Claude & GPT 独立池卡，绝不混算双池官方百分比）
+  // 顶部三张概览卡（总上报卡 + Gemini 独立池卡 + Claude & GPT 独立池卡）
   const gem = team.pools?.gemini || { cost_usd: 0, cap_usd: 0, usage_pct_of_cap: 0, event_count: 0 };
   const cld = team.pools?.claude_gpt || { cost_usd: 0, cap_usd: 0, usage_pct_of_cap: 0, event_count: 0 };
   const anyOfficial = Boolean(gem.official_available || cld.official_available);
@@ -885,7 +1212,7 @@ function renderDashboard(data) {
     gem.quota_source !== 'official_agy_usage' &&
     cld.quota_source !== 'official_agy_usage';
 
-  let teamCardBadge = anyOfficial
+  const teamCardBadge = anyOfficial
     ? anyManualOnly
       ? '<span class="badge badge-ok">已手填官方校准</span>'
       : '<span class="badge badge-ok">已同步官方校准</span>'
@@ -900,7 +1227,7 @@ function renderDashboard(data) {
     teamSubLine = `官方剩余 ${fmtPct(team.official_remaining_pct)} · 官方参考 ${fmtUSD(team.pool_cap_usd)}${impliedTxt}`;
   }
 
-  document.getElementById('summary-grid').innerHTML = `
+  byId('summary-grid').innerHTML = `
     <article class="card">
       <div class="card-header" style="margin-bottom:8px">
         <span class="card-title">全队已上报消耗（${escapeHTML(poolLabel(state.pool))}）</span>
@@ -927,11 +1254,11 @@ function renderDashboard(data) {
   `;
 
   const lockSuffix = data.carpool?.locked ? ' · 站长已手动锁车' : ' · 不限人数';
-  document.getElementById('window-range-label').textContent =
+  byId('window-range-label').textContent =
     `${fmtTimeShort(data.window_start)} 至 ${fmtTimeShort(data.window_end)} · 当前 ${team.enabled_members} 人在车${lockSuffix}`;
 
-  // 成员卡片
-  const membersGrid = document.getElementById('members-grid');
+  // 成员双比例卡片
+  const membersGrid = byId('members-grid');
   if (!members || members.length === 0) {
     membersGrid.innerHTML = `
       <div class="card empty-state" style="grid-column:1/-1;text-align:center;padding:28px 20px">
@@ -948,7 +1275,7 @@ function renderDashboard(data) {
   renderTrendChart(trend || []);
 
   // 全队模型表
-  const tbody = document.getElementById('models-tbody');
+  const tbody = byId('models-tbody');
   if (!models || models.length === 0) {
     tbody.innerHTML = '<tr><td colspan="6" class="empty-state">本窗口暂无模型调用记录</td></tr>';
   } else {
@@ -967,13 +1294,11 @@ function renderDashboard(data) {
       </tr>
     `).join('');
   }
-
-  renderTimeline(recent_rate_limits || [], recent_calibrations || []);
 }
 
 function renderTrendChart(buckets) {
-  const el = document.getElementById('trend-chart');
-  const titleEl = document.getElementById('trend-title');
+  const el = byId('trend-chart');
+  const titleEl = byId('trend-title');
   titleEl.textContent = (state.window === '5h' || state.window === 'today') ? '每小时等值消耗趋势' : '每日等值消耗趋势';
 
   if (!buckets.length) {
@@ -999,159 +1324,209 @@ function renderTrendChart(buckets) {
   }).join('');
 }
 
-function renderTimeline(rateLimits, calibrations) {
-  const el = document.getElementById('events-timeline');
-  const canAdopt = state.role !== 'viewer';
-  const items = [];
-
-  for (const rl of rateLimits) {
-    const adoptedBadge = rl.adopted_window
-      ? `<span class="badge badge-ok">已采纳为 ${escapeHTML(rl.adopted_window)} 基准</span>`
-      : '<span class="badge badge-warn">待核对 · 自动 429</span>';
-    items.push({
-      ts: rl.created_at,
-      html: `
-        <div class="timeline-item ${rl.adopted_window ? '' : 'alert-item'}">
-          <div class="timeline-head">
-            <div>
-              <strong>${escapeHTML(rl.member_name)} 触发限流</strong>
-              <span class="badge ${poolBadgeClass(rl.pool)}" style="margin-left:6px">${escapeHTML(poolLabel(rl.pool))}</span>
-            </div>
-            ${adoptedBadge}
-          </div>
-          <div class="timeline-body">
-            时间：${escapeHTML(fmtTimeShort(rl.created_at))} · 类型：<code>${escapeHTML(rl.error_category)}</code><br/>
-            当时全队窗口总消耗：5h <strong class="num">${fmtUSD(rl.total_cost_5h_usd)}</strong> / 7d <strong class="num">${fmtUSD(rl.total_cost_7d_usd)}</strong>
-          </div>
-          ${!rl.adopted_window && canAdopt ? `
-            <div class="timeline-actions">
-              <button class="btn btn-sm" data-adopt-rl="${rl.id}" data-win="5h" data-pool="${escapeHTML(rl.pool)}" type="button">采纳为 5h 基准</button>
-              <button class="btn btn-sm" data-adopt-rl="${rl.id}" data-win="7d" data-pool="${escapeHTML(rl.pool)}" type="button">采纳为 7d 基准</button>
-            </div>
-          ` : ''}
-        </div>
-      `,
-    });
-  }
-
-  for (const cal of calibrations) {
-    const srcMap = {
-      auto_429: '自动 429 采纳',
-      manual_button: '手动点击校准',
-      manual_override: '手动设定',
-    };
-    items.push({
-      ts: cal.created_at,
-      html: `
-        <div class="timeline-item">
-          <div class="timeline-head">
-            <div>
-              <span class="badge ${poolBadgeClass(cal.pool)}">${escapeHTML(poolLabel(cal.pool))}</span>
-              <strong style="margin-left:6px" class="num">${escapeHTML(cal.window_type)} = ${fmtUSD(cal.total_cost_usd)}</strong>
-            </div>
-            <span class="badge ${cal.adopted ? 'badge-ok' : 'badge-neutral'}">${cal.adopted ? '已采纳基准' : escapeHTML(srcMap[cal.source] || cal.source)}</span>
-          </div>
-          <div class="timeline-body">
-            ${escapeHTML(fmtTimeShort(cal.created_at))} · 操作人：${escapeHTML(cal.reported_by_name || '系统')}${cal.note ? ' · ' + escapeHTML(cal.note) : ''}
-          </div>
-        </div>
-      `,
-    });
-  }
-
-  items.sort((a, b) => (b.ts || '').localeCompare(a.ts || ''));
-  if (!items.length) {
-    el.innerHTML = '<div class="empty-state">暂无限流或校准记录。遇到限流时点击顶部「刚刚撞限流了」即可快速标定 20x 池子容量。</div>';
-    return;
-  }
-  el.innerHTML = items.slice(0, 12).map((i) => i.html).join('');
-
-  el.querySelectorAll('[data-adopt-rl]').forEach((btn) => {
-    btn.addEventListener('click', async () => {
-      try {
-        await apiFetch(`/api/rate-limits/${btn.dataset.adoptRl}/adopt`, {
-          method: 'POST',
-          body: JSON.stringify({
-            window_type: btn.dataset.win,
-            pool: btn.dataset.pool === 'unknown' ? 'gemini' : btn.dataset.pool,
-          }),
-        });
-        showToast(`已采纳为 ${btn.dataset.win} 20x 容量基准`);
-        await loadDashboard();
-      } catch (err) {
-        showToast(err.message, true);
-      }
-    });
-  });
-}
-
-/* ===== 车主 / 站长管理抽屉逻辑 ===== */
-async function openAdminModal(tab = 'carpool') {
-  document.getElementById('one-time-token-box').classList.add('hidden');
-  document.getElementById('admin-modal-title').textContent = state.isOwner ? '站长与车队管理中心' : '车主管理设置';
-  document.getElementById('admin-modal').classList.remove('hidden');
-  switchAdminTab(tab);
-  await refreshAdminModalData();
-}
-
-async function refreshAdminModalData() {
-  const tasks = [loadAdminCarpoolSettings(), loadAdminMembers(), loadAdminPricing(), loadAdminPools()];
-  if (state.isOwner) {
-    tasks.push(loadOwnerCarpools());
-  }
-  await Promise.all(tasks);
-  renderCarpoolMgmtTab();
-}
-
-function switchAdminTab(tab) {
-  state.adminTab = tab;
-  document.querySelectorAll('#admin-tabs .tab-btn').forEach((b) => b.classList.toggle('active', b.dataset.tab === tab));
-  for (const name of ['carpool', 'members', 'pricing', 'pools']) {
-    document.getElementById(`tab-${name}`).classList.toggle('hidden', tab !== name);
-  }
-}
-
-async function loadAdminCarpoolSettings() {
+/* ===== 一级页面 2：成员管理 ===== */
+async function loadAdminMembers() {
   try {
-    const res = await apiFetch('/api/carpool/settings');
-    if (res.carpool) state.carpool = res.carpool;
-    renderCarpoolMgmtTab();
+    const res = await apiFetch('/api/admin/members');
+    state.adminMembers = Array.isArray(res.members) ? res.members : [];
+    renderAdminMembersList();
   } catch (err) {
     showToast(err.message, true);
   }
 }
 
-function renderCarpoolMgmtTab() {
-  const cp = state.carpool;
-  if (!cp) return;
-  document.getElementById('mgmt-carpool-name').textContent = cp.name;
-  document.getElementById('mgmt-carpool-meta').textContent =
-    `拼车码尾号：${cp.code_hint} · 当前 ${cp.used_seats} 人在车 · 不限人数`;
-  document.getElementById('setting-carpool-name').value = cp.name || '';
-  document.getElementById('setting-strict-match').checked = cp.strict_account_match !== false;
+function renderAdminMembersList() {
+  const listEl = byId('admin-members-list');
+  const statsEl = byId('members-page-stats');
+  if (!listEl) return;
 
-  const lockBadge = document.getElementById('mgmt-carpool-lock-badge');
-  const toggleBtn = document.getElementById('btn-toggle-lock');
-  if (cp.locked) {
-    lockBadge.className = 'badge badge-warn';
-    lockBadge.textContent = '车主已手动锁车';
-    toggleBtn.textContent = '解除手动锁车';
-  } else {
-    lockBadge.className = 'badge badge-ok';
-    lockBadge.textContent = '开放上车中';
-    toggleBtn.textContent = '手动锁车';
+  const members = state.adminMembers || [];
+  const enabledCount = members.filter((m) => m.enabled).length;
+  const totalDevices = members.reduce((sum, m) => sum + Number(m.device_count || 0), 0);
+
+  if (statsEl) {
+    statsEl.innerHTML = `
+      <span class="badge badge-neutral num">共 ${members.length} 人</span>
+      <span class="badge badge-ok num">${enabledCount} 人启用</span>
+      <span class="badge badge-gemini num">${totalDevices} 台设备</span>
+    `;
   }
 
-  document.getElementById('owner-carpools-section').classList.toggle('hidden', !state.isOwner);
+  const navCount = byId('nav-members-count');
+  if (navCount) {
+    navCount.textContent = String(enabledCount);
+    navCount.classList.toggle('hidden', enabledCount <= 0);
+  }
+
+  if (!members.length) {
+    listEl.innerHTML = '<div class="empty-state">当前车队暂无成员，可在上方新增成员或将拼车码发给队友自动上车。</div>';
+    return;
+  }
+
+  listEl.innerHTML = members.map((m) => {
+    const hbStatus = resolveHeartbeatStatusLocal(m.last_heartbeat_at);
+    const isEditing = state.editingMemberId === Number(m.id);
+    const filteredNum = Number(m.filtered_count || 0);
+    const matchBadge = renderAccountMatchBadge({
+      account_match_status: m.account_match_status,
+      account_masked: m.detected_account_mask,
+      filtered_count: filteredNum,
+    });
+
+    const editFormHtml = isEditing
+      ? `
+        <form class="mgmt-inline-edit" data-edit-member-form="${m.id}">
+          <div class="field">
+            <label>备注昵称</label>
+            <input class="input" name="name" type="text" maxlength="32" value="${escapeHTML(m.name)}" required />
+          </div>
+          <div class="field">
+            <label>Google 邮箱</label>
+            <input class="input" name="email" type="email" value="${escapeHTML(m.email || '')}" placeholder="留空保持不变" />
+          </div>
+          <div class="field">
+            <label>份数权重</label>
+            <input class="input num" name="share_weight" type="number" step="0.1" min="0.1" value="${Number(m.share_weight).toFixed(1)}" required />
+          </div>
+          <div class="field">
+            <label>角色</label>
+            <select class="select" name="role">
+              <option value="member" ${m.role !== 'captain' ? 'selected' : ''}>成员</option>
+              <option value="captain" ${m.role === 'captain' ? 'selected' : ''}>车主</option>
+            </select>
+          </div>
+          <div class="mgmt-inline-edit-btns">
+            <button class="btn btn-primary btn-sm" type="submit">保存</button>
+            <button class="btn btn-sm" type="button" data-act="cancel-edit" data-id="${m.id}">取消</button>
+          </div>
+        </form>
+      `
+      : '';
+
+    return `
+      <div class="mgmt-member-row${m.enabled ? '' : ' is-disabled'}">
+        <div class="mgmt-member-main">
+          <div class="mgmt-member-info">
+            <div class="mgmt-member-title-row">
+              <span class="mgmt-member-name">${escapeHTML(m.name)}</span>
+              ${m.role === 'captain' ? '<span class="badge badge-gemini">车主</span>' : '<span class="badge badge-neutral">成员</span>'}
+              ${m.enabled ? '<span class="badge badge-ok">启用</span>' : '<span class="badge badge-danger">已禁用</span>'}
+              ${renderHeartbeatBadge(hbStatus, m.last_heartbeat_at)}
+              ${matchBadge}
+            </div>
+            <div class="mgmt-member-meta-row">
+              <span class="account-email-code">${escapeHTML(m.email || '未填邮箱（历史成员）')}</span>
+              <span class="badge badge-neutral num">${Number(m.device_count || 0)} 台设备</span>
+              <span class="badge badge-neutral num">权重 ${Number(m.share_weight).toFixed(1)}</span>
+              ${filteredNum > 0 ? `<span class="badge badge-warn num">已跳过 ${filteredNum} 笔他号</span>` : ''}
+              ${m.agent_os ? `<span>${escapeHTML(m.agent_os)}</span>` : ''}
+            </div>
+          </div>
+          <div class="mgmt-member-actions">
+            <button class="btn btn-sm" data-act="open-edit" data-id="${m.id}" type="button">${isEditing ? '收起' : '编辑'}</button>
+            <button class="btn btn-sm" data-act="toggle-member" data-id="${m.id}" type="button">${m.enabled ? '禁用' : '启用'}</button>
+            <button class="btn btn-sm btn-warn" data-act="reset-token" data-id="${m.id}" type="button">吊销设备</button>
+            <button class="btn btn-sm btn-danger" data-act="delete-member" data-id="${m.id}" type="button">移出</button>
+          </div>
+        </div>
+        ${editFormHtml}
+      </div>
+    `;
+  }).join('');
+}
+
+/* ===== 一级页面 3：池子与费率 ===== */
+async function loadAdminPricing() {
+  try {
+    const res = await apiFetch('/api/admin/pricing');
+    state.adminPricing = Array.isArray(res.pricing) ? res.pricing : [];
+    const tbody = byId('admin-pricing-tbody');
+    if (!tbody) return;
+    if (!state.adminPricing.length) {
+      tbody.innerHTML = '<tr><td colspan="7" class="empty-state">暂无模型单价配置</td></tr>';
+      return;
+    }
+    tbody.innerHTML = state.adminPricing.map((p) => `
+      <tr>
+        <td><code>${escapeHTML(p.model_pattern)}</code></td>
+        <td><span class="badge ${poolBadgeClass(p.pool)}">${escapeHTML(poolLabel(p.pool))}</span></td>
+        <td class="text-right num">$${Number(p.input_price).toFixed(3)}</td>
+        <td class="text-right num">$${Number(p.cache_read_price).toFixed(3)}</td>
+        <td class="text-right num">$${Number(p.output_price).toFixed(3)}</td>
+        <td class="hide-mobile"><span class="card-subtitle">${escapeHTML(p.note || '-')}</span></td>
+        <td class="text-right" style="white-space:nowrap">
+          <button class="btn btn-sm" data-fill-price="${p.id}" type="button">编辑</button>
+          <button class="btn btn-sm btn-danger" data-del-price="${p.id}" type="button">删除</button>
+        </td>
+      </tr>
+    `).join('');
+  } catch (err) {
+    showToast(err.message, true);
+  }
+}
+
+function loadAdminPools() {
+  const ps = state.dashboard?.pool_settings || {};
+  if (ps.gemini) {
+    if (byId('cap-gemini-5h')) byId('cap-gemini-5h').value = ps.gemini.cap_5h_usd;
+    if (byId('cap-gemini-7d')) byId('cap-gemini-7d').value = ps.gemini.cap_7d_usd;
+  }
+  if (ps.claude_gpt) {
+    if (byId('cap-claude-5h')) byId('cap-claude-5h').value = ps.claude_gpt.cap_5h_usd;
+    if (byId('cap-claude-7d')) byId('cap-claude-7d').value = ps.claude_gpt.cap_7d_usd;
+  }
+}
+
+/* ===== 一级页面 4：车队与安全 ===== */
+async function loadAdminCarpoolSettings() {
+  try {
+    const res = await apiFetch('/api/carpool/settings');
+    if (res.carpool) state.carpool = res.carpool;
+    renderCarpoolMgmtPage();
+    renderOwnerNavMeta();
+  } catch (err) {
+    showToast(err.message, true);
+  }
+}
+
+function renderCarpoolMgmtPage() {
+  const cp = state.carpool;
+  if (!cp) return;
+  if (byId('mgmt-carpool-name')) byId('mgmt-carpool-name').textContent = cp.name;
+  if (byId('mgmt-carpool-meta')) {
+    byId('mgmt-carpool-meta').textContent = `当前 ${cp.used_seats} 人在车 · 不限人数自由拼车`;
+  }
+  if (byId('setting-carpool-name')) byId('setting-carpool-name').value = cp.name || '';
+  if (byId('setting-carpool-code-hint')) byId('setting-carpool-code-hint').textContent = cp.code_hint || '-';
+  if (byId('setting-strict-match')) byId('setting-strict-match').checked = cp.strict_account_match !== false;
+
+  const lockBadge = byId('mgmt-carpool-lock-badge');
+  const toggleBtn = byId('btn-toggle-lock');
+  if (lockBadge && toggleBtn) {
+    if (cp.locked) {
+      lockBadge.className = 'badge badge-warn';
+      lockBadge.textContent = '站长已手动锁车';
+      toggleBtn.textContent = '解除手动锁车';
+    } else {
+      lockBadge.className = 'badge badge-ok';
+      lockBadge.textContent = '开放上车中';
+      toggleBtn.textContent = '手动锁车';
+    }
+  }
 }
 
 async function loadOwnerCarpools() {
   try {
     const res = await apiFetch('/api/owner/carpools');
-    state.carpools = res.carpools || [];
+    state.carpools = Array.isArray(res.carpools) ? res.carpools : [];
     renderOwnerCarpoolSwitcher();
-    const tbody = document.getElementById('owner-carpools-tbody');
-    tbody.innerHTML = state.carpools.map((cp) => {
+
+    const cntEl = byId('owner-carpools-count');
+    if (cntEl) cntEl.textContent = `共 ${state.carpools.length} 辆车队`;
+
+    const listEl = byId('owner-carpools-list');
+    if (!listEl) return;
+    listEl.innerHTML = state.carpools.map((cp) => {
       const isActive = state.carpool && cp.id === state.carpool.id;
       const statusBadge = cp.locked
         ? '<span class="badge badge-warn">手动锁车</span>'
@@ -1160,172 +1535,28 @@ async function loadOwnerCarpools() {
         ? '<span class="badge badge-ok">严格过滤</span>'
         : '<span class="badge badge-neutral">宽松过滤</span>';
       return `
-        <tr>
-          <td><strong>${escapeHTML(cp.name)}</strong> ${isActive ? '<span class="badge badge-gemini">当前</span>' : ''}</td>
-          <td><code>${escapeHTML(cp.code_hint)}</code></td>
-          <td class="num">${cp.used_seats} 人</td>
-          <td>${filterBadge}</td>
-          <td>${statusBadge}</td>
-          <td class="text-right" style="white-space:nowrap">
-            ${!isActive ? `<button class="btn btn-sm btn-primary" data-switch-cp="${cp.id}" type="button">切换查看</button>` : ''}
-            ${state.carpools.length > 1 ? `<button class="btn btn-sm btn-danger" data-del-cp="${cp.id}" type="button">删除</button>` : ''}
-          </td>
-        </tr>
+        <div class="carpool-list-row${isActive ? ' is-active' : ''}">
+          <div class="carpool-list-info">
+            <div class="carpool-list-title">
+              <span>${escapeHTML(cp.name)}</span>
+              ${isActive ? '<span class="badge badge-gemini">当前管理</span>' : ''}
+              ${statusBadge}
+              ${filterBadge}
+            </div>
+            <div class="carpool-list-meta">
+              <span class="account-email-code">${escapeHTML(cp.code_hint)}</span>
+              <span class="num">${cp.used_seats} 人在车</span>
+            </div>
+          </div>
+          <div class="carpool-list-actions">
+            ${!isActive ? `<button class="btn btn-sm btn-primary" data-switch-cp="${cp.id}" type="button">切换管理</button>` : ''}
+            ${!isActive && state.carpools.length > 1 ? `<button class="btn btn-sm btn-danger" data-del-cp="${cp.id}" type="button">删除</button>` : ''}
+          </div>
+        </div>
       `;
     }).join('');
-
-    tbody.querySelectorAll('[data-switch-cp]').forEach((btn) => {
-      btn.addEventListener('click', () => switchOwnerCarpool(Number(btn.dataset.switchCp)));
-    });
-    tbody.querySelectorAll('[data-del-cp]').forEach((btn) => {
-      btn.addEventListener('click', async () => {
-        if (!confirm('确认删除该车队及其全部用量记录？此操作不可恢复。')) return;
-        try {
-          await apiFetch(`/api/owner/carpools/${btn.dataset.delCp}`, { method: 'DELETE' });
-          showToast('已删除车队');
-          await loadOwnerCarpools();
-        } catch (err) {
-          showToast(err.message, true);
-        }
-      });
-    });
   } catch (err) {
     showToast(err.message, true);
-  }
-}
-
-function revealOneTimeToken(title, token) {
-  document.getElementById('one-time-token-title').textContent = title;
-  document.getElementById('one-time-token-value').textContent = token;
-  document.getElementById('one-time-token-box').classList.remove('hidden');
-}
-
-async function loadAdminMembers() {
-  const res = await apiFetch('/api/admin/members');
-  const tbody = document.getElementById('admin-members-tbody');
-  tbody.innerHTML = (res.members || []).map((m) => `
-    <tr>
-      <td>
-        <div><strong>${escapeHTML(m.name)}</strong></div>
-        <div class="card-subtitle"><code>${escapeHTML(m.email || '未填邮箱（历史成员）')}</code></div>
-      </td>
-      <td>${m.role === 'captain' ? '<span class="badge badge-gemini">车主</span>' : '<span class="badge badge-neutral">成员</span>'}</td>
-      <td class="num">${Number(m.share_weight).toFixed(1)}</td>
-      <td class="num"><span class="badge badge-neutral">${Number(m.device_count || 0)} 台设备</span></td>
-      <td>${m.enabled ? '<span class="badge badge-ok">启用</span>' : '<span class="badge badge-danger">禁用</span>'}</td>
-      <td class="text-right" style="white-space:nowrap">
-        <button class="btn btn-sm" data-act="edit-member" data-id="${m.id}" type="button">编辑</button>
-        <button class="btn btn-sm" data-act="toggle-member" data-id="${m.id}" type="button">${m.enabled ? '禁用' : '启用'}</button>
-        <button class="btn btn-sm btn-warn" data-act="reset-token" data-id="${m.id}" type="button">吊销设备</button>
-        <button class="btn btn-sm btn-danger" data-act="delete-member" data-id="${m.id}" type="button">移出</button>
-      </td>
-    </tr>
-  `).join('');
-
-  const byId = Object.fromEntries((res.members || []).map((m) => [String(m.id), m]));
-  tbody.querySelectorAll('button[data-act]').forEach((btn) => {
-    btn.addEventListener('click', async () => {
-      const m = byId[btn.dataset.id];
-      if (!m) return;
-      try {
-        if (btn.dataset.act === 'toggle-member') {
-          await apiFetch(`/api/admin/members/${m.id}`, {
-            method: 'PUT',
-            body: JSON.stringify({ email: m.email, name: m.name, role: m.role, share_weight: m.share_weight, enabled: !m.enabled }),
-          });
-          showToast(`已${m.enabled ? '禁用并清空全部设备凭据：' : '启用 '}${m.name}`);
-        } else if (btn.dataset.act === 'edit-member') {
-          const newName = prompt('修改成员昵称备注：', m.name);
-          if (newName === null) return;
-          const newEmail = prompt('修改成员 Google 邮箱（留空保持不变）：', m.email || '');
-          if (newEmail === null) return;
-          const newWeight = prompt('修改分摊权重（默认 1.0）：', String(m.share_weight));
-          if (newWeight === null) return;
-          await apiFetch(`/api/admin/members/${m.id}`, {
-            method: 'PUT',
-            body: JSON.stringify({
-              email: newEmail.trim(),
-              name: newName.trim(),
-              role: m.role,
-              share_weight: Number(newWeight) || 1.0,
-              enabled: m.enabled,
-            }),
-          });
-          showToast('成员信息已更新');
-        } else if (btn.dataset.act === 'reset-token') {
-          if (!confirm(`确认吊销并重置「${m.name}」名下的全部设备凭据？该成员所有已绑定设备的 Token 将立即失效。`)) return;
-          const r = await apiFetch(`/api/admin/members/${m.id}/reset-token`, { method: 'POST', body: '{}' });
-          revealOneTimeToken(`「${r.member.name}」的新设备 Token（仅作紧急手动填入用；原有全部设备已下线，重填拼车码+邮箱可重新绑定）`, r.device_token || r.token);
-        } else if (btn.dataset.act === 'delete-member') {
-          if (!confirm(`确认将成员「${m.name}」移出车队？其全部设备凭据与历史记录将被移除。`)) return;
-          await apiFetch(`/api/admin/members/${m.id}`, { method: 'DELETE' });
-          showToast(`已移出成员 ${m.name}`);
-        }
-        await loadAdminMembers();
-        if (state.isOwner) await loadOwnerCarpools();
-        await loadDashboard();
-        renderCarpoolMgmtTab();
-      } catch (err) {
-        showToast(err.message, true);
-      }
-    });
-  });
-}
-
-async function loadAdminPricing() {
-  const res = await apiFetch('/api/admin/pricing');
-  const tbody = document.getElementById('admin-pricing-tbody');
-  tbody.innerHTML = (res.pricing || []).map((p) => `
-    <tr>
-      <td><code>${escapeHTML(p.model_pattern)}</code></td>
-      <td><span class="badge ${poolBadgeClass(p.pool)}">${escapeHTML(poolLabel(p.pool))}</span></td>
-      <td class="text-right num">$${Number(p.input_price).toFixed(3)}</td>
-      <td class="text-right num">$${Number(p.cache_read_price).toFixed(3)}</td>
-      <td class="text-right num">$${Number(p.output_price).toFixed(3)}</td>
-      <td class="text-right" style="white-space:nowrap">
-        <button class="btn btn-sm" data-fill-price="${p.id}" type="button">编辑</button>
-        <button class="btn btn-sm btn-danger" data-del-price="${p.id}" type="button">删除</button>
-      </td>
-    </tr>
-  `).join('');
-
-  const byId = Object.fromEntries((res.pricing || []).map((p) => [String(p.id), p]));
-  tbody.querySelectorAll('[data-fill-price]').forEach((btn) => {
-    btn.addEventListener('click', () => {
-      const p = byId[btn.dataset.fillPrice];
-      if (!p) return;
-      document.getElementById('price-pattern').value = p.model_pattern;
-      document.getElementById('price-pool').value = p.pool;
-      document.getElementById('price-in').value = p.input_price;
-      document.getElementById('price-cache').value = p.cache_read_price;
-      document.getElementById('price-out').value = p.output_price;
-      document.getElementById('price-note').value = p.note || '';
-    });
-  });
-  tbody.querySelectorAll('[data-del-price]').forEach((btn) => {
-    btn.addEventListener('click', async () => {
-      if (!confirm('确认删除该模型单价规则？')) return;
-      try {
-        await apiFetch(`/api/admin/pricing/${btn.dataset.delPrice}`, { method: 'DELETE' });
-        showToast('已删除单价规则');
-        await loadAdminPricing();
-        await loadDashboard();
-      } catch (err) {
-        showToast(err.message, true);
-      }
-    });
-  });
-}
-
-async function loadAdminPools() {
-  const ps = state.dashboard?.pool_settings || {};
-  if (ps.gemini) {
-    document.getElementById('cap-gemini-5h').value = ps.gemini.cap_5h_usd;
-    document.getElementById('cap-gemini-7d').value = ps.gemini.cap_7d_usd;
-  }
-  if (ps.claude_gpt) {
-    document.getElementById('cap-claude-5h').value = ps.claude_gpt.cap_5h_usd;
-    document.getElementById('cap-claude-7d').value = ps.claude_gpt.cap_7d_usd;
   }
 }
 

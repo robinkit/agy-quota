@@ -122,15 +122,13 @@ func TestPureCarpoolCodeIdentityPickerAndCrossCarpoolIDOR(t *testing.T) {
 	if renameBob.StatusCode != http.StatusOK {
 		t.Fatalf("bob rename self want 200, got %d", renameBob.StatusCode)
 	}
-	// 发起校准成功
+	// 已删除的撞限流校准端点返回 404/405
 	calBob := mustCookieReq(t, http.MethodPost, ts.URL+"/api/calibrations", sessCookie, ts.URL, "agy-quota", map[string]any{
 		"pool":        pricing.PoolGemini,
 		"window_type": "5h",
-		"note":        "测试校准",
-		"adopt":       false,
 	})
-	if calBob.StatusCode != http.StatusOK {
-		t.Fatalf("bob calibrate want 200, got %d", calBob.StatusCode)
+	if calBob.StatusCode != http.StatusNotFound && calBob.StatusCode != http.StatusMethodNotAllowed {
+		t.Fatalf("removed /api/calibrations want 404/405, got %d", calBob.StatusCode)
 	}
 	// 越权调用站长接口一律 403（即使选择的是首位 captain 也不行）
 	selAlice := mustCookieReq(t, http.MethodPost, ts.URL+"/api/carpool/select-identity", sessCookie, ts.URL, "agy-quota", map[string]any{

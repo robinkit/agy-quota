@@ -3,7 +3,7 @@ import crypto from 'node:crypto'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import type { RateLimitRecordWire, SourceStatus, UsageRecordWire } from './protocol'
+import type { SourceStatus, UsageRecordWire } from './protocol'
 
 export const POOL_ALL = 'all'
 export const POOL_GEMINI = 'gemini'
@@ -28,17 +28,11 @@ export interface LocalUsageRecord extends UsageRecordWire {
   accountEmail: string
 }
 
-/** 本机扫描结果中的限流记录（附带仅限本地过滤使用的 accountEmail，上传前必须剥离）。 */
-export interface LocalRateLimitRecord extends RateLimitRecordWire {
-  accountEmail: string
-}
-
 export interface ScanFileResult {
   newOffset: number
   truncated: boolean
   lastModel: string
   usageRecords: UsageRecordWire[]
-  rateLimits: RateLimitRecordWire[]
   linesProcessed: number
 }
 
@@ -296,7 +290,7 @@ function walkForTranscripts(
   }
 }
 
-/** 根据模型名或限流关键词推断所属配额池（与 Go pricing.InferPool 完全一致）。 */
+/** 根据模型名推断所属配额池（与 Go pricing.InferPool 完全一致）。 */
 export function inferPool(hint: string): string {
   const s = String(hint ?? '').trim().toLowerCase()
   if (!s) return POOL_UNKNOWN
@@ -320,62 +314,6 @@ export function inferPool(hint: string): string {
     if (s.includes(kw)) return POOL_GEMINI
   }
   return POOL_UNKNOWN
-}
-
-/**
- * 仅在内存中将错误信息分类为固定脱敏标签，绝不返回或保留原始错误正文。
- * 与 Go 版 scanner.classifyRateLimit 完全一致。
- */
-export function classifyRateLimit(
-  errorCode: unknown,
-  errField: unknown,
-  content: unknown
-): { matched: boolean; category: string; inferredPool: string } {
-  const parts: string[] = []
-  if (errorCode !== null && errorCode !== undefined) {
-    parts.push(stringifyLimited(errorCode, 512))
-  }
-  if (errField !== null && errField !== undefined) {
-    parts.push(stringifyLimited(errField, 1024))
-  }
-  if (typeof content === 'string' && content.length > 0) {
-    parts.push(content.length > 2048 ? content.slice(0, 2048) : content)
-  }
-  const haystack = parts.join(' ').toLowerCase()
-  if (!haystack) {
-    return { matched: false, category: '', inferredPool: POOL_UNKNOWN }
-  }
-
-  let category = ''
-  if (haystack.includes('resource_exhausted')) {
-    category = 'resource_exhausted'
-  } else if (haystack.includes('429')) {
-    category = 'http_429'
-  } else if (haystack.includes('limit exceeded')) {
-    category = 'limit_exceeded'
-  } else if (haystack.includes('rate limit') || haystack.includes('rate_limit')) {
-    category = 'rate_limit'
-  } else if (haystack.includes('quota')) {
-    category = 'quota_exceeded'
-  } else {
-    return { matched: false, category: '', inferredPool: POOL_UNKNOWN }
-  }
-
-  return {
-    matched: true,
-    category,
-    inferredPool: inferPool(haystack)
-  }
-}
-
-function stringifyLimited(value: unknown, maxLen: number): string {
-  if (typeof value === 'string') return value.slice(0, maxLen)
-  if (typeof value === 'number' || typeof value === 'boolean') return String(value)
-  try {
-    return JSON.stringify(value).slice(0, maxLen)
-  } catch {
-    return String(value).slice(0, maxLen)
-  }
 }
 
 /** 将时间戳归一化为 UTC RFC3339（无小数秒，与 Go time.RFC3339 一致）。 */
@@ -424,7 +362,6 @@ export function scanFileIncremental(
     truncated: false,
     lastModel: lastModelHint,
     usageRecords: [],
-    rateLimits: [],
     linesProcessed: 0
   }
 
@@ -529,28 +466,6 @@ export function scanFileIncremental(
           output_tokens: outputTokens
         })
       }
-    } else if (
-      rowType === 'ERROR_MESSAGE' ||
-      (parsed.error !== undefined && parsed.error !== null) ||
-      (parsed.error_code !== undefined && parsed.error_code !== null)
-    ) {
-      const classified = classifyRateLimit(parsed.error_code, parsed.error, parsed.content)
-      if (classified.matched) {
-        let pool = classified.inferredPool
-        if (pool === POOL_UNKNOWN && lastModel) {
-          pool = inferPool(lastModel)
-        }
-        if (!pool) {
-          pool = POOL_UNKNOWN
-        }
-        result.rateLimits.push({
-          session_hash: sessionHash,
-          step_index: stepIndex,
-          created_at: ts,
-          pool,
-          error_category: classified.category
-        })
-      }
     }
   }
 
@@ -569,16 +484,5 @@ export function sanitizeUsageForUpload(record: UsageRecordWire): UsageRecordWire
     input_tokens: maxZeroInt(record.input_tokens),
     cache_read_tokens: maxZeroInt(record.cache_read_tokens),
     output_tokens: maxZeroInt(record.output_tokens)
-  }
-}
-
-/** 构造严格脱敏的限流事件线上传输对象。 */
-export function sanitizeRateLimitForUpload(record: RateLimitRecordWire): RateLimitRecordWire {
-  return {
-    session_hash: String(record.session_hash),
-    step_index: Math.trunc(record.step_index),
-    created_at: String(record.created_at),
-    pool: String(record.pool || POOL_UNKNOWN),
-    error_category: String(record.error_category)
   }
 }

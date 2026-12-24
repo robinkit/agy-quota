@@ -65,7 +65,6 @@ function makeMockDashboard(email: string, name: string): DashboardResponse {
       total_cost_usd: 42.5,
       pool_cap_usd: 200,
       cap_label: '7 天 20x 滚动总容量',
-      cap_calibrated: true,
       usage_pct_of_cap: 21.25,
       input_tokens: 1_200_000,
       cache_read_tokens: 4_800_000,
@@ -79,26 +78,20 @@ function makeMockDashboard(email: string, name: string): DashboardResponse {
           label: 'Gemini 池',
           cost_usd: 30,
           cap_usd: 120,
-          cap_calibrated: true,
           usage_pct_of_cap: 25,
           event_count: 50,
           cap_5h_usd: 30,
-          cap_7d_usd: 120,
-          cap_5h_calibrated: true,
-          cap_7d_calibrated: true
+          cap_7d_usd: 120
         },
         claude_gpt: {
           pool: 'claude_gpt',
           label: 'Claude & GPT 池',
           cost_usd: 12.5,
           cap_usd: 80,
-          cap_calibrated: false,
           usage_pct_of_cap: 15.63,
           event_count: 18,
           cap_5h_usd: 20,
-          cap_7d_usd: 80,
-          cap_5h_calibrated: false,
-          cap_7d_calibrated: false
+          cap_7d_usd: 80
         }
       }
     },
@@ -239,10 +232,7 @@ function createFakeServer() {
           carpool_name: '极客 20x 家庭组',
           member_name: member.name,
           member_email: member.email,
-          usage_inserted: inserted,
-          rate_limits_inserted: Array.isArray(parsedBody?.rate_limits)
-            ? parsedBody.rate_limits.length
-            : 0
+          usage_inserted: inserted
         })
       }
     }
@@ -611,7 +601,6 @@ test('buildStatusBarUpdate 与 buildBroadcastSnapshot 字节守卫', () => {
     stats: {
       filesDiscovered: 1,
       pendingUsage: 0,
-      pendingRateLimits: 0,
       syncedUsageTotal: 10,
       filteredCount: 0
     },

@@ -5,7 +5,6 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
-	"time"
 
 	"github.com/agy-quota/agy-quota/internal/pricing"
 	"github.com/agy-quota/agy-quota/internal/storage"
@@ -282,27 +281,6 @@ func (s *Server) handleAdminUpdatePool(w http.ResponseWriter, r *http.Request, a
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	note := strings.TrimSpace(req.Note)
-	if note == "" {
-		note = "手动设定 20x 池子容量基准"
-	}
-	actorID := int64(0)
-	actorName := "站长"
-	if auth.Member != nil {
-		actorID = auth.Member.ID
-		actorName = auth.Member.Name
-	}
-	_, _ = s.store.AddCalibration(auth.CarpoolID, storage.PoolCalibration{
-		Pool:           pool,
-		WindowType:     "7d",
-		TotalCostUSD:   round2(req.Cap7dUSD),
-		Source:         "manual_override",
-		ReportedBy:     actorID,
-		ReportedByName: actorName,
-		Note:           note,
-		Adopted:        false,
-		CreatedAt:      s.nowFunc().Format(time.RFC3339),
-	})
 	pools, _ := s.store.ListPoolSettings(auth.CarpoolID)
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":            true,

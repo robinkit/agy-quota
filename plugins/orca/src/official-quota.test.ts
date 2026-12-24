@@ -141,8 +141,7 @@ test('Orca Worker 默认 0 次调用 agy CLI；仅在显式开启 syncOfficialQu
             carpool_name: '家庭组',
             member_name: 'Alice',
             member_email: 'alice@gmail.com',
-            usage_inserted: 0,
-            rate_limits_inserted: 0
+            usage_inserted: 0
           })
         }
       }
@@ -161,7 +160,6 @@ test('Orca Worker 默认 0 次调用 agy CLI；仅在显式开启 syncOfficialQu
             total_cost_usd: 0,
             pool_cap_usd: 2450,
             cap_label: '7 天',
-            cap_calibrated: false,
             usage_pct_of_cap: 0,
             input_tokens: 0,
             cache_read_tokens: 0,

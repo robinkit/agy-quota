@@ -6,8 +6,6 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
-
-	"github.com/agy-quota/agy-quota/internal/pricing"
 )
 
 func TestScanFileIncrementalPrivacyAndTruncation(t *testing.T) {
@@ -41,26 +39,16 @@ func TestScanFileIncrementalPrivacyAndTruncation(t *testing.T) {
 	if len(res1.UsageRecords) != 1 {
 		t.Fatalf("want 1 usage record, got %d", len(res1.UsageRecords))
 	}
-	if len(res1.RateLimits) != 1 {
-		t.Fatalf("want 1 rate limit record, got %d", len(res1.RateLimits))
-	}
 
 	// 验证会话 ID 已被本机 SHA-256 截断 16 位 hex 脱敏。
 	wantHash := HashSessionID(convID)
 	if len(wantHash) != 16 || res1.UsageRecords[0].SessionHash != wantHash {
 		t.Fatalf("unexpected session hash: %q (want %q)", res1.UsageRecords[0].SessionHash, wantHash)
 	}
-	if res1.RateLimits[0].Pool != pricing.PoolGemini {
-		t.Fatalf("expected pool inferred from last model to be gemini, got %s", res1.RateLimits[0].Pool)
-	}
-	if res1.RateLimits[0].ErrorCategory != "resource_exhausted" {
-		t.Fatalf("expected resource_exhausted category, got %s", res1.RateLimits[0].ErrorCategory)
-	}
 
 	// 严格验证：序列化输出中绝不含任何隐私正文、思维链、原会话 ID、错误堆栈或文件路径。
 	bUsage, _ := json.Marshal(res1.UsageRecords)
-	bLimits, _ := json.Marshal(res1.RateLimits)
-	combined := string(bUsage) + string(bLimits)
+	combined := string(bUsage)
 	for _, forbidden := range []string{secretPrompt, secretThinking, secretErrDetail, convID, "/secret/project", "read_file"} {
 		if strings.Contains(combined, forbidden) {
 			t.Fatalf("privacy leak detected! found %q in output: %s", forbidden, combined)

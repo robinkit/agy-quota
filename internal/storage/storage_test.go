@@ -1,6 +1,7 @@
 package storage
 
 import (
+	"database/sql"
 	"errors"
 	"os"
 	"path/filepath"
@@ -290,7 +291,7 @@ func TestAgentStoreDedupeAndPauseSkip(t *testing.T) {
 	normal := []scanner.UsageRecord{
 		{SessionHash: "1111222233334444", StepIndex: 1, CreatedAt: "2026-12-20T10:00:00Z", Model: "gemini-4-neon-medium", InputTokens: 1000, OutputTokens: 200},
 	}
-	uAdded, _, err := store.SaveScannedRecords(normal, nil, false)
+	uAdded, err := store.SaveScannedRecords(normal, false)
 	if err != nil || uAdded != 1 {
 		t.Fatalf("want 1 normal record, got %d err=%v", uAdded, err)
 	}
@@ -298,7 +299,7 @@ func TestAgentStoreDedupeAndPauseSkip(t *testing.T) {
 	personal := []scanner.UsageRecord{
 		{SessionHash: "1111222233334444", StepIndex: 2, CreatedAt: "2026-12-20T10:05:00Z", Model: "claude-opus-5-5-medium", InputTokens: 5000, OutputTokens: 1000},
 	}
-	uSkipped, _, err := store.SaveScannedRecords(personal, nil, true)
+	uSkipped, err := store.SaveScannedRecords(personal, true)
 	if err != nil || uSkipped != 1 {
 		t.Fatalf("want 1 skipped record, got %d err=%v", uSkipped, err)
 	}
@@ -355,17 +356,17 @@ func TestCarpoolAccountSettingsAndAgentReevaluation(t *testing.T) {
 	}
 	defer agStore.Close()
 
-	_, _, err = agStore.SaveScannedRecordsWithFilter([]scanner.UsageRecord{
+	_, err = agStore.SaveScannedRecordsWithFilter([]scanner.UsageRecord{
 		{SessionHash: "s1", StepIndex: 1, CreatedAt: "2026-12-22T01:00:00Z", Model: "gemini-4-neon", InputTokens: 100, AccountEmail: "ultra@gmail.com"},
 		{SessionHash: "s1", StepIndex: 2, CreatedAt: "2026-12-22T01:01:00Z", Model: "gemini-4-neon", InputTokens: 100, AccountEmail: "personal@gmail.com"},
 		{SessionHash: "s1", StepIndex: 3, CreatedAt: "2026-12-22T01:02:00Z", Model: "gemini-4-neon", InputTokens: 100, AccountEmail: ""},
-	}, nil, false, nil, true, false)
+	}, false, nil, true, false)
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, _, err = agStore.SaveScannedRecordsWithFilter([]scanner.UsageRecord{
+	_, err = agStore.SaveScannedRecordsWithFilter([]scanner.UsageRecord{
 		{SessionHash: "s1", StepIndex: 4, CreatedAt: "2026-12-22T01:03:00Z", Model: "gemini-4-neon", InputTokens: 100, AccountEmail: "ultra@gmail.com"},
-	}, nil, true, nil, true, false)
+	}, true, nil, true, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -386,6 +387,110 @@ func TestCarpoolAccountSettingsAndAgentReevaluation(t *testing.T) {
 	pendingLoose, _ := agStore.GetPendingUsage(50)
 	if len(pendingLoose) != 2 || pendingLoose[0].StepIndex != 1 || pendingLoose[1].StepIndex != 3 {
 		t.Fatalf("loose pending want steps 1 & 3, got %+v", pendingLoose)
+	}
+}
+
+func TestLegacyDatabaseDropsDeprecatedRateLimitTablesPreservingData(t *testing.T) {
+	// 1. 构造含历史废弃表的服务端旧库，验证迁移平滑 DROP 且不损任何核心业务表数据
+	srvDBPath := filepath.Join(t.TempDir(), "legacy-srv.db")
+	store1, err := OpenServerStore(srvDBPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	boot, err := store1.EnsureBootstrap("agy_own_legacy_migrate_key")
+	if err != nil {
+		t.Fatal(err)
+	}
+	m, _, err := store1.JoinCarpool(boot.DefaultCarpool.ID, "alice@gmail.com")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store1.IngestUsageEvents(boot.DefaultCarpool.ID, m.ID, []scanner.UsageRecord{
+		{SessionHash: "legacyhash000001", StepIndex: 1, CreatedAt: "2026-12-20T10:00:00Z", Model: "gemini-4-neon", InputTokens: 1000, OutputTokens: 500},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store1.UpsertOfficialQuotaSnapshots(boot.DefaultCarpool.ID, m.ID, []OfficialQuotaSnapshot{
+		{BucketID: "gemini-weekly", RemainingFraction: 0.75, ObservedAt: "2026-12-20T10:00:00Z", Source: "manual"},
+	}, mustParseTime("2026-12-20T10:00:00Z")); err != nil {
+		t.Fatal(err)
+	}
+	// 手工模拟旧版 SQLite 中遗留的 rate_limit_events 与 pool_calibrations 表
+	if _, err := store1.db.Exec(`
+		CREATE TABLE rate_limit_events (id INTEGER PRIMARY KEY AUTOINCREMENT, note TEXT);
+		CREATE TABLE pool_calibrations (id INTEGER PRIMARY KEY AUTOINCREMENT, note TEXT);
+		INSERT INTO rate_limit_events(note) VALUES('old');
+		INSERT INTO pool_calibrations(note) VALUES('old');
+	`); err != nil {
+		t.Fatal(err)
+	}
+	_ = store1.Close()
+
+	// 重新打开旧库触发迁移
+	store2, err := OpenServerStore(srvDBPath)
+	if err != nil {
+		t.Fatalf("reopen legacy server db failed: %v", err)
+	}
+	defer store2.Close()
+
+	for _, dropped := range []string{"rate_limit_events", "pool_calibrations"} {
+		var name string
+		qErr := store2.db.QueryRow(`SELECT name FROM sqlite_master WHERE type='table' AND name=?`, dropped).Scan(&name)
+		if !errors.Is(qErr, sql.ErrNoRows) {
+			t.Fatalf("deprecated table %s should have been dropped, got name=%q err=%v", dropped, name, qErr)
+		}
+	}
+	// 核验所有核心业务表数据丝毫无损
+	cps, err := store2.ListCarpools()
+	if err != nil || len(cps) != 1 {
+		t.Fatalf("carpools lost after migration: %+v err=%v", cps, err)
+	}
+	members, err := store2.ListMembersByCarpool(boot.DefaultCarpool.ID)
+	if err != nil || len(members) != 1 || members[0].Email != "alice@gmail.com" {
+		t.Fatalf("members lost after migration: %+v err=%v", members, err)
+	}
+	evs, err := store2.QueryUsageEventsSince(boot.DefaultCarpool.ID, mustParseTime("2026-12-19T00:00:00Z"), mustParseTime("2026-12-21T00:00:00Z"))
+	if err != nil || len(evs) != 1 {
+		t.Fatalf("usage_events lost after migration: %+v err=%v", evs, err)
+	}
+	snaps, err := store2.ListOfficialQuotaSnapshots(boot.DefaultCarpool.ID)
+	if err != nil || snaps["gemini-weekly"].RemainingFraction != 0.75 {
+		t.Fatalf("carpool_quota_snapshots lost after migration: %+v err=%v", snaps, err)
+	}
+	pools, err := store2.ListPoolSettings(boot.DefaultCarpool.ID)
+	if err != nil || pools[pricing.PoolGemini].Cap7dUSD <= 0 {
+		t.Fatalf("pool_settings lost after migration: %+v err=%v", pools, err)
+	}
+
+	// 2. 构造含历史 local_rate_limit_events 表的客户端旧库，验证平滑 DROP 且保留本地用量
+	agDBPath := filepath.Join(t.TempDir(), "legacy-agent.db")
+	ag1, err := OpenAgentStore(agDBPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ag1.SaveScannedRecords([]scanner.UsageRecord{
+		{SessionHash: "localhash0000001", StepIndex: 1, CreatedAt: "2026-12-20T10:00:00Z", Model: "gemini-4-neon", InputTokens: 500},
+	}, false); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ag1.db.Exec(`CREATE TABLE local_rate_limit_events (id INTEGER PRIMARY KEY AUTOINCREMENT, note TEXT);`); err != nil {
+		t.Fatal(err)
+	}
+	_ = ag1.Close()
+
+	ag2, err := OpenAgentStore(agDBPath)
+	if err != nil {
+		t.Fatalf("reopen legacy agent db failed: %v", err)
+	}
+	defer ag2.Close()
+
+	var localRL string
+	if qErr := ag2.db.QueryRow(`SELECT name FROM sqlite_master WHERE type='table' AND name='local_rate_limit_events'`).Scan(&localRL); !errors.Is(qErr, sql.ErrNoRows) {
+		t.Fatalf("deprecated local_rate_limit_events should have been dropped, got %q err=%v", localRL, qErr)
+	}
+	st, err := ag2.GetSyncStats()
+	if err != nil || st.TotalUsage != 1 {
+		t.Fatalf("local_usage_events lost after migration: %+v err=%v", st, err)
 	}
 }
 

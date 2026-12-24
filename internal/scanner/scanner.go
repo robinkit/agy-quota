@@ -5,7 +5,6 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
-	"fmt"
 	"io"
 	"io/fs"
 	"os"
@@ -13,8 +12,6 @@ import (
 	"runtime"
 	"strings"
 	"time"
-
-	"github.com/agy-quota/agy-quota/internal/pricing"
 )
 
 // UsageRecord 仅保留脱敏后的 Token 计费元数据，绝不包含对话正文、思维链、工具参数或文件路径。
@@ -26,17 +23,6 @@ type UsageRecord struct {
 	InputTokens     int64  `json:"input_tokens"`
 	CacheReadTokens int64  `json:"cache_read_tokens"`
 	OutputTokens    int64  `json:"output_tokens"`
-	// AccountEmail 仅用于采集器本机账号过滤归属，标记 json:"-" 绝不序列化上传至服务端。
-	AccountEmail string `json:"-"`
-}
-
-// RateLimitRecord 仅保留脱敏后的限流事件元数据，绝不包含原始错误正文。
-type RateLimitRecord struct {
-	SessionHash   string `json:"session_hash"`
-	StepIndex     int    `json:"step_index"`
-	CreatedAt     string `json:"created_at"`
-	Pool          string `json:"pool"`
-	ErrorCategory string `json:"error_category"`
 	// AccountEmail 仅用于采集器本机账号过滤归属，标记 json:"-" 绝不序列化上传至服务端。
 	AccountEmail string `json:"-"`
 }
@@ -71,11 +57,10 @@ type ScanResult struct {
 	Truncated      bool
 	LastModel      string
 	UsageRecords   []UsageRecord
-	RateLimits     []RateLimitRecord
 	LinesProcessed int
 }
 
-// rawLine 仅用于反序列化单行 JSONL；其中 Error/ErrorCode/Content 仅在函数内部用于限流关键词分类后立刻丢弃。
+// rawLine 仅用于反序列化单行 JSONL 中的脱敏计费元数据，绝不读取或保留正文与路径。
 type rawLine struct {
 	Type            string `json:"type"`
 	StepIndex       int    `json:"step_index"`
@@ -85,9 +70,6 @@ type rawLine struct {
 	InputTokens     int64  `json:"input_tokens"`
 	CacheReadTokens int64  `json:"cache_read_tokens"`
 	OutputTokens    int64  `json:"output_tokens"`
-	ErrorCode       any    `json:"error_code"`
-	Error           any    `json:"error"`
-	Content         string `json:"content"`
 }
 
 // DefaultSourceRoots 返回跨平台默认 AGY / Orca 日志根目录。
@@ -377,8 +359,7 @@ func ScanFileIncremental(filePath string, startOffset int64, lastModelHint strin
 					}
 					ts := normalizeTimestamp(raw.CreatedAt, info.ModTime())
 
-					switch raw.Type {
-					case "PLANNER_RESPONSE":
+					if raw.Type == "PLANNER_RESPONSE" {
 						model := strings.TrimSpace(raw.Model)
 						if model != "" {
 							lastModel = model
@@ -393,26 +374,6 @@ func ScanFileIncremental(filePath string, startOffset int64, lastModelHint strin
 								CacheReadTokens: maxZero(raw.CacheReadTokens),
 								OutputTokens:    maxZero(raw.OutputTokens),
 							})
-						}
-					default:
-						// 检测 ERROR_MESSAGE 或携带 error / error_code 字段的限流记录。
-						if raw.Type == "ERROR_MESSAGE" || raw.Error != nil || raw.ErrorCode != nil {
-							if cat, hintPool, matched := classifyRateLimit(raw.ErrorCode, raw.Error, raw.Content); matched {
-								pool := hintPool
-								if pool == pricing.PoolUnknown && lastModel != "" {
-									pool = pricing.InferPool(lastModel)
-								}
-								if pool == "" {
-									pool = pricing.PoolUnknown
-								}
-								res.RateLimits = append(res.RateLimits, RateLimitRecord{
-									SessionHash:   sessionHash,
-									StepIndex:     raw.StepIndex,
-									CreatedAt:     ts,
-									Pool:          pool,
-									ErrorCategory: cat,
-								})
-							}
 						}
 					}
 				}
@@ -430,51 +391,6 @@ func ScanFileIncremental(filePath string, startOffset int64, lastModelHint strin
 	res.NewOffset = offset
 	res.LastModel = lastModel
 	return res, nil
-}
-
-// classifyRateLimit 仅在内存中将错误信息分类为固定脱敏标签，绝不返回或保留原始错误正文。
-func classifyRateLimit(errorCode any, errField any, content string) (category string, inferredPool string, matched bool) {
-	var parts []string
-	if errorCode != nil {
-		parts = append(parts, fmt.Sprint(errorCode))
-	}
-	if errField != nil {
-		parts = append(parts, fmt.Sprint(errField))
-	}
-	if content != "" {
-		// 仅检查前 2048 字节即可完成关键词分类，避免大文本扫描开销。
-		if len(content) > 2048 {
-			content = content[:2048]
-		}
-		parts = append(parts, content)
-	}
-	haystack := strings.ToLower(strings.Join(parts, " "))
-	if haystack == "" {
-		return "", pricing.PoolUnknown, false
-	}
-
-	switch {
-	case strings.Contains(haystack, "resource_exhausted"):
-		category = "resource_exhausted"
-		matched = true
-	case strings.Contains(haystack, "429"):
-		category = "http_429"
-		matched = true
-	case strings.Contains(haystack, "limit exceeded"):
-		category = "limit_exceeded"
-		matched = true
-	case strings.Contains(haystack, "rate limit") || strings.Contains(haystack, "rate_limit"):
-		category = "rate_limit"
-		matched = true
-	case strings.Contains(haystack, "quota"):
-		category = "quota_exceeded"
-		matched = true
-	default:
-		return "", pricing.PoolUnknown, false
-	}
-
-	inferredPool = pricing.InferPool(haystack)
-	return category, inferredPool, true
 }
 
 func normalizeTimestamp(raw string, fallback time.Time) string {

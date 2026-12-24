@@ -5,7 +5,6 @@ import os from 'node:os'
 import path from 'node:path'
 import { assert, test } from 'orca/testing'
 import {
-  classifyRateLimit,
   defaultSourceRoots,
   discoverTranscripts,
   extractConversationId,
@@ -14,7 +13,6 @@ import {
   POOL_CLAUDE_GPT,
   POOL_GEMINI,
   POOL_UNKNOWN,
-  sanitizeRateLimitForUpload,
   sanitizeUsageForUpload,
   scanFileIncremental
 } from './scanner'
@@ -113,20 +111,14 @@ test('scanFileIncremental 增量读取、多字节 UTF-8 偏移、残行等待�
 
     const res1 = scanFileIncremental(fp, 0, '')
     assert.equal(res1.usageRecords.length, 1)
-    assert.equal(res1.rateLimits.length, 1)
     assert.equal(res1.usageRecords[0].session_hash, hashSessionId(convId))
     assert.equal(res1.usageRecords[0].created_at, '2026-12-20T10:00:05Z')
-    assert.equal(res1.rateLimits[0].pool, POOL_GEMINI)
-    assert.equal(res1.rateLimits[0].error_category, 'resource_exhausted')
 
     // 严格验证序列化输出零隐私泄露
     const sanitizedUsage = res1.usageRecords.map((r) =>
       sanitizeUsageForUpload({ ...r, accountEmail: 'private@gmail.com' } as typeof r)
     )
-    const sanitizedLimits = res1.rateLimits.map((r) =>
-      sanitizeRateLimitForUpload({ ...r, accountEmail: 'private@gmail.com' } as typeof r)
-    )
-    const combined = JSON.stringify({ sanitizedUsage, sanitizedLimits })
+    const combined = JSON.stringify({ sanitizedUsage })
     for (const forbidden of [
       secretPrompt,
       secretThinking,
@@ -195,20 +187,8 @@ test('discoverTranscripts 与 extractConversationId 正确发现 3 类目录', (
   }
 })
 
-test('classifyRateLimit 与 inferPool 规则与 Go 版一致', () => {
+test('inferPool 规则与 Go 版一致', () => {
   assert.equal(inferPool('claude-opus-5-5'), POOL_CLAUDE_GPT)
   assert.equal(inferPool('gemini-4-neon-high'), POOL_GEMINI)
   assert.equal(inferPool('mystery-model'), POOL_UNKNOWN)
-
-  const rl429 = classifyRateLimit(429, 'Too Many Requests for claude', '')
-  assert.equal(rl429.matched, true)
-  assert.equal(rl429.category, 'http_429')
-  assert.equal(rl429.inferredPool, POOL_CLAUDE_GPT)
-
-  const rlRate = classifyRateLimit(null, 'rate_limit reached', '')
-  assert.equal(rlRate.matched, true)
-  assert.equal(rlRate.category, 'rate_limit')
-
-  const normalErr = classifyRateLimit(500, 'connection reset by peer', '')
-  assert.equal(normalErr.matched, false)
 })

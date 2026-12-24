@@ -70,13 +70,10 @@ type PoolSummary struct {
 	ReferenceCapUSD      float64  `json:"reference_cap_usd"`
 	EffectiveCapUSD      float64  `json:"effective_cap_usd"`
 	CapSource            string   `json:"cap_source"`
-	CapCalibrated        bool     `json:"cap_calibrated"`
 	UsagePctOfCap        float64  `json:"usage_pct_of_cap"`
 	EventCount           int      `json:"event_count"`
 	Cap5hUSD             float64  `json:"cap_5h_usd"`
 	Cap7dUSD             float64  `json:"cap_7d_usd"`
-	Cap5hCalibrated      bool     `json:"cap_5h_calibrated"`
-	Cap7dCalibrated      bool     `json:"cap_7d_calibrated"`
 	OfficialAvailable    bool     `json:"official_available"`
 	OfficialRemainingPct *float64 `json:"official_remaining_pct,omitempty"`
 	OfficialUsedPct      *float64 `json:"official_used_pct,omitempty"`
@@ -112,7 +109,6 @@ type TeamSummary struct {
 	EffectivePoolCapUSD  float64                `json:"effective_pool_cap_usd"`
 	EffectiveCapSource   string                 `json:"effective_cap_source"`
 	CapLabel             string                 `json:"cap_label"`
-	CapCalibrated        bool                   `json:"cap_calibrated"`
 	UsagePctOfCap        float64                `json:"usage_pct_of_cap"`
 	OfficialAvailable    bool                   `json:"official_available"`
 	OfficialRemainingPct *float64               `json:"official_remaining_pct,omitempty"`
@@ -155,8 +151,6 @@ type DashboardResponse struct {
 	Models             []ModelBreakdown               `json:"models"`
 	UnconfiguredModels []string                       `json:"unconfigured_models"`
 	Trend              []TrendBucket                  `json:"trend"`
-	RecentRateLimits   []storage.RateLimitEventRow    `json:"recent_rate_limits"`
-	RecentCalibrations []storage.PoolCalibration      `json:"recent_calibrations"`
 	PoolSettings       map[string]storage.PoolSetting `json:"pool_settings"`
 }
 
@@ -352,18 +346,15 @@ func (s *Server) handleDashboard(w http.ResponseWriter, r *http.Request, auth *A
 	poolSummaries := make(map[string]PoolSummary, 2)
 	for _, pKey := range []string{pricing.PoolGemini, pricing.PoolClaudeGPT} {
 		ps := poolSettings[pKey]
-		capVal, calibrated := resolvePoolCapForWindow(ps, window)
+		capVal := resolvePoolCapForWindow(ps, window)
 		pw := poolWindows[pKey]
 		summary := PoolSummary{
 			Pool:            pKey,
 			Label:           pricing.PoolDisplayName(pKey),
 			CapUSD:          round2(capVal),
 			ReferenceCapUSD: round2(capVal),
-			CapCalibrated:   calibrated,
 			Cap5hUSD:        ps.Cap5hUSD,
 			Cap7dUSD:        ps.Cap7dUSD,
-			Cap5hCalibrated: ps.Cap5hCalibrated,
-			Cap7dCalibrated: ps.Cap7dCalibrated,
 			QuotaSource:     "static_reference",
 			WindowStart:     pw.start.UTC().Format(time.RFC3339),
 			WindowEnd:       pw.end.UTC().Format(time.RFC3339),
@@ -519,7 +510,6 @@ func (s *Server) handleDashboard(w http.ResponseWriter, r *http.Request, auth *A
 	var selectedCapUSD float64
 	var selectedEffectiveCapUSD float64
 	selectedEffectiveCapSource := "reference"
-	var selectedCalibrated bool
 	var teamOfficialAvail bool
 	var teamOfficialRemPct *float64
 	var teamOfficialUsedPct *float64
@@ -534,7 +524,6 @@ func (s *Server) handleDashboard(w http.ResponseWriter, r *http.Request, auth *A
 		selectedCapUSD = g.CapUSD
 		selectedEffectiveCapUSD = g.EffectiveCapUSD
 		selectedEffectiveCapSource = g.CapSource
-		selectedCalibrated = g.CapCalibrated
 		teamOfficialAvail = g.OfficialAvailable
 		teamOfficialRemPct = g.OfficialRemainingPct
 		teamOfficialUsedPct = g.OfficialUsedPct
@@ -547,7 +536,6 @@ func (s *Server) handleDashboard(w http.ResponseWriter, r *http.Request, auth *A
 		selectedCapUSD = c.CapUSD
 		selectedEffectiveCapUSD = c.EffectiveCapUSD
 		selectedEffectiveCapSource = c.CapSource
-		selectedCalibrated = c.CapCalibrated
 		teamOfficialAvail = c.OfficialAvailable
 		teamOfficialRemPct = c.OfficialRemainingPct
 		teamOfficialUsedPct = c.OfficialUsedPct
@@ -563,7 +551,6 @@ func (s *Server) handleDashboard(w http.ResponseWriter, r *http.Request, auth *A
 		if g.CapSource == "calibrated" || c.CapSource == "calibrated" {
 			selectedEffectiveCapSource = "calibrated"
 		}
-		selectedCalibrated = g.CapCalibrated && c.CapCalibrated
 		teamOfficialAvail = g.OfficialAvailable || c.OfficialAvailable
 		if teamOfficialAvail {
 			if (g.OfficialAvailable && g.QuotaSource == "official_agy_usage") ||
@@ -682,8 +669,6 @@ func (s *Server) handleDashboard(w http.ResponseWriter, r *http.Request, auth *A
 		}
 	}
 
-	recentLimits, _ := s.store.ListRecentRateLimits(targetCarpoolID, 15)
-	recentCals, _ := s.store.ListRecentCalibrations(targetCarpoolID, 15)
 	accSettings, _ := s.store.GetCarpoolAccountFilter(targetCarpoolID)
 
 	writeJSON(w, http.StatusOK, DashboardResponse{
@@ -708,7 +693,6 @@ func (s *Server) handleDashboard(w http.ResponseWriter, r *http.Request, auth *A
 			EffectivePoolCapUSD:  round2(selectedEffectiveCapUSD),
 			EffectiveCapSource:   selectedEffectiveCapSource,
 			CapLabel:             capLabel,
-			CapCalibrated:        selectedCalibrated,
 			UsagePctOfCap:        teamCapPct,
 			OfficialAvailable:    teamOfficialAvail,
 			OfficialRemainingPct: teamOfficialRemPct,
@@ -729,8 +713,6 @@ func (s *Server) handleDashboard(w http.ResponseWriter, r *http.Request, auth *A
 		Models:             sortModelBreakdown(teamModelStats),
 		UnconfiguredModels: unconfiguredList,
 		Trend:              trendBuckets,
-		RecentRateLimits:   recentLimits,
-		RecentCalibrations: recentCals,
 		PoolSettings:       poolSettings,
 	})
 }
@@ -778,16 +760,16 @@ func (s *Server) resolveWindowRange(window string, nowUTC time.Time) (startUTC, 
 	}
 }
 
-func resolvePoolCapForWindow(ps storage.PoolSetting, window string) (float64, bool) {
+func resolvePoolCapForWindow(ps storage.PoolSetting, window string) float64 {
 	switch window {
 	case "5h":
-		return ps.Cap5hUSD, ps.Cap5hCalibrated
+		return ps.Cap5hUSD
 	case "today":
-		return ps.Cap7dUSD / 7.0, ps.Cap7dCalibrated
+		return ps.Cap7dUSD / 7.0
 	case "30d":
-		return ps.Cap7dUSD * (30.0 / 7.0), ps.Cap7dCalibrated
+		return ps.Cap7dUSD * (30.0 / 7.0)
 	default:
-		return ps.Cap7dUSD, ps.Cap7dCalibrated
+		return ps.Cap7dUSD
 	}
 }
 

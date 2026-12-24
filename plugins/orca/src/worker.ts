@@ -41,10 +41,8 @@ import {
 import {
   defaultSourceRoots,
   discoverTranscripts,
-  sanitizeRateLimitForUpload,
   sanitizeUsageForUpload,
   scanFileIncremental,
-  type LocalRateLimitRecord,
   type LocalUsageRecord,
   type SourceRoot
 } from './scanner'
@@ -53,7 +51,6 @@ import { LocalStateStore } from './state-store'
 /** Orca panels.post 单条上限 256 KiB，预留安全余量避免丢包警告。 */
 export const MAX_BROADCAST_SNAPSHOT_BYTES = 240 * 1024
 const USAGE_BATCH_LIMIT = 200
-const RATE_LIMIT_BATCH_LIMIT = 50
 const STATUS_BAR_DASHBOARD_TTL_MS = 45_000
 const DEFAULT_OFFICIAL_QUOTA_INTERVAL_MS = 30 * 60 * 1000
 
@@ -431,7 +428,6 @@ export function createWorkerActivation(deps: WorkerDependencies = {}) {
         stats: {
           filesDiscovered,
           pendingUsage: stats.pendingUsage,
-          pendingRateLimits: stats.pendingRateLimits,
           syncedUsageTotal: stats.syncedUsageTotal,
           filteredCount: stats.filteredCount
         },
@@ -628,15 +624,7 @@ export function createWorkerActivation(deps: WorkerDependencies = {}) {
               rec.created_at
             )
           }))
-          const limitsWithAccount: LocalRateLimitRecord[] = scanned.rateLimits.map((rec) => ({
-            ...rec,
-            accountEmail: accountResolver.resolveAccountForTimeString(
-              file.sourceKind,
-              file.path,
-              rec.created_at
-            )
-          }))
-          stateStore.enqueueScannedRecords(usageWithAccount, limitsWithAccount, boundAccounts, strict)
+          stateStore.enqueueScannedRecords(usageWithAccount, boundAccounts, strict)
           if (usageWithAccount.length > 0) {
             officialHasNewUsage = true
           }
@@ -706,7 +694,6 @@ export function createWorkerActivation(deps: WorkerDependencies = {}) {
           agent_version: agentVersion,
           agent_os: agentOs,
           usage: [],
-          rate_limits: [],
           detected_account_match: detectedMatch,
           matched_account_mask: matchedMask,
           filtered_count: stats.filteredCount,
@@ -725,21 +712,17 @@ export function createWorkerActivation(deps: WorkerDependencies = {}) {
       let sentAtLeastOnce = false
 
       while (true) {
-        const batch = stateStore.peekPendingBatch(USAGE_BATCH_LIMIT, RATE_LIMIT_BATCH_LIMIT)
-        if (batch.usage.length === 0 && batch.rateLimits.length === 0 && sentAtLeastOnce) {
+        const batch = stateStore.peekPendingBatch(USAGE_BATCH_LIMIT)
+        if (batch.usage.length === 0 && sentAtLeastOnce) {
           break
         }
         const stats = stateStore.getStats()
         const usagePayload = batch.usage.map((item) => sanitizeUsageForUpload(item.record))
-        const rateLimitPayload = batch.rateLimits.map((item) =>
-          sanitizeRateLimitForUpload(item.record)
-        )
 
         const resp = await apiClient.postIngest(auth.serverUrl, auth.deviceToken, {
           agent_version: agentVersion,
           agent_os: agentOs,
           usage: usagePayload,
-          rate_limits: rateLimitPayload,
           official_quotas: !sentAtLeastOnce && officialQuotas.length > 0 ? officialQuotas : undefined,
           detected_account_match: detectedMatch,
           matched_account_mask: matchedMask,
@@ -747,10 +730,7 @@ export function createWorkerActivation(deps: WorkerDependencies = {}) {
           paused: false
         })
 
-        stateStore.markBatchSynced(
-          batch.usage.map((item) => item.key),
-          batch.rateLimits.map((item) => item.key)
-        )
+        stateStore.markBatchSynced(batch.usage.map((item) => item.key))
         stateStore.saveIfDirty()
 
         if (resp.member_name) auth.memberName = resp.member_name
@@ -758,10 +738,7 @@ export function createWorkerActivation(deps: WorkerDependencies = {}) {
         lastSyncAt = formatIsoNow(nowMs)
         sentAtLeastOnce = true
 
-        if (
-          batch.usage.length < USAGE_BATCH_LIMIT &&
-          batch.rateLimits.length < RATE_LIMIT_BATCH_LIMIT
-        ) {
+        if (batch.usage.length < USAGE_BATCH_LIMIT) {
           break
         }
       }
@@ -1047,7 +1024,6 @@ export function createWorkerActivation(deps: WorkerDependencies = {}) {
           agent_version: `orca-plugin/${PLUGIN_VERSION}`,
           agent_os: resolveAgentOs(),
           usage: [],
-          rate_limits: [],
           official_quotas: records,
           detected_account_match: detectedMatch,
           matched_account_mask: matchedMask,

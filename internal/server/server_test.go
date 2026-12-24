@@ -244,7 +244,7 @@ func TestCarpoolEmailBoardingUnlimitedSeatsManualLockAndProfileEdit(t *testing.T
 		t.Fatalf("bind-self while locked want 403, got %d", r.StatusCode)
 	}
 
-	// 7. 上报用量 + 成员修改昵称备注（PUT /api/member/profile）不影响额度与去重
+	// 7. 上报用量（同时验证向后兼容旧版客户端附带的 rate_limits 字段仍 200 OK）+ 成员修改昵称备注不影响额度与去重
 	ingestZhang := mustJSONReq(t, http.MethodPost, ts.URL+"/api/ingest", memberTokens["zhangsan@gmail.com"], map[string]any{
 		"agent_version": "0.4.0",
 		"agent_os":      "windows/amd64",
@@ -257,13 +257,13 @@ func TestCarpoolEmailBoardingUnlimitedSeatsManualLockAndProfileEdit(t *testing.T
 				OutputTokens: 1_000_000, // $20
 			},
 		},
-		"rate_limits": []scanner.RateLimitRecord{
+		"rate_limits": []map[string]any{
 			{
-				SessionHash:   "aaaa1111bbbb2222",
-				StepIndex:     2,
-				CreatedAt:     fixedNow.Add(-1 * time.Hour).Format(time.RFC3339),
-				Pool:          pricing.PoolGemini,
-				ErrorCategory: "http_429",
+				"session_hash":   "aaaa1111bbbb2222",
+				"step_index":     2,
+				"created_at":     fixedNow.Add(-1 * time.Hour).Format(time.RFC3339),
+				"pool":           pricing.PoolGemini,
+				"error_category": "http_429",
 			},
 		},
 	})
@@ -341,7 +341,7 @@ func TestCarpoolEmailBoardingUnlimitedSeatsManualLockAndProfileEdit(t *testing.T
 		t.Fatalf("anonymous creating carpool want 401, got %d", anonCreateCP.StatusCode)
 	}
 
-	// 9. 站长动态改价 + 成员提交校准
+	// 9. 站长动态改价 + 池子参考额度更新 + 已清理的撞限流端点返回 404/405
 	reprice := mustCookieReq(t, http.MethodPost, ts.URL+"/api/admin/pricing", ownerCookie, ts.URL, "agy-quota", map[string]any{
 		"model_pattern":    "gemini-4-carbon",
 		"pool":             pricing.PoolGemini,
@@ -352,18 +352,32 @@ func TestCarpoolEmailBoardingUnlimitedSeatsManualLockAndProfileEdit(t *testing.T
 	if reprice.StatusCode != http.StatusOK {
 		t.Fatalf("owner reprice want 200, got %d", reprice.StatusCode)
 	}
+	updatePool := mustCookieReq(t, http.MethodPut, ts.URL+"/api/admin/pools/gemini", ownerCookie, ts.URL, "agy-quota", map[string]any{
+		"cap_5h_usd": 30.0,
+		"cap_7d_usd": 120.0,
+	})
+	if updatePool.StatusCode != http.StatusOK {
+		t.Fatalf("owner update pool want 200, got %d", updatePool.StatusCode)
+	}
+	dashPool := fetchDashboard(t, ts.URL+"/api/dashboard?window=5h&pool=gemini", memberTokens["zhangsan@gmail.com"])
+	if math.Abs(dashPool.Team.PoolCapUSD-30.0) > 1e-6 || math.Abs(dashPool.Team.TotalCostUSD-30.0) > 1e-6 {
+		t.Fatalf("expected repriced gemini 5h cost=30 cap=30, got cost=%v cap=%v", dashPool.Team.TotalCostUSD, dashPool.Team.PoolCapUSD)
+	}
+
+	// 旧撞限流校准路由已彻底删除，返回 404 或 405
 	calResp := mustJSONReq(t, http.MethodPost, ts.URL+"/api/calibrations", memberTokens["zhangsan@gmail.com"], map[string]any{
 		"pool":        pricing.PoolGemini,
 		"window_type": "5h",
-		"note":        "实测撞限流",
-		"adopt":       true,
 	})
-	if calResp.StatusCode != http.StatusOK {
-		t.Fatalf("member calibration want 200, got %d", calResp.StatusCode)
+	if calResp.StatusCode != http.StatusNotFound && calResp.StatusCode != http.StatusMethodNotAllowed {
+		t.Fatalf("removed /api/calibrations want 404/405, got %d", calResp.StatusCode)
 	}
-	dashCal := fetchDashboard(t, ts.URL+"/api/dashboard?window=5h&pool=gemini", memberTokens["zhangsan@gmail.com"])
-	if !dashCal.Team.CapCalibrated || math.Abs(dashCal.Team.PoolCapUSD-30.0) > 1e-6 {
-		t.Fatalf("expected calibrated gemini 5h cap=30, got cap=%v cal=%v", dashCal.Team.PoolCapUSD, dashCal.Team.CapCalibrated)
+	adoptResp := mustJSONReq(t, http.MethodPost, ts.URL+"/api/rate-limits/1/adopt", memberTokens["zhangsan@gmail.com"], map[string]any{
+		"pool":        pricing.PoolGemini,
+		"window_type": "5h",
+	})
+	if adoptResp.StatusCode != http.StatusNotFound && adoptResp.StatusCode != http.StatusMethodNotAllowed {
+		t.Fatalf("removed /api/rate-limits/1/adopt want 404/405, got %d", adoptResp.StatusCode)
 	}
 }
 

@@ -42,15 +42,6 @@ export interface UsageRecordWire {
   output_tokens: number
 }
 
-/** 仅包含脱敏后的限流事件元数据，绝不含原始错误堆栈。 */
-export interface RateLimitRecordWire {
-  session_hash: string
-  step_index: number
-  created_at: string
-  pool: string
-  error_category: string
-}
-
 /** 仅包含 `agy usage --json` 白名单官方配额桶数值。 */
 export interface OfficialQuotaWire {
   bucket_id: string
@@ -125,13 +116,10 @@ export interface PoolSummary {
   reference_cap_usd?: number
   effective_cap_usd?: number
   cap_source?: 'calibrated' | 'reference' | string
-  cap_calibrated: boolean
   usage_pct_of_cap: number
   event_count: number
   cap_5h_usd: number
   cap_7d_usd: number
-  cap_5h_calibrated: boolean
-  cap_7d_calibrated: boolean
   official_available?: boolean
   official_remaining_pct?: number
   official_used_pct?: number
@@ -150,7 +138,6 @@ export interface TeamSummary {
   effective_pool_cap_usd?: number
   effective_cap_source?: 'calibrated' | 'reference' | string
   cap_label: string
-  cap_calibrated: boolean
   usage_pct_of_cap: number
   official_available?: boolean
   official_remaining_pct?: number
@@ -236,7 +223,6 @@ export interface WorkerStatusSnapshot {
   stats: {
     filesDiscovered: number
     pendingUsage: number
-    pendingRateLimits: number
     syncedUsageTotal: number
     filteredCount: number
   }

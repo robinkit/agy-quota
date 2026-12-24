@@ -60,7 +60,6 @@ const PKG_VERSION = (() => {
 })();
 
 const MAX_USAGE_BATCH = 200;
-const MAX_RATE_LIMIT_BATCH = 50;
 const MAX_SYNCED_HISTORY = 12000;
 const SYNCED_RETENTION_MS = 35 * 24 * 3600 * 1000;
 const HTTP_TIMEOUT_MS = 15000;
@@ -98,7 +97,6 @@ function createEmptyState() {
     },
     fileOffsets: {},
     usage: {},
-    rateLimits: {},
   };
 }
 
@@ -216,7 +214,6 @@ export class Collector {
       },
       fileOffsets: raw.fileOffsets && typeof raw.fileOffsets === 'object' ? raw.fileOffsets : {},
       usage: raw.usage && typeof raw.usage === 'object' ? raw.usage : {},
-      rateLimits: raw.rateLimits && typeof raw.rateLimits === 'object' ? raw.rateLimits : {},
     };
   }
 
@@ -247,13 +244,6 @@ export class Collector {
       const dropCount = syncedKeys.length - MAX_SYNCED_HISTORY;
       for (let i = 0; i < dropCount; i++) {
         delete this.state.usage[syncedKeys[i][0]];
-      }
-    }
-    for (const [k, rec] of Object.entries(this.state.rateLimits)) {
-      if (!rec.synced) continue;
-      const t = Date.parse(rec.created_at);
-      if (Number.isFinite(t) && t < cutoffMs) {
-        delete this.state.rateLimits[k];
       }
     }
   }
@@ -593,12 +583,12 @@ export class Collector {
 
       let okResp;
       try {
-        okResp = await this._postIngest([], [], meta);
+        okResp = await this._postIngest([], meta);
       } catch (err) {
         if (err?.status === 401 && carpoolCode && isValidEmail(email)) {
           this._resetAuthForRebind();
           await this._ensureJoinedLocked();
-          okResp = await this._postIngest([], [], meta);
+          okResp = await this._postIngest([], meta);
         } else {
           throw err;
         }
@@ -726,7 +716,6 @@ export class Collector {
       files_discovered: files.length,
       files_updated: 0,
       usage_added: 0,
-      rate_limits_added: 0,
       usage_included: 0,
       usage_filtered: 0,
     };
@@ -777,28 +766,6 @@ export class Collector {
         }
       }
 
-      for (const rl of scanned.rateLimits) {
-        const accountEmail = this.accountResolver.resolveAccount(file.sourceKind, file.path, rl.created_at);
-        const matched = matchesBoundAccounts(accountEmail, boundAccounts, strict);
-        const key = `${rl.session_hash}:${rl.step_index}:${rl.error_category}`;
-        const existing = this.state.rateLimits[key];
-        if (!existing) {
-          this.state.rateLimits[key] = {
-            ...rl,
-            account_email: accountEmail,
-            synced: false,
-            account_filtered: !matched,
-            paused_skipped: paused,
-          };
-          summary.rate_limits_added += 1;
-          stateDirty = true;
-        } else if (backfillAccount && !existing.synced) {
-          existing.account_email = accountEmail;
-          existing.account_filtered = !matched;
-          stateDirty = true;
-        }
-      }
-
       this.state.fileOffsets[file.path] = {
         offset: scanned.newOffset,
         lastModel: scanned.lastModel,
@@ -832,12 +799,6 @@ export class Collector {
       rec.account_filtered = !ok;
       if (ok) included += 1;
       else filtered += 1;
-    }
-
-    for (const rl of Object.values(this.state.rateLimits)) {
-      if (rl.synced) continue;
-      const ok = matchesBoundAccounts(rl.account_email || '', boundAccounts, strict);
-      rl.account_filtered = !ok;
     }
 
     return { included, filtered };
@@ -903,32 +864,26 @@ export class Collector {
 
     // 3. 暂停模式仅发空心跳告知“已暂停”，绝不上传用量
     if (paused) {
-      const okResp = await this._postIngest([], [], buildHeartbeatMeta());
+      const okResp = await this._postIngest([], buildHeartbeatMeta());
       this._handleIngestSuccess(okResp);
       return;
     }
 
-    // 3.5. 低频只读采集官方 `agy usage --json` 共享池快照（每 5 分钟及首次同步时，防串号保护）
+    // 3.5. 仅在用户显式开启 syncOfficialQuota 时，按 ≥30 分钟且有新用量时低频只读采集官方共享池快照
     const officialQuotas = await this._collectOfficialQuotasIfDueLocked(boundAccounts);
 
     // 4. 分批幂等上传待同步记录，并在序列化前再次按白名单二次防御校验
     let sentAny = false;
     while (true) {
       const pendingUsageEntries = [];
-      const pendingRlEntries = [];
 
       for (const [key, rec] of Object.entries(this.state.usage)) {
         if (rec.synced || rec.account_filtered || rec.paused_skipped) continue;
         pendingUsageEntries.push([key, rec]);
         if (pendingUsageEntries.length >= MAX_USAGE_BATCH) break;
       }
-      for (const [key, rec] of Object.entries(this.state.rateLimits)) {
-        if (rec.synced || rec.account_filtered || rec.paused_skipped) continue;
-        pendingRlEntries.push([key, rec]);
-        if (pendingRlEntries.length >= MAX_RATE_LIMIT_BATCH) break;
-      }
 
-      if (pendingUsageEntries.length === 0 && pendingRlEntries.length === 0 && sentAny) {
+      if (pendingUsageEntries.length === 0 && sentAny) {
         break;
       }
 
@@ -955,25 +910,6 @@ export class Collector {
         usageKeys.push(key);
       }
 
-      const rlPayload = [];
-      const rlKeys = [];
-      for (const [key, rec] of pendingRlEntries) {
-        if (!matchesBoundAccounts(rec.account_email || '', boundAccounts, strict)) {
-          rec.account_filtered = true;
-          newlyFiltered = true;
-          continue;
-        }
-        // 严格仅上传 5 个脱敏限流字段
-        rlPayload.push({
-          session_hash: rec.session_hash,
-          step_index: rec.step_index,
-          created_at: rec.created_at,
-          pool: rec.pool,
-          error_category: rec.error_category,
-        });
-        rlKeys.push(key);
-      }
-
       if (newlyFiltered) {
         await this._saveStateAsync();
       }
@@ -983,19 +919,16 @@ export class Collector {
         meta.official_quotas = officialQuotas;
       }
 
-      const okResp = await this._postIngest(usagePayload, rlPayload, meta);
+      const okResp = await this._postIngest(usagePayload, meta);
 
       for (const k of usageKeys) {
         if (this.state.usage[k]) this.state.usage[k].synced = true;
-      }
-      for (const k of rlKeys) {
-        if (this.state.rateLimits[k]) this.state.rateLimits[k].synced = true;
       }
       this._handleIngestSuccess(okResp);
       await this._saveStateAsync();
 
       sentAny = true;
-      if (pendingUsageEntries.length < MAX_USAGE_BATCH && pendingRlEntries.length < MAX_RATE_LIMIT_BATCH) {
+      if (pendingUsageEntries.length < MAX_USAGE_BATCH) {
         break;
       }
     }
@@ -1058,12 +991,11 @@ export class Collector {
     return records;
   }
 
-  async _postIngest(usage, rateLimits, meta) {
+  async _postIngest(usage, meta) {
     const payload = {
       agent_version: `magpie-plugin/${PKG_VERSION}`,
       agent_os: `${process.platform}/${process.arch}`,
       usage,
-      rate_limits: rateLimits,
       filtered_count: meta.filtered_count,
       paused: meta.paused,
     };
@@ -1178,13 +1110,6 @@ export class Collector {
       }
     }
 
-    let pendingRateLimits = 0;
-    for (const rl of Object.values(this.state.rateLimits)) {
-      if (!rl.synced && !rl.account_filtered && !rl.paused_skipped) {
-        pendingRateLimits += 1;
-      }
-    }
-
     return {
       total_usage: totalUsage,
       included_usage: includedUsage,
@@ -1192,7 +1117,6 @@ export class Collector {
       pending_usage: pendingUsage,
       account_filtered_usage: accountFilteredUsage,
       paused_skipped_usage: pausedSkippedUsage,
-      pending_rate_limits: pendingRateLimits,
     };
   }
 

@@ -2,14 +2,13 @@
  * 只读增量扫描本机 AGY / Orca 的 transcript.jsonl 文件。
  * 严格遵循隐私脱敏规则：
  * - session_hash 对 conversation_id 做 SHA-256 取前 16 位小写 hex（与 Go 版 agy-quota 100% 一致）
- * - 仅提取计费数值与脱敏限流标签，绝不保留对话正文、思维链、代码路径或原始错误正文。
+ * - 仅提取脱敏 Token 计费数值，绝不保留对话正文、思维链、代码路径或原始错误正文。
  */
 
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { inferPool, POOL_UNKNOWN } from './pricing.mjs';
 
 /**
  * 返回跨平台默认 AGY / Orca 日志根目录列表。
@@ -293,7 +292,6 @@ export function scanFileIncremental(filePath, startOffset = 0, lastModelHint = '
     truncated: false,
     lastModel: lastModelHint || '',
     usageRecords: [],
-    rateLimits: [],
     linesProcessed: 0,
   };
 
@@ -387,22 +385,6 @@ export function scanFileIncremental(filePath, startOffset = 0, lastModelHint = '
             input_tokens: inputTokens,
             cache_read_tokens: cacheReadTokens,
             output_tokens: outputTokens,
-          });
-        }
-      } else if (raw.type === 'ERROR_MESSAGE' || raw.error != null || raw.error_code != null) {
-        const classified = classifyRateLimit(raw.error_code, raw.error, raw.content);
-        if (classified.matched) {
-          let pool = classified.inferredPool;
-          if (pool === POOL_UNKNOWN && lastModel) {
-            pool = inferPool(lastModel);
-          }
-          if (!pool) pool = POOL_UNKNOWN;
-          result.rateLimits.push({
-            session_hash: sessionHash,
-            step_index: stepIndex,
-            created_at: createdAt,
-            pool,
-            error_category: classified.category,
           });
         }
       }
@@ -664,22 +646,6 @@ function processTranscriptLine(trimmed, ctx) {
         output_tokens: outputTokens,
       });
     }
-  } else if (raw.type === 'ERROR_MESSAGE' || raw.error != null || raw.error_code != null) {
-    const classified = classifyRateLimit(raw.error_code, raw.error, raw.content);
-    if (classified.matched) {
-      let pool = classified.inferredPool;
-      if (pool === POOL_UNKNOWN && ctx.lastModel) {
-        pool = inferPool(ctx.lastModel);
-      }
-      if (!pool) pool = POOL_UNKNOWN;
-      ctx.result.rateLimits.push({
-        session_hash: sessionHash,
-        step_index: stepIndex,
-        created_at: createdAt,
-        pool,
-        error_category: classified.category,
-      });
-    }
   }
 }
 
@@ -697,7 +663,6 @@ export async function scanFileIncrementalAsync(filePath, startOffset = 0, lastMo
     truncated: false,
     lastModel: lastModelHint || '',
     usageRecords: [],
-    rateLimits: [],
     linesProcessed: 0,
   };
 
@@ -797,47 +762,6 @@ export async function scanFileIncrementalAsync(filePath, startOffset = 0, lastMo
       }
     }
   }
-}
-
-/**
- * 仅在内存中将错误信息分类为固定脱敏标签，绝不保留或返回任何原始错误正文。
- */
-export function classifyRateLimit(errorCode, errField, content) {
-  const parts = [];
-  if (errorCode != null) {
-    parts.push(typeof errorCode === 'object' ? JSON.stringify(errorCode) : String(errorCode));
-  }
-  if (errField != null) {
-    parts.push(typeof errField === 'object' ? JSON.stringify(errField) : String(errField));
-  }
-  if (typeof content === 'string' && content.length > 0) {
-    parts.push(content.length > 2048 ? content.slice(0, 2048) : content);
-  }
-  const haystack = parts.join(' ').toLowerCase();
-  if (!haystack) {
-    return { category: '', inferredPool: POOL_UNKNOWN, matched: false };
-  }
-
-  let category = '';
-  if (haystack.includes('resource_exhausted')) {
-    category = 'resource_exhausted';
-  } else if (haystack.includes('429')) {
-    category = 'http_429';
-  } else if (haystack.includes('limit exceeded')) {
-    category = 'limit_exceeded';
-  } else if (haystack.includes('rate limit') || haystack.includes('rate_limit')) {
-    category = 'rate_limit';
-  } else if (haystack.includes('quota')) {
-    category = 'quota_exceeded';
-  } else {
-    return { category: '', inferredPool: POOL_UNKNOWN, matched: false };
-  }
-
-  return {
-    category,
-    inferredPool: inferPool(haystack),
-    matched: true,
-  };
 }
 
 /**

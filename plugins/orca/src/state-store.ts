@@ -4,7 +4,7 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { matchesBoundAccounts } from './account'
-import type { LocalRateLimitRecord, LocalUsageRecord } from './scanner'
+import type { LocalUsageRecord } from './scanner'
 
 const MAX_TRACKED_KEYS = 50_000
 
@@ -17,10 +17,8 @@ export interface PersistedScanState {
   version: 1
   fileOffsets: Record<string, FileOffsetState>
   syncedUsageKeys: string[]
-  syncedRateLimitKeys: string[]
   filteredUsageKeys: string[]
   pendingUsage: LocalUsageRecord[]
-  pendingRateLimits: LocalRateLimitRecord[]
   syncedUsageTotal: number
 }
 
@@ -42,23 +40,13 @@ export function usageDedupKey(sessionHash: string, stepIndex: number): string {
   return `${sessionHash}:${stepIndex}`
 }
 
-export function rateLimitDedupKey(
-  sessionHash: string,
-  stepIndex: number,
-  errorCategory: string
-): string {
-  return `${sessionHash}:${stepIndex}:${errorCategory}`
-}
-
 export function createEmptyScanState(): PersistedScanState {
   return {
     version: 1,
     fileOffsets: {},
     syncedUsageKeys: [],
-    syncedRateLimitKeys: [],
     filteredUsageKeys: [],
     pendingUsage: [],
-    pendingRateLimits: [],
     syncedUsageTotal: 0
   }
 }
@@ -68,10 +56,8 @@ export class LocalStateStore {
   private readonly filePath: string
   private fileOffsets = new Map<string, FileOffsetState>()
   private syncedUsageSet = new Set<string>()
-  private syncedRateLimitSet = new Set<string>()
   private filteredUsageSet = new Set<string>()
   private pendingUsageMap = new Map<string, LocalUsageRecord>()
-  private pendingRateLimitMap = new Map<string, LocalRateLimitRecord>()
   private syncedUsageTotal = 0
   private dirty = false
 
@@ -102,13 +88,11 @@ export class LocalStateStore {
    */
   enqueueScannedRecords(
     usageRecords: readonly LocalUsageRecord[],
-    rateLimits: readonly LocalRateLimitRecord[],
     boundAccounts: readonly string[],
     strict: boolean
-  ): { usageEnqueued: number; usageFiltered: number; rateLimitsEnqueued: number } {
+  ): { usageEnqueued: number; usageFiltered: number } {
     let usageEnqueued = 0
     let usageFiltered = 0
-    let rateLimitsEnqueued = 0
 
     for (const rec of usageRecords) {
       const key = usageDedupKey(rec.session_hash, rec.step_index)
@@ -129,19 +113,7 @@ export class LocalStateStore {
       }
     }
 
-    for (const rec of rateLimits) {
-      const key = rateLimitDedupKey(rec.session_hash, rec.step_index, rec.error_category)
-      if (this.syncedRateLimitSet.has(key) || this.pendingRateLimitMap.has(key)) {
-        continue
-      }
-      if (matchesBoundAccounts(rec.accountEmail, boundAccounts, strict)) {
-        this.pendingRateLimitMap.set(key, { ...rec })
-        rateLimitsEnqueued += 1
-        this.dirty = true
-      }
-    }
-
-    return { usageEnqueued, usageFiltered, rateLimitsEnqueued }
+    return { usageEnqueued, usageFiltered }
   }
 
   /** 上传前再次按实时过滤规则筛除不匹配的待传记录（防御性二次校验）。 */
@@ -155,33 +127,21 @@ export class LocalStateStore {
         this.dirty = true
       }
     }
-    for (const [key, rec] of this.pendingRateLimitMap.entries()) {
-      if (!matchesBoundAccounts(rec.accountEmail, boundAccounts, strict)) {
-        this.pendingRateLimitMap.delete(key)
-        this.dirty = true
-      }
-    }
     return removed
   }
 
-  peekPendingBatch(maxUsage: number, maxRateLimits: number): {
+  peekPendingBatch(maxUsage: number): {
     usage: Array<{ key: string; record: LocalUsageRecord }>
-    rateLimits: Array<{ key: string; record: LocalRateLimitRecord }>
   } {
     const usage: Array<{ key: string; record: LocalUsageRecord }> = []
     for (const [key, record] of this.pendingUsageMap.entries()) {
       usage.push({ key, record })
       if (usage.length >= maxUsage) break
     }
-    const rateLimits: Array<{ key: string; record: LocalRateLimitRecord }> = []
-    for (const [key, record] of this.pendingRateLimitMap.entries()) {
-      rateLimits.push({ key, record })
-      if (rateLimits.length >= maxRateLimits) break
-    }
-    return { usage, rateLimits }
+    return { usage }
   }
 
-  markBatchSynced(usageKeys: readonly string[], rateLimitKeys: readonly string[]): void {
+  markBatchSynced(usageKeys: readonly string[]): void {
     for (const key of usageKeys) {
       if (this.pendingUsageMap.delete(key)) {
         if (!this.syncedUsageSet.has(key)) {
@@ -191,14 +151,7 @@ export class LocalStateStore {
         this.dirty = true
       }
     }
-    for (const key of rateLimitKeys) {
-      if (this.pendingRateLimitMap.delete(key)) {
-        this.syncedRateLimitSet.add(key)
-        this.dirty = true
-      }
-    }
     this.trimKeySet(this.syncedUsageSet)
-    this.trimKeySet(this.syncedRateLimitSet)
     this.trimKeySet(this.filteredUsageSet)
   }
 
@@ -207,10 +160,8 @@ export class LocalStateStore {
     this.fileOffsets.clear()
     this.filteredUsageSet.clear()
     this.pendingUsageMap.clear()
-    this.pendingRateLimitMap.clear()
     if (clearSyncedHistory) {
       this.syncedUsageSet.clear()
-      this.syncedRateLimitSet.clear()
       this.syncedUsageTotal = 0
     }
     this.dirty = true
@@ -218,13 +169,11 @@ export class LocalStateStore {
 
   getStats(): {
     pendingUsage: number
-    pendingRateLimits: number
     syncedUsageTotal: number
     filteredCount: number
   } {
     return {
       pendingUsage: this.pendingUsageMap.size,
-      pendingRateLimits: this.pendingRateLimitMap.size,
       syncedUsageTotal: this.syncedUsageTotal,
       filteredCount: this.filteredUsageSet.size
     }
@@ -240,10 +189,8 @@ export class LocalStateStore {
       version: 1,
       fileOffsets: Object.fromEntries(this.fileOffsets.entries()),
       syncedUsageKeys: Array.from(this.syncedUsageSet),
-      syncedRateLimitKeys: Array.from(this.syncedRateLimitSet),
       filteredUsageKeys: Array.from(this.filteredUsageSet),
       pendingUsage: Array.from(this.pendingUsageMap.values()),
-      pendingRateLimits: Array.from(this.pendingRateLimitMap.values()),
       syncedUsageTotal: this.syncedUsageTotal
     }
     try {
@@ -278,11 +225,6 @@ export class LocalStateStore {
           if (typeof k === 'string') this.syncedUsageSet.add(k)
         }
       }
-      if (Array.isArray(parsed.syncedRateLimitKeys)) {
-        for (const k of parsed.syncedRateLimitKeys) {
-          if (typeof k === 'string') this.syncedRateLimitSet.add(k)
-        }
-      }
       if (Array.isArray(parsed.filteredUsageKeys)) {
         for (const k of parsed.filteredUsageKeys) {
           if (typeof k === 'string') this.filteredUsageSet.add(k)
@@ -292,21 +234,6 @@ export class LocalStateStore {
         for (const rec of parsed.pendingUsage) {
           if (rec && typeof rec.session_hash === 'string' && typeof rec.step_index === 'number') {
             this.pendingUsageMap.set(usageDedupKey(rec.session_hash, rec.step_index), rec)
-          }
-        }
-      }
-      if (Array.isArray(parsed.pendingRateLimits)) {
-        for (const rec of parsed.pendingRateLimits) {
-          if (
-            rec &&
-            typeof rec.session_hash === 'string' &&
-            typeof rec.step_index === 'number' &&
-            typeof rec.error_category === 'string'
-          ) {
-            this.pendingRateLimitMap.set(
-              rateLimitDedupKey(rec.session_hash, rec.step_index, rec.error_category),
-              rec
-            )
           }
         }
       }

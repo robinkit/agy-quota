@@ -55,7 +55,7 @@ func main() {
 }
 
 func printUsage() {
-	fmt.Println(`agy-quota - 开源 Antigravity (AGY) 拼车额度透明记账与限流校准工具
+	fmt.Println(`agy-quota - 开源 Antigravity (AGY) 拼车额度透明记账与官方余量按需校准工具
 
 用法:
   agy-quota init          [选项]   快速生成极简 3 参数客户端配置文件（域名、拼车码、邮箱）
@@ -510,11 +510,6 @@ func runStatus(args []string) {
 		rep.SyncStats.PendingUsage,
 		rep.SyncStats.AccountFilteredUsage,
 		rep.SyncStats.SkippedUsage,
-	)
-	fmt.Printf("限流事件:   总计 %d 笔 | 待同步 %d | 账号过滤跳过 %d\n",
-		rep.SyncStats.TotalRateLimits,
-		rep.SyncStats.PendingLimits,
-		rep.SyncStats.AccountFilteredLimits,
 	)
 
 	autoSt := autostart.Query()
