@@ -99,7 +99,7 @@ test('resolveMemberEffectiveQuota 在已校准与未校准状态下精确解析�
     event_count: 120,
     heartbeat_status: 'online',
     last_heartbeat_at: '2026-12-24T00:00:00Z',
-    agent_version: '0.5.7',
+    agent_version: '0.6.0',
     agent_os: 'windows/amd64',
     account_match_status: 'matched',
     account_masked: 'al***@gmail.com',

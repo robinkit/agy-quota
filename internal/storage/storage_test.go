@@ -494,6 +494,91 @@ func TestLegacyDatabaseDropsDeprecatedRateLimitTablesPreservingData(t *testing.T
 	}
 }
 
+func TestMigrateBackfillsGemini35FlashLiteWithoutOverwritingCustom(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "pricing-backfill.db")
+	store1, err := OpenServerStore(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	boot, err := store1.EnsureBootstrap("agy_own_pricing_backfill_key")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cp1 := boot.DefaultCarpool
+	cp2, _, err := store1.CreateCarpool("自定义费率车队", 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 模拟存量老库：cp1 缺失 gemini-3.5-flash-lite 且自定义了 gemini-4-neon；cp2 已自定义了 gemini-3.5-flash-lite。
+	if _, err := store1.db.Exec(`DELETE FROM model_pricing WHERE carpool_id=? AND model_pattern='gemini-3.5-flash-lite'`, cp1.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store1.UpsertPricing(cp1.ID, pricing.ModelPrice{
+		ModelPattern:   "gemini-4-neon",
+		Pool:           pricing.PoolGemini,
+		InputPrice:     3.33,
+		CacheReadPrice: 0.33,
+		OutputPrice:    16.66,
+		Note:           "站长自定义 Neon",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store1.UpsertPricing(cp2.ID, pricing.ModelPrice{
+		ModelPattern:   "gemini-3.5-flash-lite",
+		Pool:           pricing.PoolGemini,
+		InputPrice:     0.88,
+		CacheReadPrice: 0.088,
+		OutputPrice:    2.88,
+		Note:           "站长自定义 Flash Lite",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	_ = store1.Close()
+
+	// 重新打开旧库触发平滑补齐
+	store2, err := OpenServerStore(dbPath)
+	if err != nil {
+		t.Fatalf("reopen db failed: %v", err)
+	}
+	defer store2.Close()
+
+	prices1, err := store2.ListPricing(cp1.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	map1 := make(map[string]pricing.ModelPrice, len(prices1))
+	for _, p := range prices1 {
+		map1[p.ModelPattern] = p
+	}
+	fl1, ok := map1["gemini-3.5-flash-lite"]
+	if !ok {
+		t.Fatalf("cp1 missing backfilled gemini-3.5-flash-lite")
+	}
+	if fl1.Pool != pricing.PoolGemini || fl1.InputPrice != 0.25 || fl1.CacheReadPrice != 0.025 || fl1.OutputPrice != 1.50 || fl1.Note != "Gemini 极速轻量档（3.5 Flash Lite）" {
+		t.Fatalf("cp1 backfilled gemini-3.5-flash-lite mismatch: %+v", fl1)
+	}
+	neon1, ok := map1["gemini-4-neon"]
+	if !ok || neon1.InputPrice != 3.33 || neon1.CacheReadPrice != 0.33 || neon1.OutputPrice != 16.66 || neon1.Note != "站长自定义 Neon" {
+		t.Fatalf("cp1 custom gemini-4-neon must not be overwritten: %+v", neon1)
+	}
+
+	prices2, err := store2.ListPricing(cp2.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var fl2 *pricing.ModelPrice
+	for i := range prices2 {
+		if prices2[i].ModelPattern == "gemini-3.5-flash-lite" {
+			fl2 = &prices2[i]
+			break
+		}
+	}
+	if fl2 == nil || fl2.InputPrice != 0.88 || fl2.CacheReadPrice != 0.088 || fl2.OutputPrice != 2.88 || fl2.Note != "站长自定义 Flash Lite" {
+		t.Fatalf("cp2 custom gemini-3.5-flash-lite must not be overwritten: %+v", fl2)
+	}
+}
+
 func mustParseTime(s string) time.Time {
 	tm, err := time.Parse(time.RFC3339, s)
 	if err != nil {

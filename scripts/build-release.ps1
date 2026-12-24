@@ -3,7 +3,7 @@
     交叉编译 agy-quota 全平台发布二进制到 dist/ 目录（零 CGO，纯 Go SQLite）。
 #>
 param(
-    [string]$Version = "0.5.7",
+    [string]$Version = "0.6.0",
     [string]$OutDir = "dist"
 )
 

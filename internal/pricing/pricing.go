@@ -88,6 +88,14 @@ func DefaultPrices() []ModelPrice {
 			Note:           "Gemini 极速低价档（Helix）",
 		},
 		{
+			ModelPattern:   "gemini-3.5-flash-lite",
+			Pool:           PoolGemini,
+			InputPrice:     0.25,
+			CacheReadPrice: 0.025,
+			OutputPrice:    1.50,
+			Note:           "Gemini 极速轻量档（3.5 Flash Lite）",
+		},
+		{
 			ModelPattern:   "claude-opus-5-5",
 			Pool:           PoolClaudeGPT,
 			InputPrice:     4.00,

@@ -360,6 +360,31 @@ CREATE TABLE IF NOT EXISTS carpool_quota_snapshots (
 	if _, err := s.db.Exec(`CREATE UNIQUE INDEX IF NOT EXISTS idx_members_carpool_email ON members(carpool_id, email) WHERE email != ''`); err != nil {
 		return fmt.Errorf("创建 members 邮箱唯一索引失败: %w", err)
 	}
+	// 无损补齐新增默认模型费率（仅对已有车队按 INSERT OR IGNORE 补录，绝不覆盖站长已自定义单价）。
+	if err := ensureDefaultModelPrice(s.db, "gemini-3.5-flash-lite"); err != nil {
+		return fmt.Errorf("补齐默认模型费率失败: %w", err)
+	}
+	return nil
+}
+
+func ensureDefaultModelPrice(db *sql.DB, modelPattern string) error {
+	target := strings.ToLower(strings.TrimSpace(modelPattern))
+	if target == "" {
+		return nil
+	}
+	for _, p := range pricing.DefaultPrices() {
+		if strings.ToLower(strings.TrimSpace(p.ModelPattern)) != target {
+			continue
+		}
+		now := time.Now().UTC().Format(time.RFC3339)
+		_, err := db.Exec(`
+			INSERT OR IGNORE INTO model_pricing(
+				carpool_id, model_pattern, pool, input_price, cache_read_price, output_price, note, updated_at
+			)
+			SELECT id, ?, ?, ?, ?, ?, ?, ? FROM carpools
+		`, target, p.Pool, p.InputPrice, p.CacheReadPrice, p.OutputPrice, p.Note, now)
+		return err
+	}
 	return nil
 }
 

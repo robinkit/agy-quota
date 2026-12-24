@@ -12,7 +12,7 @@ import {
   renderHeartbeatBadge,
   renderMemberCardHTML,
   showToast,
-} from '/static/js/utils.js?v=0.5.7';
+} from '/static/js/utils.js?v=0.6.0';
 
 const OWNER_PAGES = ['dashboard', 'members', 'pricing', 'carpool'];
 

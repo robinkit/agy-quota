@@ -21,6 +21,8 @@ func TestCatalogResolveAndCost(t *testing.T) {
 		{"gemini-4-hydrogen-tiered-high", PoolGemini, 1.50, 0.075, 7.50, false},
 		{"gemini-helium-low", PoolGemini, 1.50, 0.075, 7.50, false},
 		{"gemini-4-helix", PoolGemini, 0.30, 0.03, 1.50, false},
+		{"gemini-3.5-flash-lite", PoolGemini, 0.25, 0.025, 1.50, false},
+		{"gemini-3.5-flash-lite-preview", PoolGemini, 0.25, 0.025, 1.50, false},
 		{"claude-opus-5-5-medium", PoolClaudeGPT, 4.00, 0.20, 20.00, false},
 		{"claude-sonnet-5-5-medium", PoolClaudeGPT, 2.00, 0.10, 10.00, false},
 		{"gpt-6-preview", PoolClaudeGPT, 2.00, 0.10, 10.00, true},

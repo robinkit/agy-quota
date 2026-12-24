@@ -14,6 +14,14 @@ export const DEFAULT_PRICES = [
   { modelPattern: 'gemini-4-helium', pool: POOL_GEMINI, inputPrice: 1.5, cacheReadPrice: 0.075, outputPrice: 7.5 },
   { modelPattern: 'gemini-helium', pool: POOL_GEMINI, inputPrice: 1.5, cacheReadPrice: 0.075, outputPrice: 7.5 },
   { modelPattern: 'gemini-4-helix', pool: POOL_GEMINI, inputPrice: 0.3, cacheReadPrice: 0.03, outputPrice: 1.5 },
+  {
+    modelPattern: 'gemini-3.5-flash-lite',
+    pool: POOL_GEMINI,
+    inputPrice: 0.25,
+    cacheReadPrice: 0.025,
+    outputPrice: 1.5,
+    note: 'Gemini 极速轻量档（3.5 Flash Lite）',
+  },
   { modelPattern: 'claude-opus-5-5', pool: POOL_CLAUDE_GPT, inputPrice: 4.0, cacheReadPrice: 0.2, outputPrice: 20.0 },
   { modelPattern: 'claude-sonnet-5-5', pool: POOL_CLAUDE_GPT, inputPrice: 2.0, cacheReadPrice: 0.1, outputPrice: 10.0 },
 ];
