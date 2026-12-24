@@ -12,7 +12,12 @@ import {
   normalizeServerUrl,
   saveConfig,
 } from '../src/config.mjs';
-import { isAllowedHostHeader, originAllowed } from '../src/http-server.mjs';
+import {
+  buildOpenBrowserCommand,
+  isAllowedHostHeader,
+  originAllowed,
+  validateExternalHttpUrl,
+} from '../src/http-server.mjs';
 import { hashSessionId } from '../src/scanner.mjs';
 
 /**
@@ -573,14 +578,18 @@ test('http-server 托管 dashboard.html、安全响应头、随机令牌鉴权�
       assert.equal(bootHttpRes.status, 200);
       assert.match(bootHttpRes.headers.get('content-type') || '', /javascript/);
 
-      // 4. API 令牌鉴权：无 token / 错 token 返回 403，正确 token 返回 200
+      // 4. API 令牌鉴权：无 token / 错 token 返回 403 且带结构化 code: 'invalid_token'，正确 token 返回 200
       const noTokenStatus = await fetch(`${inst.url}/api/status`);
       assert.equal(noTokenStatus.status, 403);
+      const noTokenBody = await noTokenStatus.json();
+      assert.equal(noTokenBody.code, 'invalid_token');
 
       const badTokenStatus = await fetch(`${inst.url}/api/status`, {
         headers: { 'x-agy-quota-token': 'wrong-token' },
       });
       assert.equal(badTokenStatus.status, 403);
+      const badTokenBody = await badTokenStatus.json();
+      assert.equal(badTokenBody.code, 'invalid_token');
 
       const badTokenConfig = await fetch(`${inst.url}/api/config`, {
         method: 'POST',
@@ -588,6 +597,8 @@ test('http-server 托管 dashboard.html、安全响应头、随机令牌鉴权�
         body: '{}',
       });
       assert.equal(badTokenConfig.status, 403);
+      const badTokenConfigBody = await badTokenConfig.json();
+      assert.equal(badTokenConfigBody.code, 'invalid_token');
 
       const okStatus = await fetch(`${inst.url}/api/status`, {
         headers: { 'x-agy-quota-token': token },
@@ -919,4 +930,331 @@ test('page/boot.js 与 page/app.js 经典脚本执行、桥接跳转决策与主
   const badTokens = Buffer.from(JSON.stringify({ bg: 'red; background: url(https://evil.com)' })).toString('base64url');
   const parsedBad = appHelpers.parseHostThemeParams(`?theme=light&tokens=${badTokens}`);
   assert.equal(Object.keys(parsedBad.tokens).length, 0);
+
+  // 本地令牌 403 失效自动静默刷新判定与 10 秒防死循环保护
+  assert.equal(appHelpers.isInvalidTokenError({ status: 403, code: 'invalid_token', message: 'denied' }), true);
+  assert.equal(appHelpers.isInvalidTokenError({ status: 403, message: '无效或缺失本地访问令牌' }), true);
+  assert.equal(appHelpers.isInvalidTokenError({ status: 403, message: '禁止跨站访问' }), false);
+  assert.equal(appHelpers.isInvalidTokenError({ status: 500, code: 'invalid_token', message: '令牌异常' }), false);
+
+  const reload1 = appHelpers.buildTokenReloadUrl('http://127.0.0.1:3498/?theme=dark&lang=zh-CN', 1700000000000, 10000);
+  assert.ok(reload1, '首次令牌失效必须构造带 _r 时间戳的刷新地址');
+  const reload1Url = new URL(reload1);
+  assert.equal(reload1Url.searchParams.get('theme'), 'dark');
+  assert.equal(reload1Url.searchParams.get('lang'), 'zh-CN');
+  assert.equal(reload1Url.searchParams.get('_r'), '1700000000000');
+
+  // 10 秒冷却窗口内返回 null，阻止死循环刷新
+  const reloadBlocked = appHelpers.buildTokenReloadUrl(reload1, 1700000005000, 10000);
+  assert.equal(reloadBlocked, null);
+
+  // 超过 10 秒后允许再次刷新
+  const reloadAfterCooldown = appHelpers.buildTokenReloadUrl(reload1, 1700000010000, 10000);
+  assert.ok(reloadAfterCooldown);
+  assert.equal(new URL(reloadAfterCooldown).searchParams.get('_r'), '1700000010000');
+
+  // 非 HTTP(S) URL 不触发刷新
+  assert.equal(appHelpers.buildTokenReloadUrl('about:blank', 1700000000000, 10000), null);
+
+  // maybeAutoReloadOnInvalidToken 端到端行为（首次 replace、冷却内停止并标记 exhausted）
+  const replacedUrls = [];
+  const err403 = Object.assign(new Error('无效或缺失本地访问令牌'), { status: 403, code: 'invalid_token' });
+  const didReload = appHelpers.maybeAutoReloadOnInvalidToken(
+    err403,
+    {
+      href: 'http://127.0.0.1:3498/?theme=dark',
+      replace(u) {
+        replacedUrls.push(u);
+      },
+    },
+    1700000020000,
+  );
+  assert.equal(didReload, true);
+  assert.equal(err403.tokenReloadTriggered, true);
+  assert.equal(replacedUrls.length, 1);
+  assert.equal(new URL(replacedUrls[0]).searchParams.get('_r'), '1700000020000');
+
+  // 在全新沙盒中模拟 10 秒冷却期内再次遇到 403 -> 不再触发 replace，标记 exhausted
+  const appSandbox2 = { ...appSandbox, globalThis: null };
+  appSandbox2.globalThis = appSandbox2;
+  vm.runInNewContext(fs.readFileSync(path.join(pageDir, 'app.js'), 'utf8'), appSandbox2, {
+    filename: 'app.js',
+  });
+  const appHelpers2 = appSandbox2.__agyQuotaMagpiePage;
+  const replacedUrls2 = [];
+  const err403Second = Object.assign(new Error('无效或缺失本地访问令牌'), { status: 403, code: 'invalid_token' });
+  const didReload2 = appHelpers2.maybeAutoReloadOnInvalidToken(
+    err403Second,
+    {
+      href: replacedUrls[0],
+      replace(u) {
+        replacedUrls2.push(u);
+      },
+    },
+    1700000023000,
+  );
+  assert.equal(didReload2, false);
+  assert.equal(err403Second.tokenReloadExhausted, true);
+  assert.equal(replacedUrls2.length, 0);
+});
+
+test('POST /api/open-dashboard 校验令牌、仅打开已配置合法 HTTP(S) 地址并拒绝非法协议', async () => {
+  // 1. 纯函数校验与各平台命令构造（严禁 shell / cmd /c）
+  assert.deepEqual(validateExternalHttpUrl('https://quota.example.com'), {
+    ok: true,
+    url: 'https://quota.example.com/',
+  });
+  assert.deepEqual(validateExternalHttpUrl('http://127.0.0.1:8096/team'), {
+    ok: true,
+    url: 'http://127.0.0.1:8096/team',
+  });
+  assert.equal(validateExternalHttpUrl('').ok, false);
+  assert.equal(validateExternalHttpUrl('javascript:alert(1)').ok, false);
+  assert.equal(validateExternalHttpUrl('file:///etc/passwd').ok, false);
+  assert.equal(validateExternalHttpUrl('https://quota.example.com\ncalc.exe').ok, false);
+  assert.equal(validateExternalHttpUrl('https://quota.example.com --evil').ok, false);
+
+  assert.deepEqual(buildOpenBrowserCommand('https://quota.example.com', 'win32'), {
+    command: 'rundll32.exe',
+    args: ['url.dll,FileProtocolHandler', 'https://quota.example.com/'],
+  });
+  assert.deepEqual(buildOpenBrowserCommand('https://quota.example.com', 'darwin'), {
+    command: 'open',
+    args: ['https://quota.example.com/'],
+  });
+  assert.deepEqual(buildOpenBrowserCommand('https://quota.example.com', 'linux'), {
+    command: 'xdg-open',
+    args: ['https://quota.example.com/'],
+  });
+
+  // 2. HTTP 端到端接口测试（注入模拟 opener，不弹窗）
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-open-dash-test-'));
+  const openedUrls = [];
+  try {
+    const inst = await plugin.server(
+      { directory: tmpDir },
+      {
+        port: 0,
+        disableBackground: true,
+        defaultRoots: [],
+        openExternalUrl: async (url) => {
+          openedUrls.push(url);
+        },
+      },
+    );
+    try {
+      const { token } = await fetchDashboardToken(inst.url);
+
+      // 2.1 无令牌 / 错令牌拒 403 且带 code: 'invalid_token'
+      const noTok = await fetch(`${inst.url}/api/open-dashboard`, { method: 'POST', body: '{}' });
+      assert.equal(noTok.status, 403);
+      assert.equal((await noTok.json()).code, 'invalid_token');
+
+      const badTok = await fetch(`${inst.url}/api/open-dashboard`, {
+        method: 'POST',
+        headers: { 'x-agy-quota-token': 'bad-token' },
+        body: '{}',
+      });
+      assert.equal(badTok.status, 403);
+      assert.equal((await badTok.json()).code, 'invalid_token');
+      assert.equal(openedUrls.length, 0);
+
+      // 2.2 未配置 serverUrl 返回 400 友好提示
+      const uncfg = await fetch(`${inst.url}/api/open-dashboard`, {
+        method: 'POST',
+        headers: { 'x-agy-quota-token': token, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ url: 'https://evil.example.com' }),
+      });
+      assert.equal(uncfg.status, 400);
+      const uncfgBody = await uncfg.json();
+      assert.match(uncfgBody.error || '', /尚未配置/);
+      assert.equal(openedUrls.length, 0);
+
+      // 2.3 配置合法 https:// 地址后调用成功，且严格忽略请求体中任何外部 URL
+      inst.collector.config.serverUrl = 'https://quota.example.com';
+      const okResp = await fetch(`${inst.url}/api/open-dashboard`, {
+        method: 'POST',
+        headers: {
+          Origin: 'null',
+          'x-agy-quota-token': token,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ url: 'https://attacker.example.com', serverUrl: 'javascript:alert(1)' }),
+      });
+      assert.equal(okResp.status, 200);
+      assert.equal(okResp.headers.get('access-control-allow-origin'), 'null');
+      const okBody = await okResp.json();
+      assert.equal(okBody.ok, true);
+      assert.equal(okBody.url, 'https://quota.example.com/');
+      assert.deepEqual(openedUrls, ['https://quota.example.com/']);
+
+      // 2.4 非法协议或含换行控制字符的 serverUrl 被拒 400 且绝不触发 opener
+      for (const badUrl of [
+        'javascript:alert(1)',
+        'file:///C:/Windows/System32/calc.exe',
+        'ftp://quota.example.com',
+        'https://quota.example.com\r\ncalc.exe',
+        'https://quota.example.com foo',
+      ]) {
+        inst.collector.config.serverUrl = badUrl;
+        const badResp = await fetch(`${inst.url}/api/open-dashboard`, {
+          method: 'POST',
+          headers: { 'x-agy-quota-token': token },
+          body: '{}',
+        });
+        assert.equal(badResp.status, 400, `期望非法地址被拒: ${JSON.stringify(badUrl)}`);
+      }
+      assert.deepEqual(openedUrls, ['https://quota.example.com/']);
+    } finally {
+      await inst.stop();
+    }
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('POST /api/sync-official 与 syncOfficialQuota 开关保存（防串号、单次查询上报与令牌鉴权）', async () => {
+  const remote = await startMockRemoteServer();
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-sync-official-test-'));
+  const sampleUsage = JSON.stringify({
+    status: 'SUCCESS',
+    command: {
+      name: 'usage',
+      data: {
+        groups: [
+          {
+            name: 'Gemini Models',
+            buckets: [
+              { id: 'gemini-weekly', remaining_fraction: 0.69, reset_time: '2026-12-30T10:00:00Z' },
+              { id: 'gemini-5h', remaining_fraction: 0.85, reset_time: '2026-12-24T15:00:00Z' },
+            ],
+          },
+          {
+            name: 'Claude and GPT models',
+            buckets: [
+              { id: '3p-weekly', remaining_fraction: 0.48 },
+            ],
+          },
+        ],
+      },
+    },
+  });
+
+  try {
+    const cliRoot = path.join(tmpDir, 'antigravity-cli');
+    const cliBrain = path.join(cliRoot, 'brain');
+    const cliLogDir = path.join(cliRoot, 'log');
+    fs.mkdirSync(cliBrain, { recursive: true });
+    fs.mkdirSync(cliLogDir, { recursive: true });
+    const cliLogPath = path.join(cliLogDir, 'cli-20261224_080000.log');
+    fs.writeFileSync(
+      cliLogPath,
+      'I1224 08:00:00.000000 100 auth.go:1] applyAuthResult: email=alice@gmail.com\n',
+      'utf8',
+    );
+
+    let runnerCalls = 0;
+    const inst = await plugin.server(
+      { directory: path.join(tmpDir, 'data') },
+      {
+        port: 0,
+        disableBackground: true,
+        defaultRoots: [{ kind: 'agy_cli', label: 'AGY CLI', path: cliBrain }],
+        appStoragePath: path.join(tmpDir, 'missing-app-storage.json'),
+        useUTCLogs: true,
+        officialQuotaRunner: async () => {
+          runnerCalls += 1;
+          return sampleUsage;
+        },
+      },
+    );
+
+    try {
+      const { token, html } = await fetchDashboardToken(inst.url);
+      assert.ok(html.includes('id="input-sync-official-quota"'), 'dashboard.html 应包含官方余量开关');
+      assert.ok(html.includes('id="btn-sync-official-config"'), 'dashboard.html 应包含配置区手动查询按钮');
+      assert.ok(html.includes('id="btn-sync-official-board"'), 'dashboard.html 应包含看板区手动查询按钮');
+
+      // 1. 无 token 拒 403
+      const noTok = await fetch(`${inst.url}/api/sync-official`, { method: 'POST', body: '{}' });
+      assert.equal(noTok.status, 403);
+      assert.equal((await noTok.json()).code, 'invalid_token');
+
+      // 2. 未配置拒 400
+      const uncfg = await fetch(`${inst.url}/api/sync-official`, {
+        method: 'POST',
+        headers: { 'x-agy-quota-token': token },
+        body: '{}',
+      });
+      assert.equal(uncfg.status, 400);
+      assert.equal(runnerCalls, 0);
+
+      // 3. 保存配置并默认关闭 syncOfficialQuota，确认 GET /api/status 回传 false 且不自动调 CLI
+      const saveOff = await fetch(`${inst.url}/api/config`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'x-agy-quota-token': token },
+        body: JSON.stringify({
+          serverUrl: remote.url,
+          carpoolCode: 'AGY-TEST-2026',
+          email: 'alice@gmail.com',
+          syncOfficialQuota: false,
+        }),
+      }).then((r) => r.json());
+      assert.equal(saveOff.ok, true);
+      assert.equal(saveOff.status.config.syncOfficialQuota, false);
+      assert.equal(runnerCalls, 0);
+
+      // 4. 手动点击 POST /api/sync-official -> 即使开关关闭也允许用户显式单次查询上报并返回中文摘要
+      const manualRes = await fetch(`${inst.url}/api/sync-official`, {
+        method: 'POST',
+        headers: { Origin: 'null', 'x-agy-quota-token': token },
+        body: '{}',
+      });
+      assert.equal(manualRes.status, 200);
+      const manualBody = await manualRes.json();
+      assert.equal(manualBody.ok, true);
+      assert.equal(runnerCalls, 1);
+      assert.match(manualBody.message, /Gemini 剩 69%/);
+      assert.match(manualBody.message, /Claude\/GPT 剩 48%/);
+      assert.equal(manualBody.officialQuotas.length, 3);
+      const latestIngest = remote.ingests[remote.ingests.length - 1].body;
+      assert.equal(Array.isArray(latestIngest.official_quotas), true);
+      assert.equal(latestIngest.official_quotas.length, 3);
+
+      // 5. 保存开启 syncOfficialQuota: true，持久化生效
+      const saveOn = await fetch(`${inst.url}/api/config`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'x-agy-quota-token': token },
+        body: JSON.stringify({
+          serverUrl: remote.url,
+          carpoolCode: '',
+          email: 'alice@gmail.com',
+          syncOfficialQuota: true,
+        }),
+      }).then((r) => r.json());
+      assert.equal(saveOn.ok, true);
+      assert.equal(saveOn.status.config.syncOfficialQuota, true);
+
+      // 6. 本机 CLI 切换为他人邮箱 -> 防串号拒绝 400 且绝不拉起 runner
+      const prevCalls = runnerCalls;
+      fs.writeFileSync(
+        cliLogPath,
+        'I1224 09:00:00.000000 100 auth.go:1] applyAuthResult: email=other@gmail.com\n',
+        'utf8',
+      );
+      const mismatchRes = await fetch(`${inst.url}/api/sync-official`, {
+        method: 'POST',
+        headers: { 'x-agy-quota-token': token },
+        body: '{}',
+      });
+      assert.equal(mismatchRes.status, 400);
+      assert.match((await mismatchRes.json()).error || '', /防串号/);
+      assert.equal(runnerCalls, prevCalls);
+    } finally {
+      await inst.stop();
+    }
+  } finally {
+    await remote.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
 });

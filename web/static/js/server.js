@@ -11,7 +11,7 @@ import {
   renderMemberCardHTML,
   roleLabel,
   showToast,
-} from '/static/js/utils.js?v=0.5.5';
+} from '/static/js/utils.js?v=0.5.6';
 
 const state = {
   role: '',

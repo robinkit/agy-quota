@@ -3,8 +3,11 @@
 
   const STATUS_TIMEOUT_MS = 8000;
   const ACTION_TIMEOUT_MS = 15000;
+  const OFFICIAL_SYNC_TIMEOUT_MS = 70000;
   const TOKEN_HEADER_NAME = 'x-agy-quota-token';
   const TOKEN_META_NAME = 'agy-quota-token';
+  const TOKEN_RELOAD_PARAM = '_r';
+  const TOKEN_RELOAD_COOLDOWN_MS = 10000;
   const TAB_DASHBOARD = 'dashboard';
   const TAB_CONFIG = 'config';
 
@@ -37,6 +40,7 @@
     hasInitializedTab: false,
     userSwitchedTab: false,
     configured: false,
+    serverUrl: '',
     window: '7d',
     pool: 'all',
     paused: false,
@@ -44,6 +48,9 @@
     hasCarpoolCode: false,
     refreshTimer: null,
     savingConfig: false,
+    syncingOfficial: false,
+    openingDashboard: false,
+    reloadingForToken: false,
     lastStatusOk: false,
   };
 
@@ -178,6 +185,75 @@
     return `./${clean}`;
   }
 
+  /**
+   * 判断错误是否为本地随机访问令牌失效/缺失（例如 Magpie 插件宿主重启后旧页面持有过期令牌）。
+   */
+  function isInvalidTokenError(err) {
+    if (!err || err.status !== 403) return false;
+    if (err.code === 'invalid_token') return true;
+    return /令牌/.test(String(err.message || ''));
+  }
+
+  /**
+   * 为本地令牌失效自动刷新构造带防死循环时间戳参数 `_r` 的新 URL：
+   * - 不依赖浏览器持久化存储，完全兼容严格沙盒 iframe（不透明 null origin）
+   * - 若当前 URL 已携带 `_r` 且距今小于 cooldownMs（默认 10 秒），返回 null 停止自动刷新
+   */
+  function buildTokenReloadUrl(currentHref, nowMs = Date.now(), cooldownMs = TOKEN_RELOAD_COOLDOWN_MS) {
+    if (typeof currentHref !== 'string' || !currentHref) return null;
+    let parsed;
+    try {
+      parsed = new URL(currentHref);
+    } catch {
+      return null;
+    }
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null;
+
+    const prevRaw = parsed.searchParams.get(TOKEN_RELOAD_PARAM);
+    if (prevRaw !== null && /^\d+$/.test(prevRaw)) {
+      const prevTs = Number(prevRaw);
+      if (Number.isFinite(prevTs) && prevTs > 0 && nowMs >= prevTs && nowMs - prevTs < cooldownMs) {
+        return null;
+      }
+    }
+
+    parsed.searchParams.set(TOKEN_RELOAD_PARAM, String(Math.floor(nowMs)));
+    return parsed.toString();
+  }
+
+  /**
+   * 检测到本地令牌 403 失效时尝试静默重载页面获取新令牌（10 秒内最多自动刷新一次）。
+   * 返回 true 表示已触发页面刷新；返回 false 表示在冷却窗口内或非令牌错误，需向用户展示提示。
+   */
+  function maybeAutoReloadOnInvalidToken(err, locationObj = typeof window !== 'undefined' ? window.location : null, nowMs = Date.now()) {
+    if (!isInvalidTokenError(err)) return false;
+    if (state.reloadingForToken) {
+      err.tokenReloadTriggered = true;
+      return true;
+    }
+    const href = locationObj?.href;
+    const nextUrl = buildTokenReloadUrl(href, nowMs, TOKEN_RELOAD_COOLDOWN_MS);
+    if (!nextUrl || typeof locationObj?.replace !== 'function') {
+      err.tokenReloadExhausted = true;
+      return false;
+    }
+    state.reloadingForToken = true;
+    err.tokenReloadTriggered = true;
+    if (state.refreshTimer) {
+      clearInterval(state.refreshTimer);
+      state.refreshTimer = null;
+    }
+    try {
+      locationObj.replace(nextUrl);
+      return true;
+    } catch {
+      state.reloadingForToken = false;
+      err.tokenReloadTriggered = false;
+      err.tokenReloadExhausted = true;
+      return false;
+    }
+  }
+
   async function fetchJsonWithTimeout(url, options = {}, timeoutMs = STATUS_TIMEOUT_MS, fetchFn = globalThis.fetch) {
     const controller = typeof AbortController === 'function' ? new AbortController() : null;
     const timer = controller ? setTimeout(() => controller.abort(), timeoutMs) : null;
@@ -205,6 +281,9 @@
       if (!resp.ok) {
         const err = new Error(data?.error || `请求失败 (${resp.status})`);
         err.status = resp.status;
+        if (typeof data?.code === 'string' && data.code) {
+          err.code = data.code;
+        }
         throw err;
       }
       return data;
@@ -225,7 +304,12 @@
 
   async function apiFetch(pathname, options = {}, timeoutMs = STATUS_TIMEOUT_MS) {
     const url = buildSameOriginApiUrl(pathname);
-    return fetchJsonWithTimeout(url, options, timeoutMs);
+    try {
+      return await fetchJsonWithTimeout(url, options, timeoutMs);
+    } catch (err) {
+      maybeAutoReloadOnInvalidToken(err);
+      throw err;
+    }
   }
 
   function byId(id) {
@@ -454,13 +538,19 @@
       pauseLabel.textContent = '暂停上报';
     }
 
-    // 打开完整网页看板链接
-    const fullLink = byId('link-full-dashboard');
-    if (cfg.serverUrl) {
-      fullLink.href = cfg.serverUrl;
-      fullLink.classList.remove('hidden');
-    } else {
-      fullLink.classList.add('hidden');
+    // 打开完整网页看板按钮（经本地后端 POST /api/open-dashboard 调起系统默认浏览器，绕开沙盒弹窗拦截）
+    state.serverUrl = String(cfg.serverUrl || '').trim();
+    const fullBtn = byId('link-full-dashboard');
+    if (fullBtn) {
+      if (state.serverUrl) {
+        fullBtn.dataset.url = state.serverUrl;
+        fullBtn.title = `在默认浏览器打开 ${state.serverUrl}`;
+        fullBtn.classList.remove('hidden');
+      } else {
+        delete fullBtn.dataset.url;
+        fullBtn.removeAttribute('title');
+        fullBtn.classList.add('hidden');
+      }
     }
 
     // 告警横幅
@@ -497,6 +587,10 @@
       codeInput.placeholder = cfg.hasCarpoolCode
         ? `已保存 (${cfg.carpoolCodeMasked})，留空沿用`
         : 'AGY-XXXX-XXXX-XXXX';
+      const officialCheckbox = byId('input-sync-official-quota');
+      if (officialCheckbox) {
+        officialCheckbox.checked = Boolean(cfg.syncOfficialQuota);
+      }
       state.formHydrated = true;
     }
 
@@ -795,6 +889,9 @@
         break;
       } catch (err) {
         lastStatusErr = err;
+        if (err?.tokenReloadTriggered || isInvalidTokenError(err)) {
+          break;
+        }
         if (attempt < retryDelays.length) {
           const detectedEl = byId('detected-email');
           if (detectedEl && !state.lastStatusOk) {
@@ -810,7 +907,10 @@
     if (statusRes) {
       renderStatus(statusRes);
     } else {
-      const msg = lastStatusErr?.message || '未知错误';
+      if (lastStatusErr?.tokenReloadTriggered) return;
+      const msg = lastStatusErr?.tokenReloadExhausted
+        ? '本地访问令牌已失效且自动刷新未恢复，请关闭并重新打开插件窗口重试'
+        : lastStatusErr?.message || '未知错误';
       renderConnectionFailure(msg);
       showToast(`读取插件状态失败：${msg}`, true);
       return;
@@ -826,8 +926,10 @@
       if (seq !== refreshSeq) return;
       renderDashboard(dashRes);
     } catch (err) {
-      if (seq !== refreshSeq) return;
-      const errMsg = err?.message || '未知错误';
+      if (seq !== refreshSeq || err?.tokenReloadTriggered) return;
+      const errMsg = err?.tokenReloadExhausted
+        ? '本地访问令牌已失效且自动刷新未恢复，请关闭并重新打开插件窗口重试'
+        : err?.message || '未知错误';
       byId('dashboard-meta').textContent = `拉取看板失败：${errMsg}`;
       const loadingEl = byId('dashboard-loading');
       const contentEl = byId('dashboard-content');
@@ -851,6 +953,7 @@
     const serverUrl = byId('input-server-url').value.trim();
     const carpoolCode = codeEl.value.trim();
     const email = byId('input-email').value.trim();
+    const syncOfficialQuota = Boolean(byId('input-sync-official-quota')?.checked);
 
     if (!serverUrl) {
       errEl.textContent = '请填写拼车服务端域名';
@@ -876,7 +979,7 @@
         '/api/config',
         {
           method: 'POST',
-          body: JSON.stringify({ serverUrl, carpoolCode, email }),
+          body: JSON.stringify({ serverUrl, carpoolCode, email, syncOfficialQuota }),
         },
         ACTION_TIMEOUT_MS,
       );
@@ -888,12 +991,52 @@
       setActiveTab(TAB_DASHBOARD, { byUser: false });
       await refreshAll();
     } catch (err) {
-      errEl.textContent = err?.message || '保存配置失败';
+      if (err?.tokenReloadTriggered) return;
+      errEl.textContent = err?.tokenReloadExhausted
+        ? '本地访问令牌已失效，请重新打开插件窗口后再保存'
+        : err?.message || '保存配置失败';
       errEl.classList.remove('hidden');
     } finally {
       state.savingConfig = false;
       btn.disabled = false;
       btn.textContent = '保存并上车';
+    }
+  }
+
+  async function handleSyncOfficialQuota() {
+    if (state.syncingOfficial) return;
+    const cfgBtn = byId('btn-sync-official-config');
+    const boardBtn = byId('btn-sync-official-board');
+    const cfgOrig = cfgBtn?.textContent || '立即查询官方余量';
+    const boardOrig = boardBtn?.textContent || '查官方余量';
+
+    state.syncingOfficial = true;
+    if (cfgBtn) {
+      cfgBtn.disabled = true;
+      cfgBtn.textContent = '查询中...';
+    }
+    if (boardBtn) {
+      boardBtn.disabled = true;
+      boardBtn.textContent = '查询中...';
+    }
+    try {
+      const res = await apiFetch('/api/sync-official', { method: 'POST', body: '{}' }, OFFICIAL_SYNC_TIMEOUT_MS);
+      if (res.status) renderStatus(res.status);
+      showToast(res.message || '已同步官方余量');
+      await refreshAll();
+    } catch (err) {
+      if (err?.tokenReloadTriggered) return;
+      showToast(err?.message || '查询官方余量失败', true);
+    } finally {
+      state.syncingOfficial = false;
+      if (cfgBtn) {
+        cfgBtn.disabled = false;
+        cfgBtn.textContent = cfgOrig;
+      }
+      if (boardBtn) {
+        boardBtn.disabled = false;
+        boardBtn.textContent = boardOrig;
+      }
     }
   }
 
@@ -967,15 +1110,53 @@
         }
         await refreshAll();
       } catch (err) {
-        showToast(err?.message || '同步失败', true);
+        if (err?.tokenReloadTriggered) return;
+        const msg = err?.tokenReloadExhausted
+          ? '本地访问令牌已失效，请关闭并重新打开插件窗口重试'
+          : err?.message || '同步失败';
+        showToast(msg, true);
         if (!state.lastStatusOk) {
-          renderConnectionFailure(err?.message || '同步失败');
+          renderConnectionFailure(msg);
         }
       } finally {
         btn.disabled = false;
         btn.textContent = '立即同步';
       }
     });
+
+    const fullDashboardBtn = byId('link-full-dashboard');
+    if (fullDashboardBtn) {
+      fullDashboardBtn.addEventListener('click', async () => {
+        if (state.openingDashboard) return;
+        state.openingDashboard = true;
+        fullDashboardBtn.disabled = true;
+        try {
+          await apiFetch('/api/open-dashboard', { method: 'POST', body: '{}' }, ACTION_TIMEOUT_MS);
+          showToast('已在默认浏览器打开完整看板');
+        } catch (err) {
+          if (err?.tokenReloadTriggered) return;
+          const fallbackUrl = state.serverUrl || fullDashboardBtn.dataset.url || '';
+          let opened = null;
+          if (fallbackUrl && typeof window !== 'undefined' && typeof window.open === 'function') {
+            try {
+              opened = window.open(fallbackUrl, '_blank', 'noopener,noreferrer');
+            } catch {
+              opened = null;
+            }
+          }
+          if (opened) {
+            showToast('已在默认浏览器打开完整看板');
+          } else {
+            const detail = err?.message || '本地服务暂不可用';
+            const hint = fallbackUrl ? `，请手动访问：${fallbackUrl}` : '';
+            showToast(`无法自动打开完整看板（${detail}）${hint}`, true);
+          }
+        } finally {
+          state.openingDashboard = false;
+          fullDashboardBtn.disabled = false;
+        }
+      });
+    }
 
     byId('btn-pause').addEventListener('click', async () => {
       const nextPaused = !state.paused;
@@ -991,9 +1172,19 @@
         showToast(nextPaused ? '已暂停上报（个人号模式）' : '已恢复拼车上报');
         await refreshAll();
       } catch (err) {
+        if (err?.tokenReloadTriggered) return;
         showToast(err?.message || '切换暂停状态失败', true);
       }
     });
+
+    for (const officialBtnId of ['btn-sync-official-config', 'btn-sync-official-board']) {
+      const btn = byId(officialBtnId);
+      if (btn) {
+        btn.addEventListener('click', () => {
+          handleSyncOfficialQuota().catch(() => {});
+        });
+      }
+    }
 
     byId('btn-rescan').addEventListener('click', async () => {
       const btn = byId('btn-rescan');
@@ -1006,6 +1197,7 @@
         showToast(`重扫完成：已计入 ${inc} 笔，跳过他号 ${flt} 笔`);
         await refreshAll();
       } catch (err) {
+        if (err?.tokenReloadTriggered) return;
         showToast(err?.message || '重扫失败', true);
       } finally {
         btn.disabled = false;
@@ -1020,6 +1212,7 @@
         showToast('已退出当前车队，可重新填写拼车码上车');
         await refreshAll();
       } catch (err) {
+        if (err?.tokenReloadTriggered) return;
         showToast(err?.message || '退出车队失败', true);
       }
     });
@@ -1055,6 +1248,8 @@
   const exportedHelpers = {
     TOKEN_HEADER_NAME,
     TOKEN_META_NAME,
+    TOKEN_RELOAD_PARAM,
+    TOKEN_RELOAD_COOLDOWN_MS,
     TAB_DASHBOARD,
     TAB_CONFIG,
     resolveInitialTab,
@@ -1063,6 +1258,9 @@
     applyHostTheme,
     readAuthToken,
     buildSameOriginApiUrl,
+    isInvalidTokenError,
+    buildTokenReloadUrl,
+    maybeAutoReloadOnInvalidToken,
   };
 
   if (typeof globalThis !== 'undefined') {

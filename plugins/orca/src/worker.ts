@@ -7,10 +7,12 @@ import { ApiError, defaultHttpTransport, QuotaApiClient, type HttpTransport } fr
 import {
   collectOfficialQuotas,
   defaultOfficialQuotaRunner,
+  resolveAgyBinaryPath,
   type OfficialQuotaRunner
 } from './official-quota'
 import {
   DEFAULT_SETTINGS,
+  formatOfficialQuotaSummary,
   isValidEmail,
   maskEmail,
   maskToken,
@@ -33,6 +35,7 @@ import {
   type OfficialQuotaWire,
   type PluginSettings,
   type SaveSettingsInput,
+  type SyncOfficialQuotaResult,
   type WorkerStatusSnapshot
 } from './protocol'
 import {
@@ -851,11 +854,16 @@ export function createWorkerActivation(deps: WorkerDependencies = {}) {
 
       const prevInterval = settings.syncIntervalSec
       const prevStatusBar = settings.statusBarEnabled
+      const prevOfficial = settings.syncOfficialQuota
       const prevCore = `${settings.serverUrl}|${settings.carpoolCode}|${settings.email}`
       const nextCore = `${next.serverUrl}|${next.carpoolCode}|${next.email}`
       const prevPaused = settings.paused
 
       settings = next
+
+      if (!prevOfficial && next.syncOfficialQuota) {
+        lastOfficialQuotaAttemptMs = 0
+      }
 
       // 同步回 Orca 原生插件设置，保持面板配置与 Orca Settings 双向一致
       const entries: Array<[keyof PluginSettings, JsonValue]> = [
@@ -864,7 +872,8 @@ export function createWorkerActivation(deps: WorkerDependencies = {}) {
         ['email', next.email],
         ['syncIntervalSec', next.syncIntervalSec],
         ['paused', next.paused],
-        ['statusBarEnabled', next.statusBarEnabled]
+        ['statusBarEnabled', next.statusBarEnabled],
+        ['syncOfficialQuota', next.syncOfficialQuota]
       ]
       suppressSettingsEventCount += entries.length
       for (const [k, v] of entries) {
@@ -923,10 +932,118 @@ export function createWorkerActivation(deps: WorkerDependencies = {}) {
       })
     )
 
+    /** 手动单次只读执行 `agy usage --json` 并携带 official_quotas 立即上报服务端（仍严格防串号校验）。 */
+    async function runManualOfficialQuotaSync(): Promise<SyncOfficialQuotaResult> {
+      const makeResult = (
+        ok: boolean,
+        message: string,
+        officialQuotas: OfficialQuotaWire[] = []
+      ): SyncOfficialQuotaResult => ({
+        ok,
+        message,
+        officialQuotas,
+        snapshot: buildBroadcastSnapshot(buildSnapshot())
+      })
+
+      try {
+        const ready = await ensureJoined(false)
+        if (!ready || !auth.serverUrl || !auth.deviceToken) {
+          return makeResult(false, '请先完成服务端地址、拼车码与邮箱配置并成功上车')
+        }
+
+        accountResolver.refresh(sourceRoots)
+        const boundAccounts = getEffectiveBoundAccounts()
+        if (boundAccounts.length === 0) {
+          return makeResult(false, '未绑定个人 Google 邮箱，无法校验本机 agy CLI 账号归属')
+        }
+
+        const preCli = accountResolver.cliAccountEmail()
+        if (preCli && !matchesBoundAccounts(preCli, boundAccounts, true)) {
+          return makeResult(
+            false,
+            `当前本机 agy CLI 登录账号与绑定邮箱（${boundAccounts[0]}）不一致，为防串号已取消同步`
+          )
+        }
+
+        const now = nowMs()
+        const usingDefaultRunner = officialQuotaRunner === defaultOfficialQuotaRunner
+        if (usingDefaultRunner && !resolveAgyBinaryPath()) {
+          return makeResult(false, '未在本机找到 agy CLI，请先安装并登录 agy 后重试')
+        }
+
+        const records = await collectOfficialQuotas(officialQuotaRunner, now)
+        if (records.length === 0) {
+          return makeResult(false, '未能获取到有效的官方余量数据，请确认本机 agy CLI 已登录且网络正常')
+        }
+
+        accountResolver.refresh(sourceRoots)
+        const postCli = accountResolver.cliAccountEmail()
+        if (!postCli || !matchesBoundAccounts(postCli, boundAccounts, true)) {
+          return makeResult(
+            false,
+            `未检测到与绑定邮箱（${boundAccounts[0]}）一致的本机 agy CLI 登录账号，为防串号已取消上报`
+          )
+        }
+
+        const detected = accountResolver.currentAccount()
+        const strict = auth.strictAccountMatch
+        const detectedMatch = matchesBoundAccounts(detected.email, boundAccounts, strict)
+        const matchedMask = detectedMatch && detected.email ? maskEmail(detected.email) : undefined
+        const stats = stateStore.getStats()
+        const payload = {
+          agent_version: `orca-plugin/${PLUGIN_VERSION}`,
+          agent_os: resolveAgentOs(),
+          usage: [],
+          rate_limits: [],
+          official_quotas: records,
+          detected_account_match: detectedMatch,
+          matched_account_mask: matchedMask,
+          filtered_count: stats.filteredCount,
+          paused: settings.paused
+        }
+
+        let resp
+        try {
+          resp = await apiClient.postIngest(auth.serverUrl, auth.deviceToken, payload)
+        } catch (err) {
+          if (err instanceof ApiError && err.status === 401 && settings.carpoolCode) {
+            await ensureJoined(true)
+            resp = await apiClient.postIngest(auth.serverUrl, auth.deviceToken, payload)
+          } else {
+            throw err
+          }
+        }
+
+        if (resp.member_name) auth.memberName = resp.member_name
+        if (resp.carpool_name) auth.carpoolName = resp.carpool_name
+        lastOfficialQuotaAttemptMs = now
+        officialHasNewUsage = false
+        lastSyncAt = formatIsoNow(nowMs)
+        connectionStatus = 'connected'
+        lastError = ''
+
+        await refreshDashboardInternal(dashboardWindow, dashboardPool)
+        await updateStatusBar()
+        broadcastState()
+
+        return makeResult(true, formatOfficialQuotaSummary(records), records)
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : '查询官方余量失败'
+        return makeResult(false, msg)
+      }
+    }
+
     disposables.push(
       orca.panels.handle('quota.syncNow', async () => {
         await runSyncCycle({ fetchDashboard: true })
         return buildBroadcastSnapshot(buildSnapshot()) as unknown as JsonValue
+      })
+    )
+
+    disposables.push(
+      orca.panels.handle('quota.syncOfficialQuota', async () => {
+        const res = await runManualOfficialQuotaSync()
+        return res as unknown as JsonValue
       })
     )
 

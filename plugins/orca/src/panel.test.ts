@@ -14,7 +14,7 @@ import {
   validateCoreConfigForm
 } from './panel-state'
 import { PANEL_CSS } from './panel-styles'
-import { DEFAULT_SETTINGS } from './protocol'
+import { DEFAULT_SETTINGS, formatOfficialQuotaSummary } from './protocol'
 
 test('validateCoreConfigForm 正确校验并规范化 3 参数表单', () => {
   const ok = validateCoreConfigForm({
@@ -78,8 +78,28 @@ test('连接状态、本机账号匹配横幅与相对时间展示正确', () =>
   assert.equal(shouldAutoExpandConfig(DEFAULT_SETTINGS, 'unconfigured'), true)
 })
 
-test('PANEL_CSS 包含 Orca 双主题变量与防横向溢出规则', () => {
+test('PANEL_CSS 包含 Orca 双主题变量、单排筛选与双列成员卡响应式规则', () => {
   assert.ok(PANEL_CSS.includes('var(--orca-background'))
   assert.ok(PANEL_CSS.includes('html.dark'))
   assert.ok(PANEL_CSS.includes('overflow-x: hidden'))
+  assert.ok(PANEL_CSS.includes('justify-content: space-between'))
+  assert.ok(PANEL_CSS.includes('repeat(2, minmax(0, 1fr))'))
+  assert.ok(PANEL_CSS.includes('@media (min-width: 460px)'))
+  assert.ok(PANEL_CSS.includes('.aq-toggle-card'))
+})
+
+test('formatOfficialQuotaSummary 正确格式化官方余量提示', () => {
+  assert.equal(
+    formatOfficialQuotaSummary([
+      { bucket_id: 'gemini-weekly', remaining_fraction: 0.69, observed_at: '2026-12-24T00:00:00Z' },
+      { bucket_id: '3p-weekly', remaining_fraction: 0.48, observed_at: '2026-12-24T00:00:00Z' }
+    ]),
+    '已同步官方余量：Gemini 剩 69% · Claude/GPT 剩 48%'
+  )
+  assert.equal(
+    formatOfficialQuotaSummary([
+      { bucket_id: 'gemini-5h', remaining_fraction: 0.82, observed_at: '2026-12-24T00:00:00Z' }
+    ]),
+    '已同步官方余量：Gemini 剩 82%'
+  )
 })

@@ -1,6 +1,6 @@
 // 面板与后台 Worker 共享的协议类型、配置默认值与规范化工具函数（纯跨环境实现，无 Node 依赖）。
 
-export const PLUGIN_VERSION = '0.5.5'
+export const PLUGIN_VERSION = '0.5.6'
 export const PANEL_ID = 'agy-quota'
 export const STATUS_BAR_ITEM_ID = 'agy-quota-status'
 
@@ -245,6 +245,38 @@ export interface SaveSettingsInput {
   syncIntervalSec?: number
   paused?: boolean
   statusBarEnabled?: boolean
+  syncOfficialQuota?: boolean
+}
+
+export interface SyncOfficialQuotaResult {
+  ok: boolean
+  message: string
+  officialQuotas: OfficialQuotaWire[]
+  snapshot: WorkerStatusSnapshot
+}
+
+/** 将官方配额桶快照格式化为简洁易读的中文提示（如「已同步官方余量：Gemini 剩 69% · Claude/GPT 剩 100%」）。 */
+export function formatOfficialQuotaSummary(records: readonly OfficialQuotaWire[]): string {
+  if (!Array.isArray(records) || records.length === 0) {
+    return '已同步官方余量'
+  }
+  const byId = new Map<string, number>()
+  for (const r of records) {
+    if (!r || typeof r.bucket_id !== 'string') continue
+    const rf = Number(r.remaining_fraction)
+    if (!Number.isFinite(rf)) continue
+    byId.set(r.bucket_id, Math.max(0, Math.min(100, Math.round(rf * 100))))
+  }
+  const parts: string[] = []
+  const geminiPct = byId.has('gemini-weekly') ? byId.get('gemini-weekly') : byId.get('gemini-5h')
+  if (geminiPct !== undefined) {
+    parts.push(`Gemini 剩 ${geminiPct}%`)
+  }
+  const claudePct = byId.has('3p-weekly') ? byId.get('3p-weekly') : byId.get('3p-5h')
+  if (claudePct !== undefined) {
+    parts.push(`Claude/GPT 剩 ${claudePct}%`)
+  }
+  return parts.length > 0 ? `已同步官方余量：${parts.join(' · ')}` : `已同步 ${records.length} 项官方余量`
 }
 
 export interface FetchDashboardInput {

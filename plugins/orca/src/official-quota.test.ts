@@ -311,6 +311,57 @@ test('Orca Worker 默认 0 次调用 agy CLI；仅在显式开启 syncOfficialQu
       await worker.request('quota.syncNow')
       assert.equal(runnerCalls, 1)
       assert.equal(ingestedPayloads[ingestedPayloads.length - 1].official_quotas, undefined)
+
+      // 5. 手动单次查询 RPC quota.syncOfficialQuota 不受 30 分钟节流限制，立即上报并刷新看板
+      const manualRes = (await worker.request('quota.syncOfficialQuota')) as unknown as {
+        ok: boolean
+        message: string
+        officialQuotas: Array<{ bucket_id: string }>
+        snapshot: { settings: { syncOfficialQuota: boolean }; dashboard: { team: unknown } | null }
+      }
+      assert.equal(manualRes.ok, true)
+      assert.equal(runnerCalls, 2)
+      assert.equal(manualRes.officialQuotas.length, 4)
+      assert.match(manualRes.message, /Gemini 剩 88%/)
+      assert.match(manualRes.message, /Claude\/GPT 剩 100%/)
+      assert.ok(manualRes.snapshot.dashboard)
+      assert.equal(
+        Array.isArray(ingestedPayloads[ingestedPayloads.length - 1].official_quotas),
+        true
+      )
+
+      // 6. 通过 quota.saveSettings 关闭再打开 syncOfficialQuota 开关可持久化并写回设置
+      const savedOff = (await worker.request('quota.saveSettings', {
+        serverUrl: 'https://quota.example.com',
+        carpoolCode: 'AGY-2345-6789-ABCD',
+        email: 'alice@gmail.com',
+        syncOfficialQuota: false
+      })) as unknown as { settings: { syncOfficialQuota: boolean } }
+      assert.equal(savedOff.settings.syncOfficialQuota, false)
+
+      const savedOn = (await worker.request('quota.saveSettings', {
+        serverUrl: 'https://quota.example.com',
+        carpoolCode: 'AGY-2345-6789-ABCD',
+        email: 'alice@gmail.com',
+        syncOfficialQuota: true
+      })) as unknown as { settings: { syncOfficialQuota: boolean } }
+      assert.equal(savedOn.settings.syncOfficialQuota, true)
+
+      // 7. 手动查询遇到本机 CLI 切号为非绑定邮箱 -> 防串号拦截，返回中文错误且绝不调用 runner
+      fs.writeFileSync(
+        logPath,
+        'I1223 17:15:00.000000 100 auth.go:1] applyAuthResult: email=other-personal@gmail.com\n',
+        'utf8'
+      )
+      const mismatchRes = (await worker.request('quota.syncOfficialQuota')) as unknown as {
+        ok: boolean
+        message: string
+        officialQuotas: unknown[]
+      }
+      assert.equal(mismatchRes.ok, false)
+      assert.match(mismatchRes.message, /防串号/)
+      assert.equal(mismatchRes.officialQuotas.length, 0)
+      assert.equal(runnerCalls, 2)
     } finally {
       await worker.deactivate()
     }

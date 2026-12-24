@@ -50,6 +50,7 @@ export async function startPluginServer(input = {}, options = {}) {
     port,
     maxBindRetries: options.maxBindRetries,
     retryBaseMs: options.retryBaseMs,
+    openExternalUrl: options.openExternalUrl,
   });
 
   if (options.disableBackground !== true) {

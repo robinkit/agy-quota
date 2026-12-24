@@ -2,12 +2,13 @@
  * 插件本地微 HTTP 服务（仅监听 127.0.0.1）：
  * - GET / 与 GET /dashboard 返回同源看板页 dashboard.html，并注入本次启动随机令牌 <meta name="agy-quota-token">
  * - 提供静态页面资源（style.css、app.js、icon.svg、boot.js、index.html）
- * - 提供同源本地 API（/api/status、/api/config、/api/sync、/api/pause、/api/rescan、/api/disconnect、/api/dashboard）
+ * - 提供同源本地 API（/api/status、/api/config、/api/sync、/api/sync-official、/api/pause、/api/rescan、/api/disconnect、/api/dashboard、/api/open-dashboard）
  * - 强制 Host 白名单校验与 x-agy-quota-token 令牌鉴权，防范 DNS Rebinding 与跨站本地访问
  * - 不设置 X-Frame-Options: DENY，确保页面可在 Magpie 桌面端与网页端 iframe 内正常嵌入展示
  * - 内置 EADDRINUSE 退避重试，优雅适配 Magpie options 变更时的热重启
  */
 
+import { spawn } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
@@ -150,8 +151,108 @@ function sendJson(res, status, payload) {
   res.end(JSON.stringify(payload));
 }
 
-function sendError(res, status, message) {
-  sendJson(res, status || 500, { error: String(message || '内部错误') });
+const CONTROL_OR_WHITESPACE_RE = /[\s\u0000-\u001f\u007f]/;
+
+/**
+ * 严格校验待通过系统默认浏览器打开的外部 HTTP(S) URL：
+ * - 严禁换行、空白、控制字符
+ * - 仅允许 http: 或 https: 协议且具备有效主机名
+ * @param {unknown} rawUrl
+ * @returns {{ ok: true, url: string } | { ok: false, error: string }}
+ */
+export function validateExternalHttpUrl(rawUrl) {
+  if (typeof rawUrl !== 'string' || !rawUrl) {
+    return { ok: false, error: '尚未配置拼车服务端地址，请先前往「连接配置」保存服务端域名' };
+  }
+  if (CONTROL_OR_WHITESPACE_RE.test(rawUrl)) {
+    return { ok: false, error: '拼车服务端地址包含非法空白或控制字符，已拒绝打开' };
+  }
+  let parsed;
+  try {
+    parsed = new URL(rawUrl);
+  } catch {
+    return { ok: false, error: '拼车服务端地址格式无效，请检查「连接配置」' };
+  }
+  if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
+    return { ok: false, error: '仅允许打开 http:// 或 https:// 协议的看板地址' };
+  }
+  if (!parsed.hostname || CONTROL_OR_WHITESPACE_RE.test(parsed.href)) {
+    return { ok: false, error: '拼车服务端地址主机名无效，请检查「连接配置」' };
+  }
+  return { ok: true, url: parsed.href };
+}
+
+/**
+ * 按当前运行平台构造无 shell 的系统默认浏览器拉起命令。
+ * @param {string} safeUrl
+ * @param {NodeJS.Platform | string} [platform]
+ * @returns {{ command: string, args: string[] }}
+ */
+export function buildOpenBrowserCommand(safeUrl, platform = process.platform) {
+  const checked = validateExternalHttpUrl(safeUrl);
+  if (!checked.ok) {
+    const err = new Error(checked.error);
+    err.status = 400;
+    throw err;
+  }
+  if (platform === 'win32') {
+    return {
+      command: 'rundll32.exe',
+      args: ['url.dll,FileProtocolHandler', checked.url],
+    };
+  }
+  if (platform === 'darwin') {
+    return {
+      command: 'open',
+      args: [checked.url],
+    };
+  }
+  return {
+    command: 'xdg-open',
+    args: [checked.url],
+  };
+}
+
+/**
+ * 使用无 shell、脱离父进程的方式调用系统默认浏览器打开指定安全 HTTP(S) URL。
+ * @param {string} safeUrl
+ * @param {NodeJS.Platform | string} [platform]
+ * @returns {Promise<void>}
+ */
+export function openExternalUrlDefault(safeUrl, platform = process.platform) {
+  const { command, args } = buildOpenBrowserCommand(safeUrl, platform);
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    const child = spawn(command, args, {
+      shell: false,
+      detached: true,
+      stdio: 'ignore',
+      windowsHide: true,
+    });
+    child.once('error', (err) => {
+      if (settled) return;
+      settled = true;
+      reject(new Error(`调起系统默认浏览器失败：${err?.message || err}`));
+    });
+    child.once('spawn', () => {
+      if (settled) return;
+      settled = true;
+      try {
+        child.unref();
+      } catch {
+        // 忽略
+      }
+      resolve();
+    });
+  });
+}
+
+function sendError(res, status, message, extra = null) {
+  const payload = { error: String(message || '内部错误') };
+  if (extra && typeof extra === 'object') {
+    Object.assign(payload, extra);
+  }
+  sendJson(res, status || 500, payload);
 }
 
 function readJsonBody(req) {
@@ -191,11 +292,17 @@ function readJsonBody(req) {
 /**
  * 创建 HTTP 请求处理器（不依赖端口监听，便于复用）。
  * @param {import('./collector.mjs').Collector} collector
- * @param {{ authToken?: string, getPort?: () => number | null }} [opts]
+ * @param {{
+ *   authToken?: string,
+ *   getPort?: () => number | null,
+ *   openExternalUrl?: (url: string) => Promise<void> | void,
+ * }} [opts]
  */
 export function createRequestHandler(collector, opts = {}) {
   const authToken = opts.authToken || crypto.randomBytes(24).toString('hex');
   const getPort = typeof opts.getPort === 'function' ? opts.getPort : () => null;
+  const openExternalUrl =
+    typeof opts.openExternalUrl === 'function' ? opts.openExternalUrl : openExternalUrlDefault;
 
   const handler = async (req, res) => {
     const method = (req.method || 'GET').toUpperCase();
@@ -259,7 +366,7 @@ export function createRequestHandler(collector, opts = {}) {
       if (pathname.startsWith('/api/')) {
         const providedToken = req.headers?.[TOKEN_HEADER_NAME];
         if (!constantTimeTokenEquals(providedToken, authToken)) {
-          sendError(res, 403, '无效或缺失本地访问令牌，请刷新页面重试');
+          sendError(res, 403, '无效或缺失本地访问令牌，请刷新页面重试', { code: 'invalid_token' });
           return;
         }
 
@@ -294,6 +401,13 @@ export function createRequestHandler(collector, opts = {}) {
           return;
         }
 
+        // 手动触发单次只读 `agy usage --json` 官方余量查询并上报
+        if (method === 'POST' && pathname === '/api/sync-official') {
+          const result = await collector.syncOfficialQuotaOnce();
+          sendJson(res, 200, result);
+          return;
+        }
+
         // 全量重扫本机日志并重新归属账号
         if (method === 'POST' && pathname === '/api/rescan') {
           const result = await collector.rescanAll();
@@ -314,6 +428,23 @@ export function createRequestHandler(collector, opts = {}) {
           const p = parsedUrl.searchParams.get('pool') || 'all';
           const result = await collector.fetchDashboard(w, p);
           sendJson(res, 200, result);
+          return;
+        }
+
+        // 在系统默认浏览器中打开已配置的完整网页看板（严禁接受外部传入 URL，防开放重定向与命令注入）
+        if (method === 'POST' && pathname === '/api/open-dashboard') {
+          const rawServerUrl = collector?.config?.serverUrl;
+          if (typeof rawServerUrl !== 'string' || !rawServerUrl.trim()) {
+            sendError(res, 400, '尚未配置拼车服务端地址，请先前往「连接配置」保存服务端域名');
+            return;
+          }
+          const checked = validateExternalHttpUrl(rawServerUrl);
+          if (!checked.ok) {
+            sendError(res, 400, checked.error);
+            return;
+          }
+          await openExternalUrl(checked.url);
+          sendJson(res, 200, { ok: true, url: checked.url });
           return;
         }
 
@@ -395,7 +526,14 @@ export function createRequestHandler(collector, opts = {}) {
 /**
  * 监听本地 127.0.0.1 端口，并在遇到 EADDRINUSE 时按退避策略重试（适配 Magpie 热重启窗口）。
  * @param {import('./collector.mjs').Collector} collector
- * @param {{ host?: string, port?: number, maxBindRetries?: number, retryBaseMs?: number, authToken?: string }} [opts]
+ * @param {{
+ *   host?: string,
+ *   port?: number,
+ *   maxBindRetries?: number,
+ *   retryBaseMs?: number,
+ *   authToken?: string,
+ *   openExternalUrl?: (url: string) => Promise<void> | void,
+ * }} [opts]
  */
 export async function startHttpServer(collector, opts = {}) {
   const host = opts.host || '127.0.0.1';
@@ -408,6 +546,7 @@ export async function startHttpServer(collector, opts = {}) {
   const handler = createRequestHandler(collector, {
     authToken,
     getPort: () => boundPort,
+    openExternalUrl: opts.openExternalUrl,
   });
 
   let lastErr = null;

@@ -24,12 +24,15 @@ import {
   type MemberCard,
   type PluginSettings,
   type PoolSummary,
+  type SyncOfficialQuotaResult,
   type WorkerStatusSnapshot
 } from './protocol.ts'
 
 const SVG = {
   refresh:
     '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><polyline points="21 3 21 9 15 9"/></svg>',
+  gauge:
+    '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 14l4-4"/><path d="M3.34 19a10 10 0 1 1 17.32 0"/></svg>',
   settings:
     '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h.01a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51h.01a1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v.01a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1Z"/></svg>',
   external:
@@ -52,6 +55,7 @@ function esc(value: unknown): string {
 const uiState = {
   loading: true,
   syncing: false,
+  syncingOfficial: false,
   saving: false,
   fetchingDashboard: false,
   autoFetchedDashboardKey: '',
@@ -136,6 +140,26 @@ async function handleSyncNow(): Promise<void> {
   }
 }
 
+async function handleSyncOfficialQuota(): Promise<void> {
+  if (uiState.syncingOfficial) return
+  uiState.syncingOfficial = true
+  render()
+  try {
+    const res = (await window.orca.plugin.request(
+      'quota.syncOfficialQuota'
+    )) as unknown as SyncOfficialQuotaResult
+    if (res?.snapshot) {
+      applySnapshot(res.snapshot)
+    }
+    showNotice(res?.message || (res?.ok ? '已同步官方余量' : '查询官方余量失败'), res?.ok ? 'ok' : 'err')
+  } catch (err) {
+    showNotice(err instanceof Error ? err.message : '查询官方余量失败', 'err')
+  } finally {
+    uiState.syncingOfficial = false
+    render()
+  }
+}
+
 async function handleSaveConfig(): Promise<void> {
   if (uiState.saving) return
   const check = validateCoreConfigForm(uiState.draft)
@@ -152,7 +176,8 @@ async function handleSaveConfig(): Promise<void> {
       email: check.normalized.email,
       syncIntervalSec: uiState.draft.syncIntervalSec,
       paused: uiState.draft.paused,
-      statusBarEnabled: uiState.draft.statusBarEnabled
+      statusBarEnabled: uiState.draft.statusBarEnabled,
+      syncOfficialQuota: uiState.draft.syncOfficialQuota
     })) as unknown as WorkerStatusSnapshot
     uiState.draftDirty = false
     applySnapshot(snap)
@@ -260,6 +285,20 @@ function renderStatusCard(snap: WorkerStatusSnapshot): string {
           </span>
         </div>
         <div class="aq-header-actions">
+          ${
+            conn.status !== 'unconfigured'
+              ? `<button
+                  type="button"
+                  class="aq-btn-icon"
+                  data-action="sync-official"
+                  title="单次只读执行 agy usage --json 对账官方剩余百分比"
+                  ${uiState.syncingOfficial ? 'disabled' : ''}
+                >
+                  <span class="${uiState.syncingOfficial ? 'aq-spin' : ''}">${SVG.gauge}</span>
+                  <span>${uiState.syncingOfficial ? '查询中' : '查官方余量'}</span>
+                </button>`
+              : ''
+          }
           <button
             type="button"
             class="aq-btn-icon"
@@ -398,6 +437,27 @@ function renderConfigCard(snap: WorkerStatusSnapshot): string {
           </div>
         </div>
 
+        <div class="aq-toggle-card">
+          <div class="aq-toggle-card-head">
+            <label class="aq-check-label aq-check-strong">
+              <input
+                type="checkbox"
+                data-field="syncOfficialQuota"
+                ${d.syncOfficialQuota ? 'checked' : ''}
+              />
+              <span>低频同步官方余量 (agy usage)</span>
+            </label>
+            <button
+              type="button"
+              class="aq-btn-ghost aq-btn-xs"
+              data-action="sync-official"
+              title="手动执行一次只读 agy usage --json 并上报官方余量"
+              ${uiState.syncingOfficial ? 'disabled' : ''}
+            >${uiState.syncingOfficial ? '查询中...' : '查官方余量'}</button>
+          </div>
+          <div class="aq-field-hint">全车 4 人只需 1 人开启，≥30 分钟且有新用量时低频只读同步（默认关闭）</div>
+        </div>
+
         <div class="aq-form-actions">
           <button type="submit" class="aq-btn-primary" ${uiState.saving ? 'disabled' : ''}>
             ${uiState.saving ? '正在自动上车...' : '保存并自动上车'}
@@ -443,20 +503,20 @@ function renderMemberCard(member: MemberCard): string {
       </div>
 
       <div class="aq-member-metrics">
-        <div>
+        <div class="aq-member-money">
           <span class="aq-member-cost">${esc(formatUsd(member.cost_usd))}</span>
-          <span class="aq-member-cap"> / ${esc(formatUsd(member.quota_cap_usd))}</span>
+          <span class="aq-member-cap">/ ${esc(formatUsd(member.quota_cap_usd))}</span>
         </div>
         <span class="aq-member-pct tone-${tone}">${esc(formatPercent(member.quota_usage_pct))}</span>
       </div>
 
-      <div class="aq-bar-track">
+      <div class="aq-bar-track aq-bar-track-sm">
         <div class="aq-bar-fill tone-${tone}" style="width: ${barWidth}%"></div>
       </div>
 
       <div class="aq-member-sub">
-        <span>占全队 ${esc(formatPercent(member.team_share_pct))} · 均摊 ${esc(formatPercent(member.share_pct))}</span>
-        <span>${member.event_count} 次 · 缓存 ${esc(formatPercent(member.cache_hit_rate))}</span>
+        <span class="aq-member-sub-item">占全队 ${esc(formatPercent(member.team_share_pct))} · 均摊 ${esc(formatPercent(member.share_pct))}</span>
+        <span class="aq-member-sub-item">${member.event_count} 次 · 缓存 ${esc(formatPercent(member.cache_hit_rate))}</span>
       </div>
     </div>
   `
@@ -631,7 +691,7 @@ function renderDashboardArea(snap: WorkerStatusSnapshot): string {
       ${
         pool === 'all' && (geminiPool || claudePool)
           ? `
-        <div class="aq-pool-split aq-pool-split-stack">
+        <div class="aq-pool-split">
           ${renderOrcaPoolMini('Gemini 池', geminiPool)}
           ${renderOrcaPoolMini('Claude & GPT 池', claudePool)}
         </div>
@@ -706,6 +766,10 @@ function bindEvents(signal: AbortSignal): void {
         void handleSyncNow()
         return
       }
+      if (action === 'sync-official') {
+        void handleSyncOfficialQuota()
+        return
+      }
       if (action === 'toggle-config') {
         uiState.configOpen = !uiState.configOpen
         uiState.configTouchedByUser = true
@@ -765,6 +829,9 @@ function bindEvents(signal: AbortSignal): void {
       if (el.dataset.field === 'statusBarEnabled') {
         uiState.draftDirty = true
         uiState.draft.statusBarEnabled = el.checked
+      } else if (el.dataset.field === 'syncOfficialQuota') {
+        uiState.draftDirty = true
+        uiState.draft.syncOfficialQuota = el.checked
       }
     },
     { signal }

@@ -33,7 +33,7 @@
             <span id="pause-dot" class="dot dot-ok"></span>
             <span id="pause-label">暂停上报</span>
           </button>
-          <a id="link-full-dashboard" class="btn btn-sm hidden" href="#" target="_blank" rel="noopener noreferrer">完整看板 ↗</a>
+          <button id="link-full-dashboard" class="btn btn-sm hidden" type="button">完整看板 ↗</button>
         </div>
       </div>
 
@@ -158,8 +158,16 @@
 
           <article class="card kpi-card">
             <div class="kpi-head">
-              <span class="kpi-label">双池独立实时水位（官方参考 / 实时计算）</span>
-              <span id="team-events-badge" class="badge badge-neutral num">0 次调用</span>
+              <span class="kpi-label">双池实时水位</span>
+              <div class="kpi-head-actions">
+                <button
+                  id="btn-sync-official-board"
+                  class="btn btn-xs"
+                  type="button"
+                  title="单次只读执行 agy usage --json 同步官方剩余百分比"
+                >查官方余量</button>
+                <span id="team-events-badge" class="badge badge-neutral num">0 次调用</span>
+              </div>
             </div>
             <div class="pool-rows">
               <div class="pool-row">
@@ -276,6 +284,22 @@
                 spellcheck="false"
               />
             </div>
+          </div>
+
+          <div class="official-quota-bar">
+            <div class="official-quota-toggle-wrap">
+              <label class="official-toggle-label" for="input-sync-official-quota">
+                <input id="input-sync-official-quota" type="checkbox" />
+                <span>低频同步官方余量 (<code>agy usage</code>)</span>
+              </label>
+              <span class="official-toggle-hint">全车 4 人只需 1 人开启，≥30 分钟且有新用量时低频只读同步（默认关闭，0 自动 CLI 调用）</span>
+            </div>
+            <button
+              id="btn-sync-official-config"
+              class="btn btn-sm"
+              type="button"
+              title="手动触发一次只读 agy usage --json 查询并同步至全队看板"
+            >立即查询官方余量</button>
           </div>
 
           <div class="config-footer">

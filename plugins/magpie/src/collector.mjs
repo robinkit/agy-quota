@@ -46,15 +46,16 @@ import {
 import {
   collectOfficialQuotas,
   defaultOfficialQuotaRunner,
+  resolveAgyBinaryPath,
 } from './official-quota.mjs';
 
 const PKG_VERSION = (() => {
   try {
     const pkgPath = fileURLToPath(new URL('../../../package.json', import.meta.url));
     const pkg = JSON.parse(fs.readFileSync(pkgPath, 'utf8'));
-    return String(pkg.version || '0.5.5');
+    return String(pkg.version || '0.5.6');
   } catch {
-    return '0.5.5';
+    return '0.5.6';
   }
 })();
 
@@ -107,6 +108,34 @@ function round2(v) {
 
 function round4(v) {
   return Math.round(v * 10000) / 10000;
+}
+
+/**
+ * 将官方配额桶快照格式化为简洁易读的中文提示（如「已同步官方余量：Gemini 剩 88% · Claude/GPT 剩 100%」）。
+ * @param {Array<{ bucket_id?: string, remaining_fraction?: number }>} records
+ * @returns {string}
+ */
+export function formatOfficialQuotaSummary(records) {
+  if (!Array.isArray(records) || records.length === 0) {
+    return '已同步官方余量';
+  }
+  const byId = new Map();
+  for (const r of records) {
+    if (!r || typeof r.bucket_id !== 'string') continue;
+    const rf = Number(r.remaining_fraction);
+    if (!Number.isFinite(rf)) continue;
+    byId.set(r.bucket_id, Math.max(0, Math.min(100, Math.round(rf * 100))));
+  }
+  const parts = [];
+  const geminiPct = byId.has('gemini-weekly') ? byId.get('gemini-weekly') : byId.get('gemini-5h');
+  if (geminiPct !== undefined) {
+    parts.push(`Gemini 剩 ${geminiPct}%`);
+  }
+  const claudePct = byId.has('3p-weekly') ? byId.get('3p-weekly') : byId.get('3p-5h');
+  if (claudePct !== undefined) {
+    parts.push(`Claude/GPT 剩 ${claudePct}%`);
+  }
+  return parts.length > 0 ? `已同步官方余量：${parts.join(' · ')}` : `已同步 ${records.length} 项官方余量`;
 }
 
 export class Collector {
@@ -342,6 +371,10 @@ export class Collector {
           : this.config.syncIntervalSec;
       const nextPaused =
         patch.paused !== undefined ? Boolean(patch.paused) : this.config.paused;
+      const nextSyncOfficialQuota =
+        patch.syncOfficialQuota !== undefined
+          ? Boolean(patch.syncOfficialQuota)
+          : Boolean(this.config.syncOfficialQuota);
 
       if (patch.serverUrl !== undefined && String(patch.serverUrl).trim() !== '' && !nextServerUrl) {
         throw createHttpError(400, '拼车服务端地址格式无效，请输入有效域名或 URL');
@@ -351,6 +384,7 @@ export class Collector {
       }
 
       const syncIntervalChanged = nextSyncSec !== this.config.syncIntervalSec;
+      const officialEnabledNow = !this.config.syncOfficialQuota && nextSyncOfficialQuota;
 
       this.config = saveConfig(this.configPath, {
         ...this.config,
@@ -359,7 +393,12 @@ export class Collector {
         email: nextEmail,
         syncIntervalSec: nextSyncSec,
         paused: nextPaused,
+        syncOfficialQuota: nextSyncOfficialQuota,
       });
+
+      if (officialEnabledNow) {
+        this._lastOfficialQuotaAttemptMs = 0;
+      }
 
       const newBindKey = this._currentBindKey();
       const emailChanged = nextEmail !== prevEmail;
@@ -477,6 +516,103 @@ export class Collector {
         ok: !syncError,
         scanSummary,
         syncError,
+        status: this._buildStatusSnapshot(),
+      };
+    });
+  }
+
+  /**
+   * 手动触发单次只读 `agy usage --json` 官方余量查询并立即上报至服务端（不受 30 分钟节流限制，仍严格执行防串号邮箱校验）。
+   */
+  async syncOfficialQuotaOnce() {
+    return this._enqueue(async () => {
+      const { serverUrl, carpoolCode, email } = this.config;
+      if (!serverUrl || !isValidEmail(email)) {
+        throw createHttpError(400, '尚未完成拼车连接配置，请先前往「连接配置」保存服务端域名与邮箱');
+      }
+      if (!this.state.auth.deviceToken) {
+        if (carpoolCode) {
+          await this._ensureJoinedLocked();
+        }
+        if (!this.state.auth.deviceToken) {
+          throw createHttpError(400, '尚未成功加入车队，请先在「连接配置」中保存拼车码并上车');
+        }
+      }
+
+      await this.accountResolver.refreshAsync(this.defaultRoots, this.config.extraDirs || []);
+      this._lastResolverRefreshMs = this.nowFn();
+      const boundAccounts = this._effectiveBoundAccounts();
+      if (boundAccounts.length === 0) {
+        throw createHttpError(400, '未配置个人绑定邮箱，无法校验本机 agy CLI 账号归属');
+      }
+
+      // 采集前防串号快检
+      const preCli = this.accountResolver.cliAccountEmail();
+      if (preCli && !matchesBoundAccounts(preCli, boundAccounts, true)) {
+        throw createHttpError(
+          400,
+          `当前本机 agy CLI 登录账号与绑定邮箱（${boundAccounts[0]}）不一致，为防串号已取消同步`,
+        );
+      }
+
+      const nowMs = this.nowFn();
+      const usingDefaultRunner = this.officialQuotaRunner === defaultOfficialQuotaRunner;
+      if (usingDefaultRunner && !resolveAgyBinaryPath()) {
+        throw createHttpError(400, '未在本机找到 agy CLI，请先安装并登录 agy 后再试');
+      }
+
+      const records = await collectOfficialQuotas(this.officialQuotaRunner, nowMs);
+      if (!records || records.length === 0) {
+        throw createHttpError(502, '未能获取到有效的官方余量数据，请确认本机 agy CLI 已登录且网络正常');
+      }
+
+      // 采集后刷新 CLI 认证日志，严格要求活跃 CLI 账号与绑定邮箱一致才允许上报
+      await this.accountResolver.refreshAsync(this.defaultRoots, this.config.extraDirs || []);
+      this._lastResolverRefreshMs = this.nowFn();
+      const postCli = this.accountResolver.cliAccountEmail();
+      if (!postCli || !matchesBoundAccounts(postCli, boundAccounts, true)) {
+        throw createHttpError(
+          400,
+          `未检测到与绑定邮箱（${boundAccounts[0]}）一致的本机 agy CLI 登录账号，为防串号已取消上报`,
+        );
+      }
+
+      const detected = this.accountResolver.currentAccount();
+      const strict = this._effectiveStrictMatch();
+      const stats = this._getSyncStats();
+      const meta = {
+        paused: Boolean(this.config.paused),
+        filtered_count: stats.account_filtered_usage,
+        official_quotas: records,
+      };
+      const matched = matchesBoundAccounts(detected.email, boundAccounts, strict);
+      meta.detected_account_match = matched;
+      if (matched && detected.email) {
+        meta.matched_account_mask = maskEmail(detected.email);
+      }
+
+      let okResp;
+      try {
+        okResp = await this._postIngest([], [], meta);
+      } catch (err) {
+        if (err?.status === 401 && carpoolCode && isValidEmail(email)) {
+          this._resetAuthForRebind();
+          await this._ensureJoinedLocked();
+          okResp = await this._postIngest([], [], meta);
+        } else {
+          throw err;
+        }
+      }
+
+      this._lastOfficialQuotaAttemptMs = nowMs;
+      this._officialHasNewUsage = false;
+      this._handleIngestSuccess(okResp);
+      await this._saveStateAsync();
+
+      return {
+        ok: true,
+        message: formatOfficialQuotaSummary(records),
+        officialQuotas: records,
         status: this._buildStatusSnapshot(),
       };
     });
@@ -1166,6 +1302,7 @@ export class Collector {
         email: this.config.email,
         syncIntervalSec: this.config.syncIntervalSec,
         paused: this.config.paused,
+        syncOfficialQuota: Boolean(this.config.syncOfficialQuota),
       },
       auth: {
         hasToken: Boolean(this.state.auth.deviceToken),

@@ -62,18 +62,19 @@ button, input, select {
 .aq-app {
   display: flex;
   flex-direction: column;
-  gap: 10px;
-  padding: 10px 12px 18px;
+  gap: 8px;
+  padding: 8px 10px 14px;
   min-height: 100vh;
   max-width: 100%;
+  container-type: inline-size;
 }
 
 /* 通用卡片 */
 .aq-card {
   background: var(--aq-card);
   border: 1px solid var(--aq-border);
-  border-radius: 10px;
-  padding: 10px 12px;
+  border-radius: 9px;
+  padding: 8px 10px;
   box-shadow: var(--aq-shadow);
   min-width: 0;
 }
@@ -251,14 +252,28 @@ button, input, select {
   border-color: var(--aq-border-strong);
 }
 
+.aq-btn-ghost:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
+
+.aq-btn-xs {
+  height: 24px;
+  padding: 0 8px;
+  font-size: 11px;
+  border-radius: 6px;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
 /* 顶部身份与匹配摘要 */
 .aq-identity-row {
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-  margin-top: 8px;
-  padding-top: 8px;
+  margin-top: 6px;
+  padding-top: 6px;
   border-top: 1px solid var(--aq-border);
   min-width: 0;
 }
@@ -299,8 +314,8 @@ button, input, select {
   align-items: center;
   justify-content: space-between;
   gap: 6px;
-  margin-top: 8px;
-  padding: 6px 8px;
+  margin-top: 6px;
+  padding: 4px 8px;
   border-radius: 7px;
   font-size: 11.5px;
   min-width: 0;
@@ -334,7 +349,7 @@ button, input, select {
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-  margin-top: 7px;
+  margin-top: 5px;
   font-size: 11px;
   color: var(--aq-muted-fg);
   flex-wrap: wrap;
@@ -447,6 +462,28 @@ button, input, select {
   margin: 0;
 }
 
+.aq-check-strong {
+  font-weight: 600;
+}
+
+.aq-toggle-card {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 7px 9px;
+  border-radius: 8px;
+  background: var(--aq-surface);
+  border: 1px solid var(--aq-border);
+}
+
+.aq-toggle-card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
 .aq-interval-wrap {
   display: inline-flex;
   align-items: center;
@@ -481,33 +518,30 @@ button, input, select {
   border-top: 1px dashed var(--aq-border);
 }
 
-/* 筛选条（时间窗 + 配额池） */
+/* 筛选条（时间窗 + 配额池：常规右侧栏单行并排，窄屏优雅折行） */
 .aq-filters {
   display: flex;
-  flex-direction: column;
-  gap: 6px;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px 8px;
 }
 
 .aq-seg {
-  display: grid;
-  gap: 4px;
-  padding: 3px;
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 2px;
   border-radius: 8px;
   background: var(--aq-surface);
   border: 1px solid var(--aq-border);
-}
-
-.aq-seg-4 {
-  grid-template-columns: repeat(4, minmax(0, 1fr));
-}
-
-.aq-seg-3 {
-  grid-template-columns: repeat(3, minmax(0, 1fr));
+  max-width: 100%;
+  min-width: 0;
 }
 
 .aq-seg-btn {
-  height: 26px;
-  padding: 0 6px;
+  height: 24px;
+  padding: 0 9px;
   border: none;
   border-radius: 6px;
   background: transparent;
@@ -519,6 +553,25 @@ button, input, select {
   overflow: hidden;
   text-overflow: ellipsis;
   transition: background 0.14s ease, color 0.14s ease, box-shadow 0.14s ease;
+}
+
+@media (max-width: 479px) {
+  .aq-seg {
+    display: grid;
+    width: 100%;
+  }
+
+  .aq-seg-4 {
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+  }
+
+  .aq-seg-3 {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+
+  .aq-seg-btn {
+    padding: 0 6px;
+  }
 }
 
 .aq-seg-btn:hover {
@@ -655,16 +708,18 @@ button, input, select {
 
 .aq-pool-split {
   display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 6px;
-  margin-top: 8px;
-  padding-top: 8px;
+  grid-template-columns: 1fr;
+  gap: 8px;
+  margin-top: 7px;
+  padding-top: 7px;
   border-top: 1px solid var(--aq-border);
 }
 
-.aq-pool-split-stack {
-  grid-template-columns: 1fr;
-  gap: 8px;
+@media (min-width: 480px) {
+  .aq-pool-split {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 10px;
+  }
 }
 
 .aq-pool-mini-dual {
@@ -672,9 +727,9 @@ button, input, select {
   align-items: center;
   justify-content: space-between;
   gap: 4px;
-  margin-top: 4px;
+  margin-top: 3px;
   font-family: var(--aq-mono);
-  font-size: 10.5px;
+  font-size: 10px;
   color: var(--aq-muted-fg);
   flex-wrap: wrap;
 }
@@ -734,18 +789,34 @@ button, input, select {
 }
 
 .aq-member-list {
-  display: flex;
-  flex-direction: column;
-  gap: 7px;
+  display: grid;
+  grid-template-columns: 1fr;
+  gap: 8px;
+}
+
+@media (min-width: 460px) {
+  .aq-member-list {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 8px;
+  }
+}
+
+@container (min-width: 440px) {
+  .aq-member-list {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 8px;
+  }
 }
 
 .aq-member-card {
   background: var(--aq-card);
   border: 1px solid var(--aq-border);
   border-radius: 9px;
-  padding: 9px 10px;
+  padding: 8px 9px;
   box-shadow: var(--aq-shadow);
   min-width: 0;
+  display: flex;
+  flex-direction: column;
 }
 
 .aq-member-card.is-self {
@@ -823,26 +894,45 @@ button, input, select {
   display: flex;
   align-items: baseline;
   justify-content: space-between;
-  gap: 8px;
-  margin-top: 6px;
+  gap: 6px;
+  margin-top: 5px;
   font-size: 11.5px;
+  min-width: 0;
+}
+
+.aq-member-money {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 3px;
+  min-width: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .aq-member-cost {
   font-family: var(--aq-mono);
   font-weight: 700;
+  font-size: 12.5px;
 }
 
 .aq-member-cap {
   font-family: var(--aq-mono);
   color: var(--aq-muted-fg);
-  font-size: 11px;
+  font-size: 10.5px;
 }
 
 .aq-member-pct {
   font-family: var(--aq-mono);
   font-weight: 700;
   font-size: 11.5px;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.aq-bar-track-sm {
+  height: 6px;
+  margin-top: 5px;
 }
 
 .aq-member-pct.tone-ok { color: var(--aq-ok); }
@@ -851,13 +941,18 @@ button, input, select {
 
 .aq-member-sub {
   display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 6px;
+  flex-direction: column;
+  gap: 2px;
   margin-top: 5px;
   font-size: 10.5px;
   color: var(--aq-muted-fg);
-  flex-wrap: wrap;
+  line-height: 1.3;
+}
+
+.aq-member-sub-item {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 /* 空态 */
