@@ -51,6 +51,7 @@ import { LocalStateStore } from './state-store'
 /** Orca panels.post 单条上限 256 KiB，预留安全余量避免丢包警告。 */
 export const MAX_BROADCAST_SNAPSHOT_BYTES = 240 * 1024
 const USAGE_BATCH_LIMIT = 200
+const DASHBOARD_CACHE_TTL_MS = 5_000
 const STATUS_BAR_DASHBOARD_TTL_MS = 45_000
 const DEFAULT_OFFICIAL_QUOTA_INTERVAL_MS = 30 * 60 * 1000
 
@@ -81,6 +82,8 @@ export interface WorkerDependencies {
   officialQuotaIntervalMs?: number
   /** 测试环境可设为 false 以手动驱动同步周期。 */
   autoStartBackground?: boolean
+  /** 测试环境可覆写后台轮询毫秒间隔（未传则按 settings.syncIntervalSec * 1000）。 */
+  pollIntervalMsOverride?: number
 }
 
 let activeCleanup: (() => void) | null = null
@@ -310,6 +313,9 @@ export function createWorkerActivation(deps: WorkerDependencies = {}) {
     let lastScanAt = ''
     let lastSyncAt = ''
     let lastDashboardAt = ''
+    let lastDashboardFetchedAt: number | null = null
+    let lastDashboardFetchedWindow: DashboardWindow | null = null
+    let lastDashboardFetchedPool: DashboardPool | null = null
     let lastDashboard7dAtMs = 0
     let filesDiscovered = 0
     let dashboard: DashboardResponse | null = null
@@ -318,7 +324,19 @@ export function createWorkerActivation(deps: WorkerDependencies = {}) {
     let dashboardPool: DashboardPool = 'all'
     let dashboardError = ''
 
+    interface SyncCycleOptions {
+      fetchDashboard?: boolean
+      onlyIfMissingDashboard?: boolean
+      forceRejoin?: boolean
+      /** 已有同步周期在执行时，是否合并标记为需要立即补跑一轮完整同步。 */
+      rerunIfInFlight?: boolean
+    }
+
     let syncInFlight: Promise<void> | null = null
+    let pendingFollowUpOptions: { fetchDashboard: boolean; forceRejoin: boolean } | null = null
+    let pendingFollowUpPromise: Promise<void> | null = null
+    let resolvePendingFollowUp: (() => void) | null = null
+    let dashboardRefreshInFlight: { key: string; promise: Promise<void> } | null = null
     let pollTimer: ReturnType<typeof setInterval> | null = null
     let disposed = false
     let suppressSettingsEventCount = 0
@@ -348,14 +366,15 @@ export function createWorkerActivation(deps: WorkerDependencies = {}) {
           const prefs = rawPrefs as Record<string, unknown>
           dashboardWindow = normalizeDashboardWindow(prefs.window)
           dashboardPool = normalizeDashboardPool(prefs.pool)
-          lastPersistedPanelPrefsJson = JSON.stringify({
-            window: dashboardWindow,
-            pool: dashboardPool
-          })
         }
       } catch {
         // 使用默认 7d / all
       }
+      // 无论本地是否曾落盘偏好，都将初始默认值记为已持久化基线，避免默认 7d/all 自动轮询产生多余刷盘
+      lastPersistedPanelPrefsJson = JSON.stringify({
+        window: dashboardWindow,
+        pool: dashboardPool
+      })
 
       if (hasCompleteCoreSettings(settings)) {
         connectionStatus = auth.deviceToken ? 'connected' : 'connecting'
@@ -554,6 +573,9 @@ export function createWorkerActivation(deps: WorkerDependencies = {}) {
         stateStore.save()
         dashboard = null
         dashboard7d = null
+        lastDashboardFetchedAt = null
+        lastDashboardFetchedWindow = null
+        lastDashboardFetchedPool = null
       }
       return true
     }
@@ -673,8 +695,8 @@ export function createWorkerActivation(deps: WorkerDependencies = {}) {
       return records
     }
 
-    /** 批量幂等上报待传队列（或暂停状态心跳）。 */
-    async function uploadPendingBatches(): Promise<void> {
+    /** 批量幂等上报待传队列（或暂停状态心跳），返回本次成功上传的新 usage 条数。 */
+    async function uploadPendingBatches(): Promise<number> {
       const boundAccounts = getEffectiveBoundAccounts()
       const strict = auth.strictAccountMatch
       const detected = accountResolver.currentAccount()
@@ -702,7 +724,7 @@ export function createWorkerActivation(deps: WorkerDependencies = {}) {
         if (resp.member_name) auth.memberName = resp.member_name
         if (resp.carpool_name) auth.carpoolName = resp.carpool_name
         lastSyncAt = formatIsoNow(nowMs)
-        return
+        return 0
       }
 
       const officialQuotas = await collectOfficialQuotasIfDue(boundAccounts)
@@ -710,6 +732,7 @@ export function createWorkerActivation(deps: WorkerDependencies = {}) {
       // 上传前二次防御性校验，确保绝不泄露任何非绑定账号记录
       stateStore.prunePendingByAccountFilter(boundAccounts, strict)
       let sentAtLeastOnce = false
+      let uploaded = 0
 
       while (true) {
         const batch = stateStore.peekPendingBatch(USAGE_BATCH_LIMIT)
@@ -733,6 +756,14 @@ export function createWorkerActivation(deps: WorkerDependencies = {}) {
         stateStore.markBatchSynced(batch.usage.map((item) => item.key))
         stateStore.saveIfDirty()
 
+        if (batch.usage.length > 0) {
+          const inserted =
+            typeof resp.usage_inserted === 'number' && Number.isFinite(resp.usage_inserted)
+              ? Math.max(0, resp.usage_inserted)
+              : batch.usage.length
+          uploaded += inserted
+        }
+
         if (resp.member_name) auth.memberName = resp.member_name
         if (resp.carpool_name) auth.carpoolName = resp.carpool_name
         lastSyncAt = formatIsoNow(nowMs)
@@ -742,29 +773,74 @@ export function createWorkerActivation(deps: WorkerDependencies = {}) {
           break
         }
       }
+
+      return uploaded
+    }
+
+    function isDashboardStale(win: DashboardWindow, pool: DashboardPool): boolean {
+      if (!dashboard || lastDashboardFetchedAt === null) return true
+      if (nowMs() - lastDashboardFetchedAt >= DASHBOARD_CACHE_TTL_MS) return true
+      if (lastDashboardFetchedWindow !== win || lastDashboardFetchedPool !== pool) return true
+      return false
     }
 
     async function refreshDashboardInternal(
       win: DashboardWindow,
       pool: DashboardPool
     ): Promise<void> {
-      if (!auth.serverUrl || !auth.deviceToken) return
-      try {
-        const data = await apiClient.fetchDashboard(auth.serverUrl, auth.deviceToken, win, pool)
-        dashboard = data
-        dashboardWindow = win
-        dashboardPool = pool
-        dashboardError = ''
-        lastDashboardAt = formatIsoNow(nowMs)
-        if (win === '7d' && pool === 'all') {
-          dashboard7d = data
-          lastDashboard7dAtMs = nowMs()
-        }
-        if (data.carpool?.name) auth.carpoolName = data.carpool.name
-        if (data.current_member?.name) auth.memberName = data.current_member.name
-      } catch (err) {
-        dashboardError = err instanceof Error ? err.message : '加载全队看板失败'
+      if (!auth.serverUrl || !auth.deviceToken || disposed) return
+      const key = `${win}|${pool}`
+      if (dashboardRefreshInFlight && dashboardRefreshInFlight.key === key) {
+        await dashboardRefreshInFlight.promise
+        return
       }
+
+      const task = (async () => {
+        try {
+          const data = await apiClient.fetchDashboard(auth.serverUrl, auth.deviceToken, win, pool)
+          if (disposed) return
+          const fetchedAt = nowMs()
+          if (win === '7d' && pool === 'all') {
+            dashboard7d = data
+            lastDashboard7dAtMs = fetchedAt
+          }
+          if (data.carpool?.name) auth.carpoolName = data.carpool.name
+          if (data.current_member?.name) auth.memberName = data.current_member.name
+          // 仅当结果仍匹配当前选中筛选时写回主看板，避免慢请求覆盖新切换的筛选
+          if (win === dashboardWindow && pool === dashboardPool) {
+            dashboard = data
+            dashboardError = ''
+            lastDashboardAt = formatIsoNow(() => fetchedAt)
+            lastDashboardFetchedAt = fetchedAt
+            lastDashboardFetchedWindow = win
+            lastDashboardFetchedPool = pool
+          }
+        } catch (err) {
+          if (disposed) return
+          if (win === dashboardWindow && pool === dashboardPool) {
+            dashboardError = err instanceof Error ? err.message : '加载全队看板失败'
+          }
+        }
+      })()
+
+      dashboardRefreshInFlight = { key, promise: task }
+      try {
+        await task
+      } finally {
+        if (dashboardRefreshInFlight?.promise === task) {
+          dashboardRefreshInFlight = null
+        }
+      }
+    }
+
+    async function triggerBackgroundDashboardRefresh(
+      win: DashboardWindow,
+      pool: DashboardPool
+    ): Promise<void> {
+      await refreshDashboardInternal(win, pool)
+      if (disposed) return
+      await updateStatusBar()
+      broadcastState()
     }
 
     async function refresh7dForStatusBarIfNeeded(): Promise<void> {
@@ -772,10 +848,14 @@ export function createWorkerActivation(deps: WorkerDependencies = {}) {
       if (nowMs() - lastDashboard7dAtMs < STATUS_BAR_DASHBOARD_TTL_MS && dashboard7d) return
       try {
         dashboard7d = await apiClient.fetchDashboard(auth.serverUrl, auth.deviceToken, '7d', 'all')
-        lastDashboard7dAtMs = nowMs()
+        const fetchedAt = nowMs()
+        lastDashboard7dAtMs = fetchedAt
         if (dashboardWindow === '7d' && dashboardPool === 'all') {
           dashboard = dashboard7d
-          lastDashboardAt = formatIsoNow(nowMs)
+          lastDashboardAt = formatIsoNow(() => fetchedAt)
+          lastDashboardFetchedAt = fetchedAt
+          lastDashboardFetchedWindow = '7d'
+          lastDashboardFetchedPool = 'all'
           dashboardError = ''
         }
       } catch {
@@ -783,15 +863,90 @@ export function createWorkerActivation(deps: WorkerDependencies = {}) {
       }
     }
 
-    async function runSyncCycle(options?: {
-      fetchDashboard?: boolean
-      onlyIfMissingDashboard?: boolean
-      forceRejoin?: boolean
-    }): Promise<void> {
+    async function executeSingleSyncCycle(options?: SyncCycleOptions): Promise<void> {
+      try {
+        const ready = await ensureJoined(Boolean(options?.forceRejoin))
+        if (!ready) {
+          // 未配置时仍刷新一次本机账号检测，方便面板展示状态
+          accountResolver.refresh(sourceRoots)
+          const { files } = discoverTranscripts(sourceRoots)
+          filesDiscovered = files.length
+          await updateStatusBar()
+          broadcastState()
+          return
+        }
+
+        try {
+          await pullRemoteConfig()
+        } catch (err) {
+          // 若旧设备 Token 失效（401），尝试用当前拼车码自动重新上车一次
+          if (err instanceof ApiError && err.status === 401 && settings.carpoolCode) {
+            await ensureJoined(true)
+            await pullRemoteConfig()
+          } else {
+            throw err
+          }
+        }
+
+        scanLocalLogs()
+        const uploaded = await uploadPendingBatches()
+
+        connectionStatus = 'connected'
+        lastError = ''
+
+        // 首次自动上车、显式要求、尚无缓存，或本次成功上传新 usage 且距上次拉取超 5s 时顺带刷新看板
+        const shouldRefreshForNewUpload =
+          uploaded > 0 &&
+          (lastDashboardFetchedAt === null ||
+            nowMs() - lastDashboardFetchedAt >= DASHBOARD_CACHE_TTL_MS)
+
+        if (options?.fetchDashboard || !dashboard || shouldRefreshForNewUpload) {
+          await refreshDashboardInternal(dashboardWindow, dashboardPool)
+        } else {
+          await refresh7dForStatusBarIfNeeded()
+        }
+      } catch (err) {
+        // 即使远端断网，也保证本机增量扫描照常入队缓存，待网络恢复后自动补传
+        try {
+          scanLocalLogs()
+        } catch {
+          // 忽略扫描异常
+        }
+        connectionStatus = hasCompleteCoreSettings(settings) ? 'error' : 'unconfigured'
+        lastError = err instanceof Error ? err.message : String(err)
+        orca.log(`同步失败: ${lastError}`)
+      } finally {
+        await updateStatusBar()
+        broadcastState()
+      }
+    }
+
+    async function runSyncCycle(options?: SyncCycleOptions): Promise<void> {
       if (disposed) return
       if (syncInFlight) {
+        if (options?.rerunIfInFlight) {
+          // 并发手动同步/配置变更不丢弃：合并为 1 次补跑，待当前周期结束后立即执行
+          if (!pendingFollowUpOptions) {
+            pendingFollowUpOptions = {
+              fetchDashboard: Boolean(options.fetchDashboard),
+              forceRejoin: Boolean(options.forceRejoin)
+            }
+            pendingFollowUpPromise = new Promise<void>((resolve) => {
+              resolvePendingFollowUp = resolve
+            })
+          } else {
+            pendingFollowUpOptions.fetchDashboard =
+              pendingFollowUpOptions.fetchDashboard || Boolean(options.fetchDashboard)
+            pendingFollowUpOptions.forceRejoin =
+              pendingFollowUpOptions.forceRejoin || Boolean(options.forceRejoin)
+          }
+          await pendingFollowUpPromise
+          return
+        }
+
         await syncInFlight
         const shouldFetchAfter =
+          !disposed &&
           auth.deviceToken &&
           (options?.onlyIfMissingDashboard ? !dashboard : Boolean(options?.fetchDashboard || !dashboard))
         if (shouldFetchAfter) {
@@ -802,59 +957,47 @@ export function createWorkerActivation(deps: WorkerDependencies = {}) {
         return
       }
 
-      syncInFlight = (async () => {
-        try {
-          const ready = await ensureJoined(Boolean(options?.forceRejoin))
-          if (!ready) {
-            // 未配置时仍刷新一次本机账号检测，方便面板展示状态
-            accountResolver.refresh(sourceRoots)
-            const { files } = discoverTranscripts(sourceRoots)
-            filesDiscovered = files.length
-            await updateStatusBar()
-            broadcastState()
-            return
-          }
+      const runLoop = async () => {
+        let currentOpts: SyncCycleOptions = options ?? {}
+        let currentResolveFollowUp: (() => void) | null = null
 
+        while (!disposed) {
           try {
-            await pullRemoteConfig()
-          } catch (err) {
-            // 若旧设备 Token 失效（401），尝试用当前拼车码自动重新上车一次
-            if (err instanceof ApiError && err.status === 401 && settings.carpoolCode) {
-              await ensureJoined(true)
-              await pullRemoteConfig()
-            } else {
-              throw err
+            await executeSingleSyncCycle(currentOpts)
+          } finally {
+            if (currentResolveFollowUp) {
+              const done = currentResolveFollowUp
+              currentResolveFollowUp = null
+              done()
             }
           }
 
-          scanLocalLogs()
-          await uploadPendingBatches()
-
-          connectionStatus = 'connected'
-          lastError = ''
-
-          // 首次自动上车或尚未缓存看板数据时自动拉取一次全队看板，避免用户手动点击「同步」
-          if (options?.fetchDashboard || !dashboard) {
-            await refreshDashboardInternal(dashboardWindow, dashboardPool)
-          } else {
-            await refresh7dForStatusBarIfNeeded()
+          if (!disposed && pendingFollowUpOptions) {
+            const nextOpts = pendingFollowUpOptions
+            const nextResolve = resolvePendingFollowUp
+            pendingFollowUpOptions = null
+            pendingFollowUpPromise = null
+            resolvePendingFollowUp = null
+            currentOpts = {
+              fetchDashboard: nextOpts.fetchDashboard,
+              forceRejoin: nextOpts.forceRejoin
+            }
+            currentResolveFollowUp = nextResolve
+            continue
           }
-        } catch (err) {
-          // 即使远端断网，也保证本机增量扫描照常入队缓存，待网络恢复后自动补传
-          try {
-            scanLocalLogs()
-          } catch {
-            // 忽略扫描异常
-          }
-          connectionStatus = hasCompleteCoreSettings(settings) ? 'error' : 'unconfigured'
-          lastError = err instanceof Error ? err.message : String(err)
-          orca.log(`同步失败: ${lastError}`)
-        } finally {
-          await updateStatusBar()
-          broadcastState()
+          break
         }
-      })()
 
+        if (resolvePendingFollowUp) {
+          const done = resolvePendingFollowUp
+          pendingFollowUpOptions = null
+          pendingFollowUpPromise = null
+          resolvePendingFollowUp = null
+          done()
+        }
+      }
+
+      syncInFlight = runLoop()
       try {
         await syncInFlight
       } finally {
@@ -868,7 +1011,10 @@ export function createWorkerActivation(deps: WorkerDependencies = {}) {
         pollTimer = null
       }
       if (disposed || deps.autoStartBackground === false) return
-      const intervalMs = Math.max(10, Math.min(300, settings.syncIntervalSec)) * 1000
+      const intervalMs =
+        typeof deps.pollIntervalMsOverride === 'number' && deps.pollIntervalMsOverride > 0
+          ? deps.pollIntervalMsOverride
+          : Math.max(10, Math.min(300, settings.syncIntervalSec)) * 1000
       pollTimer = setInterval(() => {
         void runSyncCycle({ fetchDashboard: false })
       }, intervalMs)
@@ -922,7 +1068,7 @@ export function createWorkerActivation(deps: WorkerDependencies = {}) {
       }
 
       if (prevCore !== nextCore || prevPaused !== next.paused || !auth.deviceToken) {
-        await runSyncCycle({ fetchDashboard: true })
+        await runSyncCycle({ fetchDashboard: true, rerunIfInFlight: true })
       } else {
         broadcastState()
       }
@@ -932,16 +1078,15 @@ export function createWorkerActivation(deps: WorkerDependencies = {}) {
     await loadInitialFromHost()
     await updateStatusBar()
 
-    // 注册面板 RPC 处理器（立即返回内存快照避免首屏阻塞，必要时后台异步刷新再广播）
+    // 注册面板 RPC 处理器（立即返回内存快照避免首屏阻塞，缓存缺失/过期(>=5s)/筛选不匹配时立刻异步刷新并广播）
     disposables.push(
       orca.panels.handle('quota.getState', async () => {
-        if (hasCompleteCoreSettings(settings) && !dashboard) {
-          if (auth.deviceToken && !syncInFlight) {
-            void refreshDashboardInternal(dashboardWindow, dashboardPool).then(async () => {
-              await updateStatusBar()
-              broadcastState()
-            })
-          } else {
+        if (hasCompleteCoreSettings(settings)) {
+          if (auth.serverUrl && auth.deviceToken) {
+            if (isDashboardStale(dashboardWindow, dashboardPool)) {
+              void triggerBackgroundDashboardRefresh(dashboardWindow, dashboardPool)
+            }
+          } else if (!dashboard) {
             void runSyncCycle({ fetchDashboard: true, onlyIfMissingDashboard: true })
           }
         } else if (!lastScanAt && deps.autoStartBackground !== false) {
@@ -1064,7 +1209,7 @@ export function createWorkerActivation(deps: WorkerDependencies = {}) {
 
     disposables.push(
       orca.panels.handle('quota.syncNow', async () => {
-        await runSyncCycle({ fetchDashboard: true })
+        await runSyncCycle({ fetchDashboard: true, rerunIfInFlight: true })
         return buildBroadcastSnapshot(buildSnapshot()) as unknown as JsonValue
       })
     )
@@ -1090,7 +1235,7 @@ export function createWorkerActivation(deps: WorkerDependencies = {}) {
         if (auth.serverUrl && auth.deviceToken) {
           await refreshDashboardInternal(win, pool)
         } else if (hasCompleteCoreSettings(settings)) {
-          await runSyncCycle({ fetchDashboard: true })
+          await runSyncCycle({ fetchDashboard: true, rerunIfInFlight: true })
         }
         await updateStatusBar()
         const snap = buildBroadcastSnapshot(buildSnapshot())
@@ -1104,7 +1249,7 @@ export function createWorkerActivation(deps: WorkerDependencies = {}) {
         accountResolver.clearCache()
         stateStore.resetForRescan(false)
         stateStore.save()
-        await runSyncCycle({ fetchDashboard: true })
+        await runSyncCycle({ fetchDashboard: true, rerunIfInFlight: true })
         return buildBroadcastSnapshot(buildSnapshot()) as unknown as JsonValue
       })
     )
@@ -1124,7 +1269,7 @@ export function createWorkerActivation(deps: WorkerDependencies = {}) {
     // 注册命令
     disposables.push(
       orca.commands.register('agy-quota.syncNow', async () => {
-        await runSyncCycle({ fetchDashboard: true })
+        await runSyncCycle({ fetchDashboard: true, rerunIfInFlight: true })
         const stats = stateStore.getStats()
         if (connectionStatus === 'connected') {
           return `AGY Quota 同步完成：已累计上报 ${stats.syncedUsageTotal} 条，本地跳过 ${stats.filteredCount} 条。`
@@ -1138,7 +1283,7 @@ export function createWorkerActivation(deps: WorkerDependencies = {}) {
 
     disposables.push(
       orca.commands.register('agy-quota.open', async () => {
-        await runSyncCycle({ fetchDashboard: true })
+        await runSyncCycle({ fetchDashboard: true, rerunIfInFlight: true })
         return '已在右侧栏刷新 AGY Quota 看板状态。'
       })
     )
@@ -1166,7 +1311,7 @@ export function createWorkerActivation(deps: WorkerDependencies = {}) {
             if (intervalChanged) restartPollTimer()
             if (statusBarChanged) await updateStatusBar()
             if (coreChanged || pausedChanged) {
-              await runSyncCycle({ fetchDashboard: true })
+              await runSyncCycle({ fetchDashboard: true, rerunIfInFlight: true })
             } else {
               broadcastState()
             }

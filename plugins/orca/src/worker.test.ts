@@ -141,6 +141,8 @@ function createFakeServer() {
   let failIngest = false
   let strictAccountMatch = true
   let tokenSeq = 0
+  let dashboardSeq = 0
+  let beforeIngestHook: (() => Promise<void>) | null = null
   const uploadedUsageKeys = new Set<string>()
   const activeTokens = new Map<string, { email: string; name: string }>()
 
@@ -211,6 +213,11 @@ function createFakeServer() {
     }
 
     if (urlObj.pathname === '/api/ingest' && req.method === 'POST') {
+      if (beforeIngestHook) {
+        const hook = beforeIngestHook
+        beforeIngestHook = null
+        await hook()
+      }
       if (failIngest) {
         throw new Error('simulated network offline')
       }
@@ -238,9 +245,11 @@ function createFakeServer() {
     }
 
     if (urlObj.pathname === '/api/dashboard' && req.method === 'GET') {
+      dashboardSeq += 1
       const dash = makeMockDashboard(member.email, member.name)
       dash.window = urlObj.searchParams.get('window') || '7d'
       dash.pool = urlObj.searchParams.get('pool') || 'all'
+      dash.team.total_cost_usd = 42.5 + dashboardSeq
       return { status: 200, body: JSON.stringify(dash) }
     }
 
@@ -256,6 +265,9 @@ function createFakeServer() {
     },
     setStrict(v: boolean) {
       strictAccountMatch = v
+    },
+    setNextIngestHook(hook: (() => Promise<void>) | null) {
+      beforeIngestHook = hook
     }
   }
 }
@@ -746,12 +758,374 @@ test('连续轮询值未变化不重复调用 storage.set，值真正变化时�
       assert.equal(countByKey(STORAGE_AUTH_KEY), 2)
 
       // 5. 面板偏好相同值重复请求不重复写盘，切换窗口/池子后正常写盘
+      await worker.request('quota.fetchDashboard', { window: '7d', pool: 'all' })
+      assert.equal(countByKey(STORAGE_PANEL_PREFS_KEY), 0)
       await worker.request('quota.fetchDashboard', { window: '5h', pool: 'gemini' })
       assert.equal(countByKey(STORAGE_PANEL_PREFS_KEY), 1)
       await worker.request('quota.fetchDashboard', { window: '5h', pool: 'gemini' })
       assert.equal(countByKey(STORAGE_PANEL_PREFS_KEY), 1)
       await worker.request('quota.fetchDashboard', { window: '7d', pool: 'all' })
       assert.equal(countByKey(STORAGE_PANEL_PREFS_KEY), 2)
+    } finally {
+      await worker.deactivate()
+    }
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('quota.getState 在缓存超 5s 后自动刷新并广播最新看板，5s 内命中缓存不重复请求', async () => {
+  const dir = makeTempDir('agy-quota-getstate-ttl-')
+  try {
+    const fake = createFakeServer()
+    const stateFile = path.join(dir, 'orca-plugin-state.json')
+    let currentNow = cstTimeMs(2026, 12, 25, 10, 0, 0)
+
+    const host = mockHost({
+      capabilities: ['storage:own', 'settings:own'],
+      settings: {
+        serverUrl: 'quota.example.com',
+        carpoolCode: 'AGY-ABCD-2345-WXYZ',
+        email: 'alice@gmail.com',
+        syncIntervalSec: 15,
+        paused: false,
+        statusBarEnabled: false
+      }
+    })
+
+    const postedStates: WorkerStatusSnapshot[] = []
+    const storageSetCalls: Array<{ key: string; value: unknown }> = []
+    const baseActivate = createWorkerActivation({
+      transport: fake.transport,
+      sourceRoots: [],
+      appStoragePath: path.join(dir, 'missing-app-storage.json'),
+      stateFilePath: stateFile,
+      tzOffsetMinutes: CST_OFFSET_MIN,
+      nowMs: () => currentNow,
+      autoStartBackground: false
+    })
+
+    const worker = await mountWorker(
+      {
+        default: async (orca) => {
+          const origPost = orca.panels.post.bind(orca.panels)
+          const origSet = orca.storage.set.bind(orca.storage)
+          return baseActivate({
+            ...orca,
+            panels: {
+              ...orca.panels,
+              post: (channel, payload) => {
+                if (channel === 'quota.state') {
+                  postedStates.push(payload as unknown as WorkerStatusSnapshot)
+                }
+                return origPost(channel, payload)
+              }
+            },
+            storage: {
+              ...orca.storage,
+              set: async (key, value) => {
+                storageSetCalls.push({ key, value })
+                return origSet(key, value)
+              }
+            }
+          })
+        },
+        deactivate
+      },
+      { host }
+    )
+
+    try {
+      const dashCount = () => fake.requests.filter((r) => r.url.includes('/api/dashboard')).length
+
+      // 1. 首次同步拉取第 1 版看板（total_cost_usd = 43.5）
+      const initial = (await worker.request('quota.syncNow')) as WorkerStatusSnapshot
+      assert.equal(dashCount(), 1)
+      assert.equal(initial.dashboard?.team.total_cost_usd, 43.5)
+      const storageWritesAfterInit = storageSetCalls.length
+
+      // 2. 4.999 秒内重开侧栏调用 quota.getState -> 命中缓存，不重复请求 /api/dashboard
+      currentNow += 4_999
+      const cachedSnap = (await worker.request('quota.getState')) as WorkerStatusSnapshot
+      await new Promise((r) => setTimeout(r, 20))
+      assert.equal(dashCount(), 1)
+      assert.equal(cachedSnap.dashboard?.team.total_cost_usd, 43.5)
+
+      // 3. 满 5 秒后重开侧栏调用 quota.getState -> 立即异步拉取最新看板并广播 quota.state
+      const postsBefore = postedStates.length
+      currentNow += 1
+      await worker.request('quota.getState')
+      for (let i = 0; i < 30; i++) {
+        if (postedStates.length > postsBefore && dashCount() >= 2) break
+        await new Promise((r) => setTimeout(r, 15))
+      }
+      assert.equal(dashCount(), 2)
+      assert.ok(postedStates.length > postsBefore, '过期刷新后应广播最新 quota.state')
+      assert.equal(postedStates[postedStates.length - 1].dashboard?.team.total_cost_usd, 44.5)
+
+      // 4. 刚刷新完紧接着再调用 quota.getState -> 5s 内命中新缓存，不重复请求且零额外 storage.set
+      const freshSnap = (await worker.request('quota.getState')) as WorkerStatusSnapshot
+      await new Promise((r) => setTimeout(r, 20))
+      assert.equal(dashCount(), 2)
+      assert.equal(freshSnap.dashboard?.team.total_cost_usd, 44.5)
+      assert.equal(storageSetCalls.length, storageWritesAfterInit)
+    } finally {
+      await worker.deactivate()
+    }
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('quota.syncNow 并发命中 syncInFlight 时合并补跑一轮完整同步而不被吞掉', async () => {
+  const dir = makeTempDir('agy-quota-syncnow-coalesce-')
+  try {
+    const orcaRoot = path.join(dir, 'agy-sessions')
+    const sessDir = path.join(orcaRoot, 'sess-coalesce')
+    const logDir = path.join(sessDir, 'log')
+    const convDir = path.join(sessDir, 'brain', 'conv-coalesce', '.system_generated', 'logs')
+    fs.mkdirSync(logDir, { recursive: true })
+    fs.mkdirSync(convDir, { recursive: true })
+
+    fs.writeFileSync(
+      path.join(logDir, 'acp-server-20261225_090000-1.log'),
+      'I1225 09:00:00.000000 1 server_oauth.go:385] applyAuthResult: email=alice@gmail.com\n',
+      'utf8'
+    )
+
+    const transcriptPath = path.join(convDir, 'transcript.jsonl')
+    const t1 = new Date(cstTimeMs(2026, 12, 25, 10, 0, 0)).toISOString()
+    const t2 = new Date(cstTimeMs(2026, 12, 25, 10, 1, 0)).toISOString()
+    fs.writeFileSync(
+      transcriptPath,
+      JSON.stringify({
+        step_index: 1,
+        type: 'PLANNER_RESPONSE',
+        created_at: t1,
+        model: 'gemini-4-neon',
+        input_tokens: 500,
+        cache_read_tokens: 0,
+        output_tokens: 100
+      }) + '\n',
+      'utf8'
+    )
+
+    const fake = createFakeServer()
+    let notifyIngestEntered!: () => void
+    const ingestEntered = new Promise<void>((resolve) => {
+      notifyIngestEntered = resolve
+    })
+    let releaseFirstIngest!: () => void
+    const firstIngestGate = new Promise<void>((resolve) => {
+      releaseFirstIngest = resolve
+    })
+    fake.setNextIngestHook(async () => {
+      notifyIngestEntered()
+      await firstIngestGate
+    })
+
+    const host = mockHost({
+      capabilities: ['storage:own', 'settings:own'],
+      settings: {
+        serverUrl: 'quota.example.com',
+        carpoolCode: 'AGY-ABCD-2345-WXYZ',
+        email: 'alice@gmail.com',
+        syncIntervalSec: 15,
+        paused: false,
+        statusBarEnabled: false
+      }
+    })
+
+    const worker = await mountWorker(
+      {
+        default: createWorkerActivation({
+          transport: fake.transport,
+          sourceRoots: [{ kind: 'orca_sessions', label: 'Orca', path: orcaRoot }],
+          appStoragePath: path.join(dir, 'missing-app-storage.json'),
+          stateFilePath: path.join(dir, 'state.json'),
+          tzOffsetMinutes: CST_OFFSET_MIN,
+          nowMs: () => cstTimeMs(2026, 12, 25, 10, 5, 0),
+          autoStartBackground: false
+        }),
+        deactivate
+      },
+      { host }
+    )
+
+    try {
+      // 1. 启动第 1 轮同步，停在 /api/ingest（此时 step_index=1 已被扫描）
+      const p1 = worker.request('quota.syncNow') as Promise<WorkerStatusSnapshot>
+      await ingestEntered
+
+      // 2. 在首轮 syncInFlight 期间磁盘新增 step_index=2，并并发触发两次手动 quota.syncNow
+      fs.appendFileSync(
+        transcriptPath,
+        JSON.stringify({
+          step_index: 2,
+          type: 'PLANNER_RESPONSE',
+          created_at: t2,
+          model: 'gemini-4-neon',
+          input_tokens: 800,
+          cache_read_tokens: 0,
+          output_tokens: 200
+        }) + '\n',
+        'utf8'
+      )
+      const p2 = worker.request('quota.syncNow') as Promise<WorkerStatusSnapshot>
+      const p3 = worker.request('quota.syncNow') as Promise<WorkerStatusSnapshot>
+
+      // 3. 放行第 1 轮同步，等待合并补跑完成
+      releaseFirstIngest()
+      const [, snap2, snap3] = await Promise.all([p1, p2, p3])
+
+      assert.equal(snap2.stats.syncedUsageTotal, 2)
+      assert.equal(snap3.stats.syncedUsageTotal, 2)
+      assert.equal(fake.uploadedUsageKeys.size, 2)
+      // 两次并发 syncNow 合并为 1 次补跑：总计 2 次 /api/ingest（首轮 + 1 次补跑）
+      const ingestReqs = fake.requests.filter((r) => r.url.endsWith('/api/ingest'))
+      assert.equal(ingestReqs.length, 2)
+      assert.equal((ingestReqs[0].body?.usage as unknown[]).length, 1)
+      assert.equal((ingestReqs[1].body?.usage as unknown[]).length, 1)
+      // 补跑同样拉取了最新看板
+      const dashReqs = fake.requests.filter((r) => r.url.includes('/api/dashboard'))
+      assert.equal(dashReqs.length, 2)
+    } finally {
+      await worker.deactivate()
+    }
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('后台轮询仅在真正上传新 usage 且距上次拉取超 5s 时顺带刷新并广播看板', async () => {
+  const dir = makeTempDir('agy-quota-bg-upload-refresh-')
+  try {
+    const orcaRoot = path.join(dir, 'agy-sessions')
+    const sessDir = path.join(orcaRoot, 'sess-bg')
+    const logDir = path.join(sessDir, 'log')
+    const convDir = path.join(sessDir, 'brain', 'conv-bg', '.system_generated', 'logs')
+    fs.mkdirSync(logDir, { recursive: true })
+    fs.mkdirSync(convDir, { recursive: true })
+
+    fs.writeFileSync(
+      path.join(logDir, 'acp-server-20261225_090000-1.log'),
+      'I1225 09:00:00.000000 1 server_oauth.go:385] applyAuthResult: email=alice@gmail.com\n',
+      'utf8'
+    )
+
+    const transcriptPath = path.join(convDir, 'transcript.jsonl')
+    const appendStep = (stepIndex: number, minOffset: number) => {
+      fs.appendFileSync(
+        transcriptPath,
+        JSON.stringify({
+          step_index: stepIndex,
+          type: 'PLANNER_RESPONSE',
+          created_at: new Date(cstTimeMs(2026, 12, 25, 10, minOffset, 0)).toISOString(),
+          model: 'gemini-4-neon',
+          input_tokens: 300,
+          cache_read_tokens: 0,
+          output_tokens: 60
+        }) + '\n',
+        'utf8'
+      )
+    }
+    appendStep(1, 0)
+
+    const fake = createFakeServer()
+    let currentNow = cstTimeMs(2026, 12, 25, 10, 10, 0)
+    const postedStates: WorkerStatusSnapshot[] = []
+    const storageSetCalls: Array<{ key: string; value: unknown }> = []
+
+    const host = mockHost({
+      capabilities: ['storage:own', 'settings:own'],
+      settings: {
+        serverUrl: 'quota.example.com',
+        carpoolCode: 'AGY-ABCD-2345-WXYZ',
+        email: 'alice@gmail.com',
+        syncIntervalSec: 15,
+        paused: false,
+        statusBarEnabled: false
+      }
+    })
+
+    const baseActivate = createWorkerActivation({
+      transport: fake.transport,
+      sourceRoots: [{ kind: 'orca_sessions', label: 'Orca', path: orcaRoot }],
+      appStoragePath: path.join(dir, 'missing-app-storage.json'),
+      stateFilePath: path.join(dir, 'state.json'),
+      tzOffsetMinutes: CST_OFFSET_MIN,
+      nowMs: () => currentNow,
+      autoStartBackground: true,
+      pollIntervalMsOverride: 25
+    })
+
+    const worker = await mountWorker(
+      {
+        default: async (orca) => {
+          const origPost = orca.panels.post.bind(orca.panels)
+          const origSet = orca.storage.set.bind(orca.storage)
+          return baseActivate({
+            ...orca,
+            panels: {
+              ...orca.panels,
+              post: (channel, payload) => {
+                if (channel === 'quota.state') {
+                  postedStates.push(payload as unknown as WorkerStatusSnapshot)
+                }
+                return origPost(channel, payload)
+              }
+            },
+            storage: {
+              ...orca.storage,
+              set: async (key, value) => {
+                storageSetCalls.push({ key, value })
+                return origSet(key, value)
+              }
+            }
+          })
+        },
+        deactivate
+      },
+      { host }
+    )
+
+    try {
+      const dashCount = () => fake.requests.filter((r) => r.url.includes('/api/dashboard')).length
+      const ingestCount = () => fake.requests.filter((r) => r.url.endsWith('/api/ingest')).length
+      const waitUntil = async (cond: () => boolean, label: string) => {
+        for (let i = 0; i < 80; i++) {
+          if (cond()) return
+          await new Promise((r) => setTimeout(r, 15))
+        }
+        assert.fail(`等待超时: ${label}`)
+      }
+
+      // 1. 首轮自动上车上传 step_index=1 并填充初始看板（第 1 次 /api/dashboard）
+      await waitUntil(() => fake.uploadedUsageKeys.size === 1 && dashCount() === 1, '首轮同步与看板填充')
+
+      // 2. 距上次拉取仅 2s（< 5s）时产生新上传：上报成功但受 5s 节流保护不重复拉取看板
+      currentNow += 2_000
+      appendStep(2, 1)
+      await waitUntil(() => fake.uploadedUsageKeys.size === 2, '第 2 条记录后台上报')
+      assert.equal(dashCount(), 1)
+
+      // 3. 推进时间超过 5s 但无新上传（uploaded=0）：后台空转轮询不拉取看板
+      currentNow += 15_000
+      const ingestsBeforeIdle = ingestCount()
+      await waitUntil(() => ingestCount() >= ingestsBeforeIdle + 2, '空闲轮询心跳')
+      assert.equal(dashCount(), 1)
+
+      // 4. 距上次拉取已超过 5s 且写入新 usage（uploaded > 0）：后台自动顺带刷新看板并广播
+      const postsBefore = postedStates.length
+      appendStep(3, 2)
+      await waitUntil(
+        () => fake.uploadedUsageKeys.size === 3 && dashCount() === 2 && postedStates.length > postsBefore,
+        '新上传触发后台看板刷新与广播'
+      )
+      assert.equal(dashCount(), 2)
+      assert.equal(postedStates[postedStates.length - 1].dashboard?.team.total_cost_usd, 44.5)
+      // 整个后台自动刷新过程绝不产生多余 storage.set 写入（仅首轮 join 写入 1 次 auth）
+      assert.equal(storageSetCalls.length, 1)
     } finally {
       await worker.deactivate()
     }

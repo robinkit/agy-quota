@@ -10,8 +10,12 @@ import {
   type DashboardWindow,
   type MemberCard,
   type PluginSettings,
-  type PoolSummary
+  type PoolSummary,
+  type WorkerStatusSnapshot
 } from './protocol.ts'
+
+export const PANEL_POLL_INTERVAL_MS = 20_000
+export const PANEL_VISIBILITY_THROTTLE_MS = 5_000
 
 export const WINDOW_OPTIONS: ReadonlyArray<{ value: DashboardWindow; label: string }> = [
   { value: '5h', label: '5h' },
@@ -319,4 +323,155 @@ export function validateCoreConfigForm(input: {
 
 export function shouldAutoExpandConfig(settings: PluginSettings, status: ConnectionState): boolean {
   return status === 'unconfigured' || !settings.serverUrl || !settings.carpoolCode || !settings.email
+}
+
+export interface PanelPollEligibilityInput {
+  snapshot: WorkerStatusSnapshot | null
+  configOpen: boolean
+  saving: boolean
+  syncing: boolean
+  fetchingDashboard: boolean
+}
+
+/**
+ * 判断面板当前是否满足轻量自动刷新条件：
+ * - 已连接（或曾持有凭据短暂异常），未配置或初次连接中不空转；
+ * - 处于看板视图（不在配置编辑表单中，避免打断输入）；
+ * - 当前无保存/同步/看板请求进行中。
+ */
+export function isPanelDashboardRefreshEligible(input: PanelPollEligibilityInput): boolean {
+  const { snapshot, configOpen, saving, syncing, fetchingDashboard } = input
+  if (!snapshot || configOpen || saving || syncing || fetchingDashboard) {
+    return false
+  }
+  const status = snapshot.connection.status
+  if (status === 'connected') return true
+  if (status === 'error' && Boolean(snapshot.connection.tokenPrefix)) return true
+  return false
+}
+
+export interface PanelAutoRefreshOptions {
+  intervalMs?: number
+  visibilityThrottleMs?: number
+  nowMs?: () => number
+  isHidden: () => boolean
+  canRefresh: () => boolean
+  onRefresh: () => Promise<boolean>
+  setIntervalFn?: (cb: () => void, ms: number) => ReturnType<typeof setInterval>
+  clearIntervalFn?: (id: ReturnType<typeof setInterval>) => void
+}
+
+export interface PanelAutoRefreshController {
+  start(): void
+  dispose(): void
+  markDashboardSynced(timestampMs?: number): void
+  handleVisibilityChange(): void
+  handleFocus(): void
+  isTimerRunning(): boolean
+}
+
+/**
+ * 面板可见态自动刷新控制器（对齐 Magpie 20s 轮询，隐藏零空转，切回/聚焦 5s 节流即时刷新）。
+ */
+export function createPanelAutoRefreshController(
+  options: PanelAutoRefreshOptions
+): PanelAutoRefreshController {
+  const intervalMs = options.intervalMs ?? PANEL_POLL_INTERVAL_MS
+  const visibilityThrottleMs = options.visibilityThrottleMs ?? PANEL_VISIBILITY_THROTTLE_MS
+  const nowMs = options.nowMs ?? (() => Date.now())
+  const setIntervalFn = options.setIntervalFn ?? ((cb, ms) => setInterval(cb, ms))
+  const clearIntervalFn = options.clearIntervalFn ?? ((id) => clearInterval(id))
+
+  let timer: ReturnType<typeof setInterval> | null = null
+  let disposed = false
+  let inFlight = false
+  let lastSuccessAtMs: number | null = null
+  let lastTriggerAtMs: number | null = null
+
+  function stopTimer(): void {
+    if (timer !== null) {
+      clearIntervalFn(timer)
+      timer = null
+    }
+  }
+
+  function startTimer(): void {
+    if (disposed || options.isHidden()) return
+    if (timer !== null) return
+    timer = setIntervalFn(() => {
+      if (disposed || options.isHidden()) return
+      void triggerRefresh('poll')
+    }, intervalMs)
+  }
+
+  async function triggerRefresh(reason: 'poll' | 'visibility' | 'focus'): Promise<void> {
+    if (disposed || inFlight || options.isHidden() || !options.canRefresh()) {
+      return
+    }
+    const now = nowMs()
+    if (reason === 'visibility' || reason === 'focus') {
+      const lastRef =
+        lastSuccessAtMs !== null && lastTriggerAtMs !== null
+          ? Math.max(lastSuccessAtMs, lastTriggerAtMs)
+          : (lastSuccessAtMs ?? lastTriggerAtMs)
+      if (lastRef !== null && now - lastRef < visibilityThrottleMs) {
+        return
+      }
+    } else if (lastSuccessAtMs !== null && now - lastSuccessAtMs < visibilityThrottleMs) {
+      // 刚完成一次看板刷新（如切换筛选或刚切回可见）5 秒内不重复打满轮询
+      return
+    }
+
+    inFlight = true
+    lastTriggerAtMs = now
+    try {
+      const ok = await options.onRefresh()
+      if (!disposed && ok) {
+        lastSuccessAtMs = nowMs()
+      }
+    } catch {
+      // 后台自动刷新异常静默忽略，等待下次周期
+    } finally {
+      inFlight = false
+    }
+  }
+
+  return {
+    start() {
+      if (disposed) return
+      if (options.isHidden()) {
+        stopTimer()
+      } else {
+        startTimer()
+      }
+    },
+    dispose() {
+      disposed = true
+      stopTimer()
+    },
+    markDashboardSynced(timestampMs?: number) {
+      const ts =
+        typeof timestampMs === 'number' && Number.isFinite(timestampMs) ? timestampMs : nowMs()
+      if (lastSuccessAtMs === null || ts >= lastSuccessAtMs) {
+        lastSuccessAtMs = ts
+      }
+    },
+    handleVisibilityChange() {
+      if (disposed) return
+      if (options.isHidden()) {
+        stopTimer()
+        return
+      }
+      startTimer()
+      void triggerRefresh('visibility')
+    },
+    handleFocus() {
+      if (disposed || options.isHidden()) return
+      startTimer()
+      void triggerRefresh('focus')
+    },
+    isTimerRunning() {
+      return timer !== null
+    }
+  }
 }

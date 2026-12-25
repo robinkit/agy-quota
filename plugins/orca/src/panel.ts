@@ -2,6 +2,7 @@
 import type {} from 'orca/frame'
 import {
   clampProgressPct,
+  createPanelAutoRefreshController,
   formatAccountMatchBanner,
   formatConnectionBadge,
   formatHeartbeatLabel,
@@ -12,12 +13,16 @@ import {
   formatSelfFocusTitle,
   formatUsd,
   formatUsdCompact,
+  isPanelDashboardRefreshEligible,
+  PANEL_POLL_INTERVAL_MS,
+  PANEL_VISIBILITY_THROTTLE_MS,
   POOL_OPTIONS,
   resolveMemberEffectiveQuota,
   resolveProgressTone,
   shouldAutoExpandConfig,
   validateCoreConfigForm,
-  WINDOW_OPTIONS
+  WINDOW_OPTIONS,
+  type PanelAutoRefreshController
 } from './panel-state.ts'
 import { PANEL_CSS } from './panel-styles.ts'
 import {
@@ -74,6 +79,8 @@ const uiState = {
 let rootEl: HTMLDivElement | null = null
 let noticeTimer: ReturnType<typeof setTimeout> | null = null
 let domAbortController: AbortController | null = null
+let autoRefreshController: PanelAutoRefreshController | null = null
+let pendingFilterRequest: { win: DashboardWindow; pool: DashboardPool } | null = null
 let orcaDisposables: Array<{ dispose(): void }> = []
 
 function showNotice(text: string, tone: 'ok' | 'err'): void {
@@ -87,6 +94,8 @@ function showNotice(text: string, tone: 'ok' | 'err'): void {
 }
 
 function applySnapshot(next: WorkerStatusSnapshot): void {
+  const prevDashboardAt = uiState.snapshot?.connection.lastDashboardAt ?? ''
+  const hadDashboard = Boolean(uiState.snapshot?.dashboard)
   uiState.snapshot = next
   uiState.loading = false
   if (!uiState.draftDirty) {
@@ -94,6 +103,13 @@ function applySnapshot(next: WorkerStatusSnapshot): void {
   }
   if (!uiState.configTouchedByUser) {
     uiState.configOpen = shouldAutoExpandConfig(next.settings, next.connection.status)
+  }
+  if (
+    next.dashboard &&
+    !next.dashboardError &&
+    (!hadDashboard || next.connection.lastDashboardAt !== prevDashboardAt)
+  ) {
+    autoRefreshController?.markDashboardSynced()
   }
   // 兜底：若已自动连上车队但首屏尚无看板数据，自动拉取一次，无需手动点击「同步」
   if (
@@ -230,25 +246,67 @@ async function handleTogglePaused(): Promise<void> {
   }
 }
 
-async function handleFilterChange(win: DashboardWindow, pool: DashboardPool): Promise<void> {
-  if (uiState.fetchingDashboard) return
-  uiState.fetchingDashboard = true
-  if (uiState.snapshot) {
-    uiState.snapshot = { ...uiState.snapshot, dashboardWindow: win, dashboardPool: pool }
+async function requestDashboard(
+  win: DashboardWindow,
+  pool: DashboardPool,
+  options: { silent: boolean }
+): Promise<boolean> {
+  if (uiState.fetchingDashboard) {
+    if (!options.silent) {
+      pendingFilterRequest = { win, pool }
+    }
+    return false
   }
-  render()
+  uiState.fetchingDashboard = true
+  if (!options.silent) {
+    if (uiState.snapshot) {
+      uiState.snapshot = { ...uiState.snapshot, dashboardWindow: win, dashboardPool: pool }
+    }
+    render()
+  }
+  let ok = false
   try {
     const snap = (await window.orca.plugin.request('quota.fetchDashboard', {
       window: win,
       pool
     })) as unknown as WorkerStatusSnapshot
     applySnapshot(snap)
+    ok = Boolean(snap.dashboard && !snap.dashboardError)
+    if (ok) {
+      autoRefreshController?.markDashboardSynced()
+    }
   } catch (err) {
-    showNotice(err instanceof Error ? err.message : '刷新看板失败', 'err')
+    if (!options.silent) {
+      showNotice(err instanceof Error ? err.message : '刷新看板失败', 'err')
+    }
   } finally {
     uiState.fetchingDashboard = false
-    render()
+    // 若静默轮询期间用户打开了配置表单，延后到收起配置后再渲染，避免打断表单输入焦点
+    if (!options.silent || !uiState.configOpen) {
+      render()
+    }
+    const nextFilter = pendingFilterRequest
+    pendingFilterRequest = null
+    if (
+      nextFilter &&
+      uiState.snapshot &&
+      (nextFilter.win !== uiState.snapshot.dashboardWindow ||
+        nextFilter.pool !== uiState.snapshot.dashboardPool)
+    ) {
+      void requestDashboard(nextFilter.win, nextFilter.pool, { silent: false })
+    }
   }
+  return ok
+}
+
+async function handleFilterChange(win: DashboardWindow, pool: DashboardPool): Promise<void> {
+  await requestDashboard(win, pool, { silent: false })
+}
+
+async function refreshDashboardSilently(): Promise<boolean> {
+  const snap = uiState.snapshot
+  if (!snap) return false
+  return requestDashboard(snap.dashboardWindow, snap.dashboardPool, { silent: true })
 }
 
 async function handleOpenWebDashboard(): Promise<void> {
@@ -998,6 +1056,9 @@ function bindEvents(signal: AbortSignal): void {
 }
 
 function cleanup(): void {
+  autoRefreshController?.dispose()
+  autoRefreshController = null
+  pendingFilterRequest = null
   if (noticeTimer) {
     clearTimeout(noticeTimer)
     noticeTimer = null
@@ -1026,6 +1087,36 @@ function bootstrap(): void {
   domAbortController = new AbortController()
   const { signal } = domAbortController
   bindEvents(signal)
+
+  autoRefreshController = createPanelAutoRefreshController({
+    intervalMs: PANEL_POLL_INTERVAL_MS,
+    visibilityThrottleMs: PANEL_VISIBILITY_THROTTLE_MS,
+    isHidden: () => document.hidden,
+    canRefresh: () =>
+      isPanelDashboardRefreshEligible({
+        snapshot: uiState.snapshot,
+        configOpen: uiState.configOpen,
+        saving: uiState.saving,
+        syncing: uiState.syncing,
+        fetchingDashboard: uiState.fetchingDashboard
+      }),
+    onRefresh: refreshDashboardSilently
+  })
+
+  document.addEventListener(
+    'visibilitychange',
+    () => {
+      autoRefreshController?.handleVisibilityChange()
+    },
+    { signal }
+  )
+  window.addEventListener(
+    'focus',
+    () => {
+      autoRefreshController?.handleFocus()
+    },
+    { signal }
+  )
   window.addEventListener('pagehide', cleanup, { signal })
   window.addEventListener('beforeunload', cleanup, { signal })
 
@@ -1040,7 +1131,10 @@ function bootstrap(): void {
   ]
 
   render()
+  autoRefreshController.start()
   void loadInitialState()
 }
 
-bootstrap()
+if (typeof document !== 'undefined' && typeof window !== 'undefined' && typeof window.orca !== 'undefined') {
+  bootstrap()
+}

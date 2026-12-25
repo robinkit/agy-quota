@@ -1,7 +1,12 @@
-// 面板状态纯函数与样式契约单元测试。
-import { assert, test } from 'orca/testing'
+// 面板状态纯函数、自动刷新控制器与样式契约单元测试。
+import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
+import { assert, mockHost, mountWorker, test } from 'orca/testing'
+import type { HttpRequestSpec, HttpResponseData, HttpTransport } from './api-client'
 import {
   clampProgressPct,
+  createPanelAutoRefreshController,
   formatAccountMatchBanner,
   formatConnectionBadge,
   formatHeartbeatLabel,
@@ -12,6 +17,9 @@ import {
   formatTokensCompact,
   formatUsd,
   formatUsdCompact,
+  isPanelDashboardRefreshEligible,
+  PANEL_POLL_INTERVAL_MS,
+  PANEL_VISIBILITY_THROTTLE_MS,
   POOL_OPTIONS,
   resolveMemberEffectiveQuota,
   resolveProgressTone,
@@ -19,7 +27,15 @@ import {
   validateCoreConfigForm
 } from './panel-state'
 import { PANEL_CSS } from './panel-styles'
-import { DEFAULT_SETTINGS, formatOfficialQuotaSummary, type MemberCard } from './protocol'
+import {
+  DEFAULT_SETTINGS,
+  formatOfficialQuotaSummary,
+  STORAGE_AUTH_KEY,
+  STORAGE_PANEL_PREFS_KEY,
+  type MemberCard,
+  type WorkerStatusSnapshot
+} from './protocol'
+import { createWorkerActivation, deactivate } from './worker'
 
 test('validateCoreConfigForm 正确校验并规范化 3 参数表单', () => {
   const ok = validateCoreConfigForm({
@@ -246,4 +262,362 @@ test('formatPoolFootLine 兼容手动周期起算时间与 <5% 低样本防抖�
   assert.ok(!normalLine.includes('起算'))
   assert.ok(!normalLine.includes('已用不足 5%'))
   assert.ok(normalLine.includes('全车已报 $20.00'))
+})
+
+test('isPanelDashboardRefreshEligible 准确门控配置态、未连接态与进行中请求', () => {
+  const baseSnap: WorkerStatusSnapshot = {
+    settings: {
+      ...DEFAULT_SETTINGS,
+      serverUrl: 'https://quota.example.com',
+      carpoolCode: 'AGY-ABCD-2345-WXYZ',
+      email: 'alice@gmail.com'
+    },
+    connection: {
+      status: 'connected',
+      error: '',
+      serverUrl: 'https://quota.example.com',
+      carpoolName: '测试车队',
+      memberName: 'Alice',
+      memberEmail: 'alice@gmail.com',
+      memberRole: 'member',
+      tokenPrefix: 'agy_dev_1234...',
+      strictAccountMatch: true,
+      paused: false,
+      lastScanAt: '',
+      lastSyncAt: '',
+      lastDashboardAt: ''
+    },
+    detectedAccount: { masked: 'al***@gmail.com', source: 'orca_log', matchStatus: 'matched' },
+    stats: { filesDiscovered: 0, pendingUsage: 0, syncedUsageTotal: 0, filteredCount: 0 },
+    dashboard: null,
+    dashboardWindow: '7d',
+    dashboardPool: 'all',
+    dashboardError: ''
+  }
+
+  assert.equal(
+    isPanelDashboardRefreshEligible({
+      snapshot: baseSnap,
+      configOpen: false,
+      saving: false,
+      syncing: false,
+      fetchingDashboard: false
+    }),
+    true
+  )
+  assert.equal(
+    isPanelDashboardRefreshEligible({
+      snapshot: baseSnap,
+      configOpen: true,
+      saving: false,
+      syncing: false,
+      fetchingDashboard: false
+    }),
+    false
+  )
+  assert.equal(
+    isPanelDashboardRefreshEligible({
+      snapshot: baseSnap,
+      configOpen: false,
+      saving: false,
+      syncing: false,
+      fetchingDashboard: true
+    }),
+    false
+  )
+  assert.equal(
+    isPanelDashboardRefreshEligible({
+      snapshot: { ...baseSnap, connection: { ...baseSnap.connection, status: 'unconfigured' } },
+      configOpen: false,
+      saving: false,
+      syncing: false,
+      fetchingDashboard: false
+    }),
+    false
+  )
+  assert.equal(
+    isPanelDashboardRefreshEligible({
+      snapshot: { ...baseSnap, connection: { ...baseSnap.connection, status: 'error', tokenPrefix: '' } },
+      configOpen: false,
+      saving: false,
+      syncing: false,
+      fetchingDashboard: false
+    }),
+    false
+  )
+  assert.equal(
+    isPanelDashboardRefreshEligible({
+      snapshot: { ...baseSnap, connection: { ...baseSnap.connection, status: 'error' } },
+      configOpen: false,
+      saving: false,
+      syncing: false,
+      fetchingDashboard: false
+    }),
+    true
+  )
+})
+
+test('面板可见时按 20s 轻量轮询、隐藏停止跳过、切回可见超 5s 即时刷新且零多余 storage.set', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-quota-panel-poll-'))
+  try {
+    let dashboardCalls = 0
+    let ingestCalls = 0
+    let currentNow = Date.UTC(2026, 11, 25, 2, 0, 0)
+
+    const transport: HttpTransport = async (req: HttpRequestSpec): Promise<HttpResponseData> => {
+      const urlObj = new URL(req.url)
+      if (urlObj.pathname === '/api/carpool/join') {
+        return {
+          status: 201,
+          body: JSON.stringify({
+            carpool: { id: 1, name: '家庭组', strict_account_match: true },
+            member: { id: 1, email: 'alice@gmail.com', name: 'Alice', role: 'member' },
+            device_token: 'agy_dev_panel_poll_token',
+            reclaimed: false
+          })
+        }
+      }
+      if (urlObj.pathname === '/api/agent/config') {
+        return {
+          status: 200,
+          body: JSON.stringify({
+            carpool_id: 1,
+            carpool_name: '家庭组',
+            member_name: 'Alice',
+            member_email: 'alice@gmail.com',
+            member_role: 'member',
+            bound_accounts: ['alice@gmail.com'],
+            bound_accounts_raw: 'alice@gmail.com',
+            bound_accounts_configured: true,
+            strict_account_match: true,
+            updated_at: '2026-12-25T02:00:00Z'
+          })
+        }
+      }
+      if (urlObj.pathname === '/api/ingest') {
+        ingestCalls += 1
+        return {
+          status: 200,
+          body: JSON.stringify({
+            ok: true,
+            carpool_name: '家庭组',
+            member_name: 'Alice',
+            member_email: 'alice@gmail.com',
+            usage_inserted: 0
+          })
+        }
+      }
+      if (urlObj.pathname === '/api/dashboard') {
+        dashboardCalls += 1
+        return {
+          status: 200,
+          body: JSON.stringify({
+            window: urlObj.searchParams.get('window') || '7d',
+            pool: urlObj.searchParams.get('pool') || 'all',
+            window_start: '2026-12-18T00:00:00Z',
+            window_end: '2026-12-25T00:00:00Z',
+            timezone: 'Asia/Shanghai (UTC+8)',
+            role: 'member',
+            is_owner: false,
+            can_manage_carpool: false,
+            carpool: {
+              id: 1,
+              name: '家庭组',
+              code_hint: 'AGY-****-WXYZ',
+              max_seats: 4,
+              used_seats: 2,
+              remaining_seats: 2,
+              locked: false,
+              strict_account_match: true
+            },
+            current_member: { id: 1, email: 'alice@gmail.com', name: 'Alice', role: 'member' },
+            team: {
+              total_cost_usd: 10 * dashboardCalls,
+              pool_cap_usd: 200,
+              cap_label: '7d',
+              usage_pct_of_cap: 5 * dashboardCalls,
+              input_tokens: 1000,
+              cache_read_tokens: 0,
+              output_tokens: 200,
+              cache_hit_rate: 0,
+              event_count: dashboardCalls,
+              enabled_members: 2,
+              pools: {}
+            },
+            members: []
+          })
+        }
+      }
+      return { status: 404, body: JSON.stringify({ error: 'not found' }) }
+    }
+
+    const host = mockHost({
+      capabilities: ['storage:own', 'settings:own'],
+      settings: {
+        serverUrl: 'quota.example.com',
+        carpoolCode: 'AGY-ABCD-2345-WXYZ',
+        email: 'alice@gmail.com',
+        syncIntervalSec: 15,
+        paused: false,
+        statusBarEnabled: false
+      }
+    })
+
+    const storageSetCalls: Array<{ key: string; value: unknown }> = []
+    const baseActivate = createWorkerActivation({
+      transport,
+      sourceRoots: [],
+      appStoragePath: path.join(dir, 'missing-app-storage.json'),
+      stateFilePath: path.join(dir, 'state.json'),
+      tzOffsetMinutes: 0,
+      nowMs: () => currentNow,
+      autoStartBackground: false
+    })
+
+    const worker = await mountWorker(
+      {
+        default: async (orca) => {
+          const origSet = orca.storage.set.bind(orca.storage)
+          return baseActivate({
+            ...orca,
+            storage: {
+              ...orca.storage,
+              set: async (key, value) => {
+                storageSetCalls.push({ key, value })
+                return origSet(key, value)
+              }
+            }
+          })
+        },
+        deactivate
+      },
+      { host }
+    )
+
+    try {
+      // 1. 首次同步完成上车与首屏看板（join 写入 1 次 auth，panelPrefs 0 次写入）
+      let latestSnap = (await worker.request('quota.syncNow')) as WorkerStatusSnapshot
+      assert.equal(dashboardCalls, 1)
+      assert.equal(ingestCalls, 1)
+      assert.equal(storageSetCalls.filter((c) => c.key === STORAGE_AUTH_KEY).length, 1)
+      assert.equal(storageSetCalls.filter((c) => c.key === STORAGE_PANEL_PREFS_KEY).length, 0)
+
+      // 2. 用可控虚拟定时器与真实 Worker 联动测试面板自动刷新控制器
+      let hidden = false
+      let configOpen = false
+      let fetchingDashboard = false
+      let registeredIntervalMs = 0
+      let intervalCb: (() => void) | null = null
+      let fakeTimerSeq = 0
+      const activeTimers = new Set<number>()
+
+      const flushMicrotasks = async () => {
+        for (let i = 0; i < 6; i++) {
+          await new Promise((r) => setTimeout(r, 5))
+        }
+      }
+
+      const controller = createPanelAutoRefreshController({
+        intervalMs: PANEL_POLL_INTERVAL_MS,
+        visibilityThrottleMs: PANEL_VISIBILITY_THROTTLE_MS,
+        nowMs: () => currentNow,
+        isHidden: () => hidden,
+        canRefresh: () =>
+          isPanelDashboardRefreshEligible({
+            snapshot: latestSnap,
+            configOpen,
+            saving: false,
+            syncing: false,
+            fetchingDashboard
+          }),
+        onRefresh: async () => {
+          fetchingDashboard = true
+          try {
+            latestSnap = (await worker.request('quota.fetchDashboard', {
+              window: latestSnap.dashboardWindow,
+              pool: latestSnap.dashboardPool
+            })) as WorkerStatusSnapshot
+            return Boolean(latestSnap.dashboard && !latestSnap.dashboardError)
+          } finally {
+            fetchingDashboard = false
+          }
+        },
+        setIntervalFn: (cb, ms) => {
+          registeredIntervalMs = ms
+          intervalCb = cb
+          fakeTimerSeq += 1
+          activeTimers.add(fakeTimerSeq)
+          return fakeTimerSeq as unknown as ReturnType<typeof setInterval>
+        },
+        clearIntervalFn: (id) => {
+          activeTimers.delete(id as unknown as number)
+          intervalCb = null
+        }
+      })
+
+      controller.markDashboardSynced(currentNow)
+      controller.start()
+      assert.equal(registeredIntervalMs, 20_000)
+      assert.equal(controller.isTimerRunning(), true)
+
+      // 3. 面板可见且满 20s -> 轻量拉取 quota.fetchDashboard（不触发 syncNow / ingest）
+      currentNow += 20_000
+      intervalCb?.()
+      await flushMicrotasks()
+      assert.equal(dashboardCalls, 2)
+      assert.equal(ingestCalls, 1)
+      assert.equal(latestSnap.dashboard?.team.total_cost_usd, 20)
+
+      // 4. 页面隐藏时停止定时器（零空转）
+      hidden = true
+      controller.handleVisibilityChange()
+      assert.equal(controller.isTimerRunning(), false)
+      assert.equal(activeTimers.size, 0)
+
+      // 5. 距上次成功拉取仅 3 秒后切回可见（未超 5s 节流）-> 重启定时器，但不重复发请求
+      currentNow += 3_000
+      hidden = false
+      controller.handleVisibilityChange()
+      await flushMicrotasks()
+      assert.equal(controller.isTimerRunning(), true)
+      assert.equal(dashboardCalls, 2)
+
+      // 6. 隐藏并超过 5s 后切回可见，且紧接 focus -> 仅触发 1 次即时刷新（5s 防抖防连发）
+      hidden = true
+      controller.handleVisibilityChange()
+      currentNow += 6_000
+      hidden = false
+      controller.handleVisibilityChange()
+      controller.handleFocus()
+      await flushMicrotasks()
+      assert.equal(dashboardCalls, 3)
+      assert.equal(latestSnap.dashboard?.team.total_cost_usd, 30)
+
+      // 7. 配置编辑表单展开时跳过 20s 轮询，不打断输入
+      configOpen = true
+      currentNow += 20_000
+      intervalCb?.()
+      await flushMicrotasks()
+      assert.equal(dashboardCalls, 3)
+      configOpen = false
+
+      // 8. 卸载清理停止定时器且后续事件全部忽略
+      controller.dispose()
+      assert.equal(controller.isTimerRunning(), false)
+      currentNow += 30_000
+      controller.handleVisibilityChange()
+      controller.handleFocus()
+      await flushMicrotasks()
+      assert.equal(dashboardCalls, 3)
+
+      // 9. 全程 20s 轮询与切回刷新绝不产生多余 storage.set 写入，且绝不触发全量 syncNow
+      assert.equal(ingestCalls, 1)
+      assert.equal(storageSetCalls.filter((c) => c.key === STORAGE_AUTH_KEY).length, 1)
+      assert.equal(storageSetCalls.filter((c) => c.key === STORAGE_PANEL_PREFS_KEY).length, 0)
+    } finally {
+      await worker.deactivate()
+    }
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true })
+  }
 })
