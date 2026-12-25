@@ -90,7 +90,7 @@ func TestDeviceDeduplicationSecondaryIsolationZombieExpiryAndBackfill(t *testing
 	tokMagpie := joinWithDevice("alice@gmail.com", "magpie-plugin", primaryDevID)
 
 	ingest(tokGo, map[string]any{
-		"agent_version":          "0.6.0",
+		"agent_version":          "0.6.1",
 		"agent_os":               "windows/amd64",
 		"device_id":              primaryDevID,
 		"detected_account_match": true,
@@ -106,7 +106,7 @@ func TestDeviceDeduplicationSecondaryIsolationZombieExpiryAndBackfill(t *testing
 		},
 	})
 	ingest(tokOrca, map[string]any{
-		"agent_version":          "orca-plugin/0.6.0",
+		"agent_version":          "orca-plugin/0.6.1",
 		"agent_os":               "windows/amd64",
 		"device_id":              primaryDevID,
 		"detected_account_match": true,
@@ -114,7 +114,7 @@ func TestDeviceDeduplicationSecondaryIsolationZombieExpiryAndBackfill(t *testing
 		"usage":                  []scanner.UsageRecord{},
 	})
 	ingest(tokMagpie, map[string]any{
-		"agent_version":          "magpie-plugin/0.6.0",
+		"agent_version":          "magpie-plugin/0.6.1",
 		"agent_os":               "win32/x64",
 		"device_id":              primaryDevID,
 		"detected_account_match": true,
@@ -144,14 +144,14 @@ func TestDeviceDeduplicationSecondaryIsolationZombieExpiryAndBackfill(t *testing
 
 	currentNow = currentNow.Add(2 * time.Minute)
 	ingest(tokSub1, map[string]any{
-		"agent_version":          "magpie-plugin/0.6.0",
+		"agent_version":          "magpie-plugin/0.6.1",
 		"agent_os":               "darwin/arm64",
 		"device_id":              subDev1,
 		"detected_account_match": false,
 		"usage":                  []scanner.UsageRecord{},
 	})
 	ingest(tokSub2, map[string]any{
-		"agent_version":          "magpie-plugin/0.6.0",
+		"agent_version":          "magpie-plugin/0.6.1",
 		"agent_os":               "linux/amd64",
 		"device_id":              subDev2,
 		"detected_account_match": false,
@@ -183,7 +183,7 @@ func TestDeviceDeduplicationSecondaryIsolationZombieExpiryAndBackfill(t *testing
 	}
 
 	ingest(tokLegacyClient, map[string]any{
-		"agent_version":          "0.6.0",
+		"agent_version":          "0.6.1",
 		"agent_os":               "windows/amd64",
 		"device_id":              primaryDevID,
 		"detected_account_match": true,
@@ -214,7 +214,7 @@ func TestDeviceDeduplicationSecondaryIsolationZombieExpiryAndBackfill(t *testing
 	const secondWorkstation = "1122334455667788"
 	tokSecondPC := joinWithDevice("alice@gmail.com", "orca-plugin", secondWorkstation)
 	ingest(tokSecondPC, map[string]any{
-		"agent_version":          "orca-plugin/0.6.0",
+		"agent_version":          "orca-plugin/0.6.1",
 		"agent_os":               "darwin/arm64",
 		"device_id":              secondWorkstation,
 		"detected_account_match": true,
@@ -235,7 +235,7 @@ func TestDeviceDeduplicationSecondaryIsolationZombieExpiryAndBackfill(t *testing
 	}
 
 	ingest(tokSecondPC, map[string]any{
-		"agent_version":          "orca-plugin/0.6.0",
+		"agent_version":          "orca-plugin/0.6.1",
 		"agent_os":               "darwin/arm64",
 		"device_id":              secondWorkstation,
 		"detected_account_match": true,
@@ -250,7 +250,7 @@ func TestDeviceDeduplicationSecondaryIsolationZombieExpiryAndBackfill(t *testing
 	// 6. 超过 10 分钟无已匹配主设备活跃后，未匹配副机再上报时允许如实反映当前不匹配状态
 	currentNow = currentNow.Add(15 * time.Minute)
 	ingest(tokSub1, map[string]any{
-		"agent_version":          "magpie-plugin/0.6.0",
+		"agent_version":          "magpie-plugin/0.6.1",
 		"agent_os":               "darwin/arm64",
 		"device_id":              subDev1,
 		"detected_account_match": false,
