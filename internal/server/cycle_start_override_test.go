@@ -188,12 +188,12 @@ func TestCycleStartOverrideDualPoolIsolationAutoExpireAndLowSampleGuard(t *testi
 			t.Fatalf("update gemini snap want 200, got %d", r.StatusCode)
 		}
 	}
-	// 剩余 95.1% -> 已用 4.9% < 5% -> 依然低样本
+	// 剩余 95.1% -> 已用 4.9% < 5% -> 依然低样本（且单池筛选下 Team.ImpliedPoolUSD 也为 nil，兼容未升级的 0.6.0 插件）
 	updateGemSnap(0.951, fixedNow.Add(-2*time.Minute), resetTime)
 	dashLow49 := fetchDashboard(t, ts.URL+"/api/dashboard?window=7d&pool=gemini", tokA)
 	g49 := dashLow49.Team.Pools[pricing.PoolGemini]
-	if !g49.ImpliedPoolLowSample || g49.ImpliedPoolUSD != nil || g49.CapSource != "reference" {
-		t.Fatalf("4.9%% used must stay low_sample, got %+v", g49)
+	if !g49.ImpliedPoolLowSample || g49.ImpliedPoolUSD != nil || g49.CapSource != "reference" || dashLow49.Team.ImpliedPoolUSD != nil || dashLow49.Team.EffectiveCapSource != "reference" {
+		t.Fatalf("4.9%% used must stay low_sample without implied_pool_usd, got pool=%+v team=%+v", g49, dashLow49.Team)
 	}
 	// 剩余 95.0% -> 已用 5.0% >= 5% -> 启用实测满池 = $20 / 0.05 = $400
 	updateGemSnap(0.950, fixedNow.Add(-1*time.Minute), resetTime)

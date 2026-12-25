@@ -962,23 +962,38 @@ func TestStaticAssetsNoCacheHeadersAndVersionedAssetQueries(t *testing.T) {
 		}
 
 		text := string(body)
+		extractAssetVer := func(src, prefix, quote string) string {
+			idx := strings.Index(src, prefix)
+			if idx < 0 {
+				return ""
+			}
+			rest := src[idx+len(prefix):]
+			end := strings.Index(rest, quote)
+			if end < 0 {
+				return ""
+			}
+			return rest[:end]
+		}
+		isValidAssetVer := func(got string) bool {
+			return got == v || strings.HasPrefix(got, v+"-")
+		}
 		switch p {
 		case "/":
-			wantCSS := `href="/static/css/style.css?v=` + v + `"`
-			wantJS := `src="/static/js/server.js?v=` + v + `"`
-			if !strings.Contains(text, wantCSS) {
-				t.Fatalf("index.html missing versioned CSS ref %s", wantCSS)
+			cssVer := extractAssetVer(text, `href="/static/css/style.css?v=`, `"`)
+			jsVer := extractAssetVer(text, `src="/static/js/server.js?v=`, `"`)
+			if !isValidAssetVer(cssVer) {
+				t.Fatalf("index.html missing versioned CSS ref starting with %s, got %q", v, cssVer)
 			}
-			if !strings.Contains(text, wantJS) {
-				t.Fatalf("index.html missing versioned JS ref %s", wantJS)
+			if !isValidAssetVer(jsVer) || jsVer != cssVer {
+				t.Fatalf("index.html JS ref version mismatch: css=%q js=%q", cssVer, jsVer)
 			}
 			if !strings.Contains(text, `id="boot-view"`) {
 				t.Fatalf("index.html missing anti-blank boot-view fallback")
 			}
 		case "/static/js/server.js":
-			wantImport := `'/static/js/utils.js?v=` + v + `'`
-			if !strings.Contains(text, wantImport) {
-				t.Fatalf("server.js missing versioned utils.js import %s", wantImport)
+			utilsVer := extractAssetVer(text, `'/static/js/utils.js?v=`, `'`)
+			if !isValidAssetVer(utilsVer) {
+				t.Fatalf("server.js missing versioned utils.js import starting with %s, got %q", v, utilsVer)
 			}
 		}
 	}
