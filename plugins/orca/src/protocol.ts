@@ -9,6 +9,7 @@ export const STORAGE_PANEL_PREFS_KEY = 'agyQuota.panelPrefs.v1'
 
 export type DashboardWindow = '5h' | '7d' | 'today' | '30d'
 export type DashboardPool = 'all' | 'gemini' | 'claude_gpt'
+export type DisplayMode = 'remaining' | 'used'
 
 /** 插件设置项（与 orca-plugin.json contributes.settings 严格对齐）。 */
 export interface PluginSettings {
@@ -233,6 +234,7 @@ export interface WorkerStatusSnapshot {
   dashboard: DashboardResponse | null
   dashboardWindow: DashboardWindow
   dashboardPool: DashboardPool
+  displayMode: DisplayMode
   dashboardError: string
 }
 
@@ -280,6 +282,10 @@ export function formatOfficialQuotaSummary(records: readonly OfficialQuotaWire[]
 export interface FetchDashboardInput {
   window: DashboardWindow
   pool: DashboardPool
+}
+
+export interface SetDisplayModeInput {
+  displayMode: DisplayMode
 }
 
 /**
@@ -404,4 +410,8 @@ export function normalizeDashboardWindow(raw: unknown): DashboardWindow {
 export function normalizeDashboardPool(raw: unknown): DashboardPool {
   if (raw === 'all' || raw === 'gemini' || raw === 'claude_gpt') return raw
   return 'all'
+}
+
+export function normalizeDisplayMode(raw: unknown): DisplayMode {
+  return raw === 'used' ? 'used' : 'remaining'
 }

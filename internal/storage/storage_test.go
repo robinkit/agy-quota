@@ -105,7 +105,7 @@ func TestServerStoreBootstrapZeroPlaintextAndMultiCarpoolIsolation(t *testing.T)
 	if err != nil || created2 || m1Device2.ID != m1.ID || m1Device2.Name != "老王" || tok2 == tok1 || !strings.HasPrefix(tok2, "agy_dev_") {
 		t.Fatalf("same-email multi-device join should reuse member and issue distinct token: m=%+v created=%v err=%v", m1Device2, created2, err)
 	}
-	if checkM1, _ := store.GetMemberByDeviceToken(tok1); checkM1 == nil || checkM1.ID != m1.ID {
+	if checkM1, tokID1, _ := store.GetMemberByDeviceToken(tok1); checkM1 == nil || checkM1.ID != m1.ID || tokID1 <= 0 {
 		t.Fatalf("original device token must remain valid after second device join")
 	}
 	if checkM2, _ := store.FindMemberByToken(tok2); checkM2 == nil || checkM2.ID != m1.ID || checkM2.DeviceCount != 2 {
@@ -137,9 +137,9 @@ func TestServerStoreBootstrapZeroPlaintextAndMultiCarpoolIsolation(t *testing.T)
 	`, cpA.ID, legacyHash, legacyPrefix, time.Now().UTC().Format(time.RFC3339)); err != nil {
 		t.Fatalf("insert legacy member failed: %v", err)
 	}
-	legacyMember, err := store.GetMemberByDeviceToken(legacyPlain)
-	if err != nil || legacyMember == nil || legacyMember.Name != "老成员" {
-		t.Fatalf("legacy members.device_token_hash lookup failed: m=%+v err=%v", legacyMember, err)
+	legacyMember, legacyTokID, err := store.GetMemberByDeviceToken(legacyPlain)
+	if err != nil || legacyMember == nil || legacyMember.Name != "老成员" || legacyTokID != 0 {
+		t.Fatalf("legacy members.device_token_hash lookup failed: m=%+v tokID=%d err=%v", legacyMember, legacyTokID, err)
 	}
 	// 管理后台为存量老成员补填邮箱后，新电脑用拼车码+邮箱认领 -> 复用同一成员，新旧两台设备 Token 同时有效
 	legacyMember, err = store.UpdateMemberInCarpool(cpA.ID, legacyMember.ID, "legacy@example.com", "老成员", 1.0, true, RoleMember)
@@ -150,10 +150,10 @@ func TestServerStoreBootstrapZeroPlaintextAndMultiCarpoolIsolation(t *testing.T)
 	if err != nil || createdLegacy || legacyDev2.ID != legacyMember.ID {
 		t.Fatalf("legacy second device claim failed: m=%+v created=%v err=%v", legacyDev2, createdLegacy, err)
 	}
-	if checkLegacy, _ := store.GetMemberByDeviceToken(legacyPlain); checkLegacy == nil || checkLegacy.ID != legacyMember.ID {
+	if checkLegacy, _, _ := store.GetMemberByDeviceToken(legacyPlain); checkLegacy == nil || checkLegacy.ID != legacyMember.ID {
 		t.Fatalf("legacy token must remain valid after binding second device")
 	}
-	if checkNew, _ := store.GetMemberByDeviceToken(legacyTok2); checkNew == nil || checkNew.ID != legacyMember.ID {
+	if checkNew, _, _ := store.GetMemberByDeviceToken(legacyTok2); checkNew == nil || checkNew.ID != legacyMember.ID {
 		t.Fatalf("new device token must be valid")
 	}
 
@@ -198,13 +198,13 @@ func TestServerStoreBootstrapZeroPlaintextAndMultiCarpoolIsolation(t *testing.T)
 	if err != nil {
 		t.Fatalf("ResetMemberDeviceTokenInCarpool failed: %v", err)
 	}
-	if mCheck, _ := store.GetMemberByDeviceToken(legacyPlain); mCheck != nil {
+	if mCheck, _, _ := store.GetMemberByDeviceToken(legacyPlain); mCheck != nil {
 		t.Fatalf("legacy token must be invalidated after reset")
 	}
-	if mCheck, _ := store.GetMemberByDeviceToken(legacyTok2); mCheck != nil {
+	if mCheck, _, _ := store.GetMemberByDeviceToken(legacyTok2); mCheck != nil {
 		t.Fatalf("member_tokens entry must be invalidated after reset")
 	}
-	if mCheck, _ := store.GetMemberByDeviceToken(resetJPPlain); mCheck == nil || mCheck.ID != legacyMember.ID {
+	if mCheck, _, _ := store.GetMemberByDeviceToken(resetJPPlain); mCheck == nil || mCheck.ID != legacyMember.ID {
 		t.Fatalf("new reset token must be valid")
 	}
 
@@ -212,7 +212,7 @@ func TestServerStoreBootstrapZeroPlaintextAndMultiCarpoolIsolation(t *testing.T)
 	if _, err := store.UpdateMemberInCarpool(cpA.ID, legacyMember.ID, legacyMember.Email, legacyMember.Name, legacyMember.ShareWeight, false, legacyMember.Role); err != nil {
 		t.Fatalf("disable member failed: %v", err)
 	}
-	if mCheck, _ := store.GetMemberByDeviceToken(resetJPPlain); mCheck != nil {
+	if mCheck, _, _ := store.GetMemberByDeviceToken(resetJPPlain); mCheck != nil {
 		t.Fatalf("disabled member token must be invalidated")
 	}
 	if _, _, err := store.JoinCarpool(cpA.ID, "legacy@example.com"); !errors.Is(err, ErrMemberDisabled) {
@@ -701,6 +701,104 @@ VALUES(1, 'gemini', 600, 2400, '2026-12-01T00:00:00Z'), (1, 'claude_gpt', 25, 50
 	gem, err = store.GetPoolSetting(1, pricing.PoolGemini)
 	if err != nil || gem.CycleStartOverride != "" {
 		t.Fatalf("empty override should clear value, got %+v err=%v", gem, err)
+	}
+}
+
+func TestMigrateMemberTokensNewColumnsAndLegacyFallback(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "legacy-member-tokens.db")
+	rawDB, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// 构造不含 device_id / account_match / last_usage_at / agent_os 的旧版 member_tokens 表
+	legacySQL := `
+CREATE TABLE carpools (
+	id INTEGER PRIMARY KEY AUTOINCREMENT,
+	name TEXT NOT NULL,
+	code_hash TEXT NOT NULL UNIQUE,
+	code_hint TEXT NOT NULL,
+	max_seats INTEGER NOT NULL DEFAULT 0,
+	locked INTEGER NOT NULL DEFAULT 0,
+	bound_accounts TEXT NOT NULL DEFAULT '',
+	strict_account_match INTEGER NOT NULL DEFAULT 1,
+	created_at TEXT NOT NULL,
+	updated_at TEXT NOT NULL
+);
+CREATE TABLE members (
+	id INTEGER PRIMARY KEY AUTOINCREMENT,
+	carpool_id INTEGER NOT NULL REFERENCES carpools(id) ON DELETE CASCADE,
+	email TEXT NOT NULL DEFAULT '',
+	name TEXT NOT NULL,
+	role TEXT NOT NULL DEFAULT 'member',
+	share_weight REAL NOT NULL DEFAULT 1.0,
+	device_token_hash TEXT NOT NULL UNIQUE,
+	device_token_prefix TEXT NOT NULL,
+	enabled INTEGER NOT NULL DEFAULT 1,
+	last_heartbeat_at TEXT NOT NULL DEFAULT '',
+	agent_version TEXT NOT NULL DEFAULT '',
+	agent_os TEXT NOT NULL DEFAULT '',
+	detected_account_mask TEXT NOT NULL DEFAULT '',
+	account_match_status TEXT NOT NULL DEFAULT '',
+	filtered_count INTEGER NOT NULL DEFAULT 0,
+	created_at TEXT NOT NULL
+);
+CREATE TABLE member_tokens (
+	id INTEGER PRIMARY KEY AUTOINCREMENT,
+	member_id INTEGER NOT NULL REFERENCES members(id) ON DELETE CASCADE,
+	carpool_id INTEGER NOT NULL REFERENCES carpools(id) ON DELETE CASCADE,
+	token_hash TEXT NOT NULL UNIQUE,
+	token_prefix TEXT NOT NULL,
+	label TEXT NOT NULL DEFAULT '',
+	created_at TEXT NOT NULL,
+	last_used_at TEXT NOT NULL DEFAULT ''
+);
+INSERT INTO carpools(id, name, code_hash, code_hint, created_at, updated_at)
+VALUES(1, '旧车队', 'hash-cp-1', 'AGY-****-0001', '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z');
+INSERT INTO members(id, carpool_id, email, name, role, device_token_hash, device_token_prefix, last_heartbeat_at, created_at)
+VALUES
+  (1, 1, 'alice@gmail.com', 'Alice', 'captain', 'hash-a-legacy', 'agy_dev_a...', '2026-12-25T10:00:00Z', '2026-12-01T00:00:00Z'),
+  (2, 1, 'bob@gmail.com', 'Bob', 'member', 'hash-b-legacy', 'agy_dev_b...', '2026-12-25T10:00:00Z', '2026-12-01T00:00:00Z');
+INSERT INTO member_tokens(id, member_id, carpool_id, token_hash, token_prefix, label, created_at, last_used_at)
+VALUES(10, 1, 1, 'hash-a-tok1', 'agy_dev_a1..', 'agent', '2026-12-01T00:00:00Z', '2026-12-25T10:00:00Z');
+`
+	if _, err := rawDB.Exec(legacySQL); err != nil {
+		t.Fatalf("seed legacy member_tokens db failed: %v", err)
+	}
+	_ = rawDB.Close()
+
+	store, err := OpenServerStore(dbPath)
+	if err != nil {
+		t.Fatalf("OpenServerStore migrate failed: %v", err)
+	}
+	defer store.Close()
+
+	fixedNow := mustParseTime("2026-12-25T12:00:00Z")
+	store.SetNowFunc(func() time.Time { return fixedNow })
+
+	// 1. 核验平滑新增的 4 列默认值及老数据完整保留
+	toks, err := store.ListMemberTokens(1, 1)
+	if err != nil || len(toks) != 1 {
+		t.Fatalf("ListMemberTokens failed: %+v err=%v", toks, err)
+	}
+	if toks[0].DeviceID != "" || toks[0].AccountMatch != -1 || toks[0].LastUsageAt != "" || toks[0].AgentOS != "" {
+		t.Fatalf("unexpected migrated defaults: %+v", toks[0])
+	}
+
+	// 2. 核验老版本未报 account_match (-1) 的活跃 token 与无 member_tokens 行的 legacy member 均兼容计为 1 台设备
+	members, err := store.ListMembersByCarpoolAt(1, fixedNow)
+	if err != nil || len(members) != 2 {
+		t.Fatalf("ListMembersByCarpoolAt failed: %+v err=%v", members, err)
+	}
+	if members[0].DeviceCount != 1 || members[1].DeviceCount != 1 {
+		t.Fatalf("expected legacy active alice=1 & legacy-only bob=1, got alice=%d bob=%d",
+			members[0].DeviceCount, members[1].DeviceCount)
+	}
+
+	// 3. 超过 7 天无心跳后，两者设备数均自然降为 0
+	expiredNow := fixedNow.Add(8 * 24 * time.Hour)
+	membersExpired, err := store.ListMembersByCarpoolAt(1, expiredNow)
+	if err != nil || membersExpired[0].DeviceCount != 0 || membersExpired[1].DeviceCount != 0 {
+		t.Fatalf("after >7d inactivity both should drop to 0, got %+v err=%v", membersExpired, err)
 	}
 }
 

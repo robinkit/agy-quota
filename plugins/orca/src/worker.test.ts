@@ -1126,6 +1126,15 @@ test('后台轮询仅在真正上传新 usage 且距上次拉取超 5s 时顺带
       assert.equal(postedStates[postedStates.length - 1].dashboard?.team.total_cost_usd, 44.5)
       // 整个后台自动刷新过程绝不产生多余 storage.set 写入（仅首轮 join 写入 1 次 auth）
       assert.equal(storageSetCalls.length, 1)
+
+      // 核验 join 与 ingest 均携带合法的 16 位匿名十六进制 device_id
+      const joinReqs = fake.requests.filter((r) => r.url.endsWith('/api/carpool/join'))
+      const ingestReqs = fake.requests.filter((r) => r.url.endsWith('/api/ingest'))
+      assert.ok(joinReqs.length >= 1)
+      assert.ok(ingestReqs.length >= 1)
+      assert.match(String(joinReqs[0].body?.device_id ?? ''), /^[a-f0-9]{16}$/)
+      assert.match(String(ingestReqs[0].body?.device_id ?? ''), /^[a-f0-9]{16}$/)
+      assert.equal(joinReqs[0].body?.device_id, ingestReqs[0].body?.device_id)
     } finally {
       await worker.deactivate()
     }

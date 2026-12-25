@@ -2,12 +2,14 @@
 import {
   isValidEmail,
   normalizeCarpoolCode,
+  normalizeDisplayMode,
   normalizeEmail,
   normalizeServerUrl,
   type AccountMatchState,
   type ConnectionState,
   type DashboardPool,
   type DashboardWindow,
+  type DisplayMode,
   type MemberCard,
   type PluginSettings,
   type PoolSummary,
@@ -28,6 +30,11 @@ export const POOL_OPTIONS: ReadonlyArray<{ value: DashboardPool; label: string }
   { value: 'all', label: '全部' },
   { value: 'gemini', label: 'Gemini' },
   { value: 'claude_gpt', label: 'Claude' }
+]
+
+export const DISPLAY_MODE_OPTIONS: ReadonlyArray<{ value: DisplayMode; label: string }> = [
+  { value: 'remaining', label: '剩余' },
+  { value: 'used', label: '已用' }
 ]
 
 export function formatUsd(amount: number): string {
@@ -68,15 +75,89 @@ export function resolveProgressTone(pct: number, status?: string): 'ok' | 'warn'
   return 'ok'
 }
 
+export function resolveRemainingTone(remPct: number, status?: string): 'ok' | 'warn' | 'over' {
+  if (status === 'over' || remPct < 5) return 'over'
+  if (status === 'warn' || remPct <= 25) return 'warn'
+  return 'ok'
+}
+
+export interface ResolvedPoolDisplay {
+  mode: DisplayMode
+  isRemaining: boolean
+  hasOfficial: boolean
+  usedPct: number
+  remainingPct: number
+  barWidthPct: number
+  tone: 'ok' | 'warn' | 'over'
+  heroPctText: string
+  heroLabelText: string
+  subBadgePrefix: string
+}
+
+/** 统一计算共享池在「剩余 / 已用」两种模式下的进度条宽度、色阶与主标文案。 */
+export function resolvePoolDisplayState(
+  pool: PoolSummary | undefined,
+  displayMode: DisplayMode = 'remaining'
+): ResolvedPoolDisplay {
+  const mode = normalizeDisplayMode(displayMode)
+  const isRemaining = mode === 'remaining'
+  const hasOfficial = Boolean(
+    pool?.official_available && pool.official_remaining_pct !== undefined
+  )
+  const usedPct = hasOfficial
+    ? Number(pool?.official_used_pct ?? Math.max(0, 100 - Number(pool?.official_remaining_pct ?? 100)))
+    : Number(pool?.usage_pct_of_cap ?? 0)
+  const remainingPct = hasOfficial
+    ? Number(pool?.official_remaining_pct ?? 100)
+    : clampProgressPct(100 - usedPct)
+  const barWidthPct = isRemaining ? clampProgressPct(remainingPct) : clampProgressPct(usedPct)
+  const tone = isRemaining ? resolveRemainingTone(remainingPct) : resolveProgressTone(usedPct)
+  const heroPctText = formatPercent(isRemaining ? remainingPct : usedPct)
+  const heroLabelText = hasOfficial
+    ? isRemaining
+      ? '官方剩余'
+      : '官方已用'
+    : isRemaining
+      ? '参考剩余'
+      : '参考已用'
+  const subBadgePrefix = isRemaining ? `剩余 ${formatPercent(remainingPct)}` : `已用 ${formatPercent(usedPct)}`
+  return {
+    mode,
+    isRemaining,
+    hasOfficial,
+    usedPct,
+    remainingPct,
+    barWidthPct,
+    tone,
+    heroPctText,
+    heroLabelText,
+    subBadgePrefix
+  }
+}
+
 export interface ResolvedMemberQuota {
   effectiveCapUsd: number
   referenceCapUsd: number
   effectiveUsedPct: number
+  remainingPct: number
+  remainingUsd: number
+  isOver: boolean
+  overPct: number
   isCalibrated: boolean
   tone: 'ok' | 'warn' | 'over'
   personalLabel: string
   teamSharePct: number
   benchmarkPct: number
+}
+
+export interface ResolvedMemberDisplay extends ResolvedMemberQuota {
+  mode: DisplayMode
+  isRemaining: boolean
+  barWidthPct: number
+  displayLabel: string
+  displayValueText: string
+  selfFocusValueText: string
+  selfFocusLabelText: string
 }
 
 /** 统一解析成员真实可用额度与双比例（优先采用实测满池均摊，兼容旧版静态参考响应）。 */
@@ -103,6 +184,10 @@ export function resolveMemberEffectiveQuota(member: MemberCard): ResolvedMemberQ
           ? member.quota_usage_pct
           : 0
   const tone = resolveProgressTone(effectiveUsedPct, member.quota_status)
+  const isOver = effectiveUsedPct >= 100
+  const overPct = Math.max(0, effectiveUsedPct - 100)
+  const remainingPct = isOver ? 0 : clampProgressPct(100 - effectiveUsedPct)
+  const remainingUsd = Math.max(0, effectiveCapUsd - member.cost_usd)
   const teamSharePct = Number.isFinite(member.team_share_pct) ? member.team_share_pct : 0
   const sharePct = Number.isFinite(member.share_pct) && member.share_pct > 0 ? member.share_pct : 25
   const benchmarkPct = Math.min(96, Math.max(4, sharePct))
@@ -111,11 +196,63 @@ export function resolveMemberEffectiveQuota(member: MemberCard): ResolvedMemberQ
     effectiveCapUsd,
     referenceCapUsd,
     effectiveUsedPct,
+    remainingPct,
+    remainingUsd,
+    isOver,
+    overPct,
     isCalibrated,
     tone,
     personalLabel: isCalibrated ? '个人实测额度' : '个人参考额度',
     teamSharePct,
     benchmarkPct
+  }
+}
+
+/** 按「剩余 / 已用」模式解析成员个人配额条的宽度、文案与聚焦指标（占全队比例始终不受影响）。 */
+export function resolveMemberDisplayState(
+  member: MemberCard,
+  displayMode: DisplayMode = 'remaining'
+): ResolvedMemberDisplay {
+  const mode = normalizeDisplayMode(displayMode)
+  const isRemaining = mode === 'remaining'
+  const base = resolveMemberEffectiveQuota(member)
+  const barWidthPct = isRemaining
+    ? base.isOver
+      ? 0
+      : clampProgressPct(base.remainingPct)
+    : clampProgressPct(base.effectiveUsedPct)
+  const displayLabel = isRemaining
+    ? base.isCalibrated
+      ? '个人实测剩余'
+      : '个人参考剩余'
+    : base.isCalibrated
+      ? '个人实测已用'
+      : '个人参考已用'
+  const displayValueText = isRemaining
+    ? base.isOver
+      ? `已超额 +${formatPercent(base.overPct)}`
+      : `剩 ${formatPercent(base.remainingPct)}`
+    : formatPercent(base.effectiveUsedPct)
+  const selfFocusValueText = isRemaining
+    ? base.isOver
+      ? `+${formatPercent(base.overPct)}`
+      : formatPercent(base.remainingPct)
+    : formatPercent(base.effectiveUsedPct)
+  const selfFocusLabelText = isRemaining
+    ? base.isOver
+      ? '个人超额'
+      : '个人剩余'
+    : '个人已用'
+
+  return {
+    ...base,
+    mode,
+    isRemaining,
+    barWidthPct,
+    displayLabel,
+    displayValueText,
+    selfFocusValueText,
+    selfFocusLabelText
   }
 }
 
@@ -227,14 +364,21 @@ export function formatPoolFootLine(
   hasOfficial: boolean,
   costUsd: number,
   usedPct: number,
-  refCapUsd: number
+  refCapUsd: number,
+  displayMode: DisplayMode = 'remaining'
 ): string {
+  const mode = normalizeDisplayMode(displayMode)
   const cycleShort =
     pool?.cycle_start_is_override && pool.effective_cycle_start
       ? formatResetShort(pool.effective_cycle_start)
       : ''
   const cycleTag = cycleShort ? `自 ${cycleShort} 起算` : ''
   const isLowSample = Boolean(pool?.implied_pool_low_sample)
+  const remPct =
+    hasOfficial && pool?.official_remaining_pct !== undefined
+      ? Number(pool.official_remaining_pct)
+      : clampProgressPct(100 - usedPct)
+  const auxPctTxt = mode === 'used' ? `剩余 ${formatPercent(remPct)}` : `已用 ${formatPercent(usedPct)}`
 
   if (hasOfficial) {
     if (isLowSample) {
@@ -244,7 +388,7 @@ export function formatPoolFootLine(
     }
     return [
       cycleTag,
-      `全车已报 ${formatUsd(costUsd)}（已用 ${formatPercent(usedPct)}）`,
+      `全车已报 ${formatUsd(costUsd)}（${auxPctTxt}）`,
       `参考 ${formatUsdCompact(refCapUsd)}`
     ]
       .filter(Boolean)
@@ -252,9 +396,9 @@ export function formatPoolFootLine(
   }
 
   if (cycleTag) {
-    return `${cycleTag} · 未校准官方余量`
+    return `${cycleTag} · 已报 ${formatUsd(costUsd)}（${auxPctTxt}）`
   }
-  return '未校准官方余量 · 点击「上传官方余量」获取真实满池与重置倒计时'
+  return `已报 ${formatUsd(costUsd)}（${auxPctTxt}） · 参考 ${formatUsdCompact(refCapUsd)}`
 }
 
 export interface ConfigValidationResult {

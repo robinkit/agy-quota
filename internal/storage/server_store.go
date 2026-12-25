@@ -87,14 +87,60 @@ type Member struct {
 
 // MemberToken 表示成员名下的独立设备凭据记录（仅存 SHA-256 哈希，不存明文）。
 type MemberToken struct {
-	ID          int64  `json:"id"`
-	MemberID    int64  `json:"member_id"`
-	CarpoolID   int64  `json:"carpool_id"`
-	TokenHash   string `json:"-"`
-	TokenPrefix string `json:"token_prefix"`
-	Label       string `json:"label"`
-	CreatedAt   string `json:"created_at"`
-	LastUsedAt  string `json:"last_used_at"`
+	ID           int64  `json:"id"`
+	MemberID     int64  `json:"member_id"`
+	CarpoolID    int64  `json:"carpool_id"`
+	TokenHash    string `json:"-"`
+	TokenPrefix  string `json:"token_prefix"`
+	Label        string `json:"label"`
+	DeviceID     string `json:"device_id"`
+	AccountMatch int    `json:"account_match"`
+	LastUsageAt  string `json:"last_usage_at"`
+	AgentOS      string `json:"agent_os"`
+	CreatedAt    string `json:"created_at"`
+	LastUsedAt   string `json:"last_used_at"`
+}
+
+// NormalizeDeviceID 校验并规范化客户端上报的匿名十六进制机器指纹（仅允许 8~64 位 [a-f0-9]）。
+func NormalizeDeviceID(raw string) string {
+	s := strings.ToLower(strings.TrimSpace(raw))
+	if len(s) < 8 || len(s) > 64 {
+		return ""
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+			return ""
+		}
+	}
+	return s
+}
+
+// NormalizeAgentOS 将各端上报的系统架构字符串（如 win32/x64）统一规范为 Go 风格（如 windows/amd64）。
+func NormalizeAgentOS(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	parts := strings.SplitN(s, "/", 2)
+	if len(parts) != 2 {
+		return s
+	}
+	osPart := strings.ToLower(strings.TrimSpace(parts[0]))
+	archPart := strings.ToLower(strings.TrimSpace(parts[1]))
+	if osPart == "win32" {
+		osPart = "windows"
+	}
+	switch archPart {
+	case "x64":
+		archPart = "amd64"
+	case "ia32":
+		archPart = "386"
+	}
+	if osPart == "" || archPart == "" {
+		return s
+	}
+	return osPart + "/" + archPart
 }
 
 // Session 表示浏览器 HttpOnly 会话记录。
@@ -178,7 +224,27 @@ func IsValidOfficialQuotaBucket(bucketID string) bool {
 
 // ServerStore 封装服务端 SQLite 数据存取。
 type ServerStore struct {
-	db *sql.DB
+	db      *sql.DB
+	nowFunc func() time.Time
+}
+
+// SetNowFunc 允许测试注入自定义时钟（默认使用 time.Now().UTC）。
+func (s *ServerStore) SetNowFunc(fn func() time.Time) {
+	if s == nil {
+		return
+	}
+	if fn == nil {
+		s.nowFunc = func() time.Time { return time.Now().UTC() }
+		return
+	}
+	s.nowFunc = fn
+}
+
+func (s *ServerStore) nowUTC() time.Time {
+	if s != nil && s.nowFunc != nil {
+		return s.nowFunc().UTC()
+	}
+	return time.Now().UTC()
 }
 
 // OpenServerStore 打开或创建服务端 SQLite 数据库并执行建表（数据库文件权限收紧至 0600）。
@@ -208,7 +274,10 @@ func OpenServerStore(dbPath string) (*ServerStore, error) {
 		}
 	}
 
-	s := &ServerStore{db: db}
+	s := &ServerStore{
+		db:      db,
+		nowFunc: func() time.Time { return time.Now().UTC() },
+	}
 	if err := s.migrate(); err != nil {
 		_ = db.Close()
 		return nil, err
@@ -275,6 +344,10 @@ CREATE TABLE IF NOT EXISTS member_tokens (
 	token_hash TEXT NOT NULL UNIQUE,
 	token_prefix TEXT NOT NULL,
 	label TEXT NOT NULL DEFAULT '',
+	device_id TEXT NOT NULL DEFAULT '',
+	account_match INTEGER NOT NULL DEFAULT -1,
+	last_usage_at TEXT NOT NULL DEFAULT '',
+	agent_os TEXT NOT NULL DEFAULT '',
 	created_at TEXT NOT NULL,
 	last_used_at TEXT NOT NULL DEFAULT ''
 );
@@ -361,6 +434,18 @@ CREATE TABLE IF NOT EXISTS carpool_quota_snapshots (
 	}
 	if err := ensureTableColumn(s.db, "pool_settings", "cycle_start_override", "TEXT NOT NULL DEFAULT ''"); err != nil {
 		return fmt.Errorf("迁移 pool_settings.cycle_start_override 列失败: %w", err)
+	}
+	if err := ensureTableColumn(s.db, "member_tokens", "device_id", "TEXT NOT NULL DEFAULT ''"); err != nil {
+		return fmt.Errorf("迁移 member_tokens.device_id 列失败: %w", err)
+	}
+	if err := ensureTableColumn(s.db, "member_tokens", "account_match", "INTEGER NOT NULL DEFAULT -1"); err != nil {
+		return fmt.Errorf("迁移 member_tokens.account_match 列失败: %w", err)
+	}
+	if err := ensureTableColumn(s.db, "member_tokens", "last_usage_at", "TEXT NOT NULL DEFAULT ''"); err != nil {
+		return fmt.Errorf("迁移 member_tokens.last_usage_at 列失败: %w", err)
+	}
+	if err := ensureTableColumn(s.db, "member_tokens", "agent_os", "TEXT NOT NULL DEFAULT ''"); err != nil {
+		return fmt.Errorf("迁移 member_tokens.agent_os 列失败: %w", err)
 	}
 	if _, err := s.db.Exec(`CREATE UNIQUE INDEX IF NOT EXISTS idx_members_carpool_email ON members(carpool_id, email) WHERE email != ''`); err != nil {
 		return fmt.Errorf("创建 members 邮箱唯一索引失败: %w", err)
@@ -804,17 +889,54 @@ func (s *ServerStore) ListPublicSeatsByCarpool(carpoolID int64) ([]PublicSeat, e
 	return seats, rows.Err()
 }
 
-// ListMembersByCarpool 返回指定车队内的全部成员（附带多设备数量统计）。
+const activeDeviceCountWindow = 7 * 24 * time.Hour
+
+const activeDeviceCountSubquery = `
+	(SELECT COUNT(DISTINCT COALESCE(NULLIF(mt.device_id, ''), 'tok:' || mt.id))
+	 FROM member_tokens mt
+	 WHERE mt.member_id = m.id
+	   AND mt.last_used_at != ''
+	   AND mt.last_used_at >= ?
+	   AND (
+	     mt.account_match = 1
+	     OR (mt.last_usage_at != '' AND mt.last_usage_at >= ?)
+	     OR (mt.account_match = -1 AND mt.last_used_at >= ?)
+	   )
+	) AS dev_cnt,
+	(SELECT COUNT(1) FROM member_tokens mt_all WHERE mt_all.member_id = m.id) AS total_tok_cnt`
+
+func resolveEffectiveDeviceCount(devCnt, totalTokCnt int, m *Member, cutoff7d string) int {
+	if devCnt == 0 && totalTokCnt == 0 && m.Enabled &&
+		strings.TrimSpace(m.DeviceTokenHash) != "" &&
+		m.LastHeartbeatAt != "" && m.LastHeartbeatAt >= cutoff7d {
+		return 1
+	}
+	return devCnt
+}
+
+// ListMembersByCarpool 返回指定车队内的全部成员（附带近 7 天活跃有效且按 device_id 去重后的设备数）。
 func (s *ServerStore) ListMembersByCarpool(carpoolID int64) ([]Member, error) {
+	return s.ListMembersByCarpoolAt(carpoolID, s.nowUTC())
+}
+
+// ListMembersByCarpoolAt 按指定参考时间返回指定车队内的全部成员与活跃去重设备数。
+func (s *ServerStore) ListMembersByCarpoolAt(carpoolID int64, nowUTC time.Time) ([]Member, error) {
+	if nowUTC.IsZero() {
+		nowUTC = s.nowUTC()
+	} else {
+		nowUTC = nowUTC.UTC()
+	}
+	cutoff7d := nowUTC.Add(-activeDeviceCountWindow).Format(time.RFC3339)
+
 	rows, err := s.db.Query(`
 		SELECT m.id, m.carpool_id, m.email, m.name, m.role, m.share_weight, m.device_token_hash, m.device_token_prefix,
-		       (SELECT COUNT(1) FROM member_tokens mt WHERE mt.member_id = m.id) AS dev_cnt,
+		       `+activeDeviceCountSubquery+`,
 		       m.enabled, m.last_heartbeat_at, m.agent_version, m.agent_os,
 		       m.detected_account_mask, m.account_match_status, m.filtered_count, m.created_at
 		FROM members m
 		WHERE m.carpool_id=?
 		ORDER BY CASE WHEN m.role='captain' THEN 0 ELSE 1 END, m.id ASC
-	`, carpoolID)
+	`, cutoff7d, cutoff7d, cutoff7d, carpoolID)
 	if err != nil {
 		return nil, err
 	}
@@ -825,42 +947,50 @@ func (s *ServerStore) ListMembersByCarpool(carpoolID int64) ([]Member, error) {
 		var m Member
 		var enabled int
 		var devCnt int
+		var totalTokCnt int
 		if err := rows.Scan(
 			&m.ID, &m.CarpoolID, &m.Email, &m.Name, &m.Role, &m.ShareWeight, &m.DeviceTokenHash, &m.DeviceTokenPrefix,
-			&devCnt, &enabled, &m.LastHeartbeatAt, &m.AgentVersion, &m.AgentOS,
+			&devCnt, &totalTokCnt, &enabled, &m.LastHeartbeatAt, &m.AgentVersion, &m.AgentOS,
 			&m.DetectedAccountMask, &m.AccountMatchStatus, &m.FilteredCount, &m.CreatedAt,
 		); err != nil {
 			return nil, err
 		}
 		m.Enabled = enabled == 1
-		if devCnt == 0 && m.Enabled && strings.TrimSpace(m.DeviceTokenHash) != "" {
-			devCnt = 1
-		}
-		m.DeviceCount = devCnt
+		m.DeviceCount = resolveEffectiveDeviceCount(devCnt, totalTokCnt, &m, cutoff7d)
 		members = append(members, m)
 	}
 	return members, rows.Err()
 }
 
-// GetMemberByDeviceToken 根据设备 Token（agy_dev_...）的 SHA-256 哈希与恒定时间比对查找已启用成员。
-// 同时支持多设备表 member_tokens（命中时更新 last_used_at）与原有单设备字段 members.device_token_hash（100% 向下兼容）。
-func (s *ServerStore) GetMemberByDeviceToken(plainToken string) (*Member, error) {
+// GetMemberByDeviceToken 根据设备 Token（agy_dev_...）的 SHA-256 哈希与恒定时间比对查找已启用成员及命中的 tokenID。
+// 同时支持多设备表 member_tokens（命中时更新 last_used_at 并返回 tokenID）与原有单设备字段 members.device_token_hash（回退时 tokenID=0）。
+func (s *ServerStore) GetMemberByDeviceToken(plainToken string) (*Member, int64, error) {
+	return s.GetMemberByDeviceTokenAt(plainToken, s.nowUTC())
+}
+
+// GetMemberByDeviceTokenAt 按指定参考时间根据设备 Token 查找已启用成员及命中的 tokenID。
+func (s *ServerStore) GetMemberByDeviceTokenAt(plainToken string, nowUTC time.Time) (*Member, int64, error) {
 	plainToken = strings.TrimSpace(plainToken)
 	if plainToken == "" {
-		return nil, nil
+		return nil, 0, nil
 	}
+	if nowUTC.IsZero() {
+		nowUTC = s.nowUTC()
+	} else {
+		nowUTC = nowUTC.UTC()
+	}
+	nowStr := nowUTC.Format(time.RFC3339)
+	cutoff7d := nowUTC.Add(-activeDeviceCountWindow).Format(time.RFC3339)
 	wantHash := HashSecret(plainToken)
 
-	// 1. 优先查询多设备凭据表 member_tokens，命中且成员启用即更新 last_used_at。
+	// 1. 优先查询多设备凭据表 member_tokens，命中且成员启用即更新 last_used_at，再按最新活跃态统计设备数。
 	var tokenID int64
 	var tokenHash string
 	var m Member
 	var enabled int
-	var devCnt int
 	err := s.db.QueryRow(`
 		SELECT mt.id, mt.token_hash,
 		       m.id, m.carpool_id, m.email, m.name, m.role, m.share_weight, m.device_token_hash, m.device_token_prefix,
-		       (SELECT COUNT(1) FROM member_tokens mt2 WHERE mt2.member_id = m.id) AS dev_cnt,
 		       m.enabled, m.last_heartbeat_at, m.agent_version, m.agent_os,
 		       m.detected_account_mask, m.account_match_status, m.filtered_count, m.created_at
 		FROM member_tokens mt
@@ -869,52 +999,69 @@ func (s *ServerStore) GetMemberByDeviceToken(plainToken string) (*Member, error)
 	`, wantHash).Scan(
 		&tokenID, &tokenHash,
 		&m.ID, &m.CarpoolID, &m.Email, &m.Name, &m.Role, &m.ShareWeight, &m.DeviceTokenHash, &m.DeviceTokenPrefix,
-		&devCnt, &enabled, &m.LastHeartbeatAt, &m.AgentVersion, &m.AgentOS,
+		&enabled, &m.LastHeartbeatAt, &m.AgentVersion, &m.AgentOS,
 		&m.DetectedAccountMask, &m.AccountMatchStatus, &m.FilteredCount, &m.CreatedAt,
 	)
 	if err == nil {
 		if !ConstantTimeHashEqual(wantHash, tokenHash) {
-			return nil, nil
+			return nil, 0, nil
 		}
 		m.Enabled = enabled == 1
 		if !m.Enabled {
-			return nil, nil
+			return nil, 0, nil
 		}
-		m.DeviceCount = devCnt
-		now := time.Now().UTC().Format(time.RFC3339)
-		_, _ = s.db.Exec(`UPDATE member_tokens SET last_used_at=? WHERE id=?`, now, tokenID)
-		return &m, nil
+		_, _ = s.db.Exec(`UPDATE member_tokens SET last_used_at=? WHERE id=?`, nowStr, tokenID)
+		var devCnt, totalTokCnt int
+		_ = s.db.QueryRow(`
+			SELECT
+				(SELECT COUNT(DISTINCT COALESCE(NULLIF(mt.device_id, ''), 'tok:' || mt.id))
+				 FROM member_tokens mt
+				 WHERE mt.member_id = ?
+				   AND mt.last_used_at != ''
+				   AND mt.last_used_at >= ?
+				   AND (
+				     mt.account_match = 1
+				     OR (mt.last_usage_at != '' AND mt.last_usage_at >= ?)
+				     OR (mt.account_match = -1 AND mt.last_used_at >= ?)
+				   )
+				),
+				(SELECT COUNT(1) FROM member_tokens mt_all WHERE mt_all.member_id = ?)
+		`, m.ID, cutoff7d, cutoff7d, cutoff7d, m.ID).Scan(&devCnt, &totalTokCnt)
+		m.DeviceCount = resolveEffectiveDeviceCount(devCnt, totalTokCnt, &m, cutoff7d)
+		return &m, tokenID, nil
 	}
 	if !errors.Is(err, sql.ErrNoRows) {
-		return nil, err
+		return nil, 0, err
 	}
 
-	// 2. 向下兼容原有单设备字段 members.device_token_hash（无损兼容既有 SQLite 数据库中的老成员）。
-	legacyMember, err := s.scanSingleMember(`
+	// 2. 向下兼容原有单设备字段 members.device_token_hash（无损兼容既有 SQLite 数据库中的老成员，tokenID=0）。
+	legacyMember, err := s.scanSingleMemberAt(nowUTC, `
 		SELECT m.id, m.carpool_id, m.email, m.name, m.role, m.share_weight, m.device_token_hash, m.device_token_prefix,
-		       (SELECT COUNT(1) FROM member_tokens mt WHERE mt.member_id = m.id) AS dev_cnt,
+		       `+activeDeviceCountSubquery+`,
 		       m.enabled, m.last_heartbeat_at, m.agent_version, m.agent_os,
 		       m.detected_account_mask, m.account_match_status, m.filtered_count, m.created_at
 		FROM members m WHERE m.device_token_hash = ?
 	`, wantHash)
 	if err != nil || legacyMember == nil {
-		return nil, err
+		return nil, 0, err
 	}
 	if !ConstantTimeHashEqual(wantHash, legacyMember.DeviceTokenHash) || !legacyMember.Enabled {
-		return nil, nil
+		return nil, 0, nil
 	}
-	return legacyMember, nil
+	return legacyMember, 0, nil
 }
 
-// FindMemberByToken 为 GetMemberByDeviceToken 的语义别名。
+// FindMemberByToken 为 GetMemberByDeviceToken 的语义别名（忽略 tokenID）。
 func (s *ServerStore) FindMemberByToken(plainToken string) (*Member, error) {
-	return s.GetMemberByDeviceToken(plainToken)
+	m, _, err := s.GetMemberByDeviceToken(plainToken)
+	return m, err
 }
 
-// ListMemberTokens 列出指定成员名下的多设备凭据记录（仅脱敏前缀与时间，不含明文）。
+// ListMemberTokens 列出指定成员名下的多设备凭据记录（仅脱敏前缀、匿名指纹与活跃时间，不含明文）。
 func (s *ServerStore) ListMemberTokens(carpoolID, memberID int64) ([]MemberToken, error) {
 	rows, err := s.db.Query(`
-		SELECT id, member_id, carpool_id, token_hash, token_prefix, label, created_at, last_used_at
+		SELECT id, member_id, carpool_id, token_hash, token_prefix, label,
+		       device_id, account_match, last_usage_at, agent_os, created_at, last_used_at
 		FROM member_tokens
 		WHERE carpool_id=? AND member_id=?
 		ORDER BY id ASC
@@ -929,7 +1076,8 @@ func (s *ServerStore) ListMemberTokens(carpoolID, memberID int64) ([]MemberToken
 		var mt MemberToken
 		if err := rows.Scan(
 			&mt.ID, &mt.MemberID, &mt.CarpoolID, &mt.TokenHash, &mt.TokenPrefix,
-			&mt.Label, &mt.CreatedAt, &mt.LastUsedAt,
+			&mt.Label, &mt.DeviceID, &mt.AccountMatch, &mt.LastUsageAt, &mt.AgentOS,
+			&mt.CreatedAt, &mt.LastUsedAt,
 		); err != nil {
 			return nil, err
 		}
@@ -940,9 +1088,9 @@ func (s *ServerStore) ListMemberTokens(carpoolID, memberID int64) ([]MemberToken
 
 // GetMemberByID 按 ID 查找成员（供会话恢复使用）。
 func (s *ServerStore) GetMemberByID(id int64) (*Member, error) {
-	return s.scanSingleMember(`
+	return s.scanSingleMemberAt(s.nowUTC(), `
 		SELECT m.id, m.carpool_id, m.email, m.name, m.role, m.share_weight, m.device_token_hash, m.device_token_prefix,
-		       (SELECT COUNT(1) FROM member_tokens mt WHERE mt.member_id = m.id) AS dev_cnt,
+		       `+activeDeviceCountSubquery+`,
 		       m.enabled, m.last_heartbeat_at, m.agent_version, m.agent_os,
 		       m.detected_account_mask, m.account_match_status, m.filtered_count, m.created_at
 		FROM members m WHERE m.id = ?
@@ -951,22 +1099,33 @@ func (s *ServerStore) GetMemberByID(id int64) (*Member, error) {
 
 // GetMemberByIDInCarpool 严格按 carpool_id + member_id 查询成员，防止跨车越权。
 func (s *ServerStore) GetMemberByIDInCarpool(carpoolID, memberID int64) (*Member, error) {
-	return s.scanSingleMember(`
+	return s.scanSingleMemberAt(s.nowUTC(), `
 		SELECT m.id, m.carpool_id, m.email, m.name, m.role, m.share_weight, m.device_token_hash, m.device_token_prefix,
-		       (SELECT COUNT(1) FROM member_tokens mt WHERE mt.member_id = m.id) AS dev_cnt,
+		       `+activeDeviceCountSubquery+`,
 		       m.enabled, m.last_heartbeat_at, m.agent_version, m.agent_os,
 		       m.detected_account_mask, m.account_match_status, m.filtered_count, m.created_at
 		FROM members m WHERE m.carpool_id = ? AND m.id = ?
 	`, carpoolID, memberID)
 }
 
-func (s *ServerStore) scanSingleMember(query string, args ...any) (*Member, error) {
+func (s *ServerStore) scanSingleMemberAt(nowUTC time.Time, query string, args ...any) (*Member, error) {
+	if nowUTC.IsZero() {
+		nowUTC = s.nowUTC()
+	} else {
+		nowUTC = nowUTC.UTC()
+	}
+	cutoff7d := nowUTC.Add(-activeDeviceCountWindow).Format(time.RFC3339)
+	fullArgs := make([]any, 0, 3+len(args))
+	fullArgs = append(fullArgs, cutoff7d, cutoff7d, cutoff7d)
+	fullArgs = append(fullArgs, args...)
+
 	var m Member
 	var enabled int
 	var devCnt int
-	err := s.db.QueryRow(query, args...).Scan(
+	var totalTokCnt int
+	err := s.db.QueryRow(query, fullArgs...).Scan(
 		&m.ID, &m.CarpoolID, &m.Email, &m.Name, &m.Role, &m.ShareWeight, &m.DeviceTokenHash, &m.DeviceTokenPrefix,
-		&devCnt, &enabled, &m.LastHeartbeatAt, &m.AgentVersion, &m.AgentOS,
+		&devCnt, &totalTokCnt, &enabled, &m.LastHeartbeatAt, &m.AgentVersion, &m.AgentOS,
 		&m.DetectedAccountMask, &m.AccountMatchStatus, &m.FilteredCount, &m.CreatedAt,
 	)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -976,10 +1135,7 @@ func (s *ServerStore) scanSingleMember(query string, args ...any) (*Member, erro
 		return nil, err
 	}
 	m.Enabled = enabled == 1
-	if devCnt == 0 && m.Enabled && strings.TrimSpace(m.DeviceTokenHash) != "" {
-		devCnt = 1
-	}
-	m.DeviceCount = devCnt
+	m.DeviceCount = resolveEffectiveDeviceCount(devCnt, totalTokCnt, &m, cutoff7d)
 	return &m, nil
 }
 
@@ -994,7 +1150,7 @@ func (s *ServerStore) JoinCarpool(carpoolID int64, email string) (*Member, strin
 // - 邮箱尚不存在时创建新成员（首位自动为 captain，name 可选，默认取邮箱 @ 前缀），并签发独立 device_token；
 // - 邮箱已存在且启用时复用同一成员并向 member_tokens 追加签发独立新设备 Token，绝不踢掉已有设备；
 // - 邮箱对应成员已被禁用时返回 ErrMemberDisabled（403）。
-func (s *ServerStore) JoinCarpoolByEmail(carpoolID int64, rawEmail, rawNickname, label string) (*Member, string, bool, error) {
+func (s *ServerStore) JoinCarpoolByEmail(carpoolID int64, rawEmail, rawNickname, label string, deviceIDs ...string) (*Member, string, bool, error) {
 	email := scanner.NormalizeEmail(rawEmail)
 	if !scanner.IsValidEmail(email) {
 		return nil, "", false, ErrInvalidEmail
@@ -1007,12 +1163,16 @@ func (s *ServerStore) JoinCarpoolByEmail(carpoolID int64, rawEmail, rawNickname,
 	if len([]rune(label)) > 32 {
 		label = string([]rune(label)[:32])
 	}
+	deviceID := ""
+	if len(deviceIDs) > 0 {
+		deviceID = NormalizeDeviceID(deviceIDs[0])
+	}
 
 	plainToken, tokenHash, displayPrefix, err := GenerateSecretToken("agy_dev_")
 	if err != nil {
 		return nil, "", false, err
 	}
-	now := time.Now().UTC().Format(time.RFC3339)
+	now := s.nowUTC().Format(time.RFC3339)
 
 	tx, err := s.db.Begin()
 	if err != nil {
@@ -1058,9 +1218,9 @@ func (s *ServerStore) JoinCarpoolByEmail(carpoolID int64, rawEmail, rawNickname,
 			_, _ = tx.Exec(`UPDATE members SET name=? WHERE carpool_id=? AND id=?`, nickname, carpoolID, existingID)
 		}
 		if _, err = tx.Exec(`
-			INSERT INTO member_tokens(member_id, carpool_id, token_hash, token_prefix, label, created_at, last_used_at)
-			VALUES(?, ?, ?, ?, ?, ?, '')
-		`, existingID, carpoolID, tokenHash, displayPrefix, label, now); err != nil {
+			INSERT INTO member_tokens(member_id, carpool_id, token_hash, token_prefix, label, device_id, created_at, last_used_at)
+			VALUES(?, ?, ?, ?, ?, ?, ?, '')
+		`, existingID, carpoolID, tokenHash, displayPrefix, label, deviceID, now); err != nil {
 			return nil, "", false, err
 		}
 		if err = tx.Commit(); err != nil {
@@ -1118,9 +1278,9 @@ func (s *ServerStore) JoinCarpoolByEmail(carpoolID int64, rawEmail, rawNickname,
 	}
 	id, _ := res.LastInsertId()
 	if _, err = tx.Exec(`
-		INSERT INTO member_tokens(member_id, carpool_id, token_hash, token_prefix, label, created_at, last_used_at)
-		VALUES(?, ?, ?, ?, ?, ?, '')
-	`, id, carpoolID, tokenHash, displayPrefix, label, now); err != nil {
+		INSERT INTO member_tokens(member_id, carpool_id, token_hash, token_prefix, label, device_id, created_at, last_used_at)
+		VALUES(?, ?, ?, ?, ?, ?, ?, '')
+	`, id, carpoolID, tokenHash, displayPrefix, label, deviceID, now); err != nil {
 		return nil, "", false, err
 	}
 	if err = tx.Commit(); err != nil {
@@ -1427,19 +1587,93 @@ func (s *ServerStore) ResetMemberDeviceTokenInCarpool(carpoolID, memberID int64)
 
 // UpdateHeartbeatWithAccountStatus 更新成员心跳及脱敏后的账号匹配状态（仅在 matched 状态存脱敏掩码，绝不存非目标邮箱）。
 func (s *ServerStore) UpdateHeartbeatWithAccountStatus(carpoolID, memberID int64, agentVersion, agentOS, matchStatus, matchedAccountMask string, filteredCount int) error {
-	now := time.Now().UTC().Format(time.RFC3339)
+	return s.RecordTokenHeartbeat(carpoolID, memberID, 0, "", agentVersion, agentOS, matchStatus, matchedAccountMask, nil, false, filteredCount, s.nowUTC())
+}
+
+// RecordTokenHeartbeat 记录单条设备 Token 的心跳与状态回填，并按防同步副机污染规则更新成员级状态。
+// 当当前设备为未匹配目标反重力账号且本次无用量上报的副机（detectedAccountMatch=false 且 hasUsage=false），
+// 且该成员在最近 10 分钟内已有其他 account_match=1 的活跃主设备时，仅更新当前 token 行，绝不覆盖成员级已匹配状态与主设备系统信息。
+func (s *ServerStore) RecordTokenHeartbeat(
+	carpoolID, memberID, tokenID int64,
+	rawDeviceID, agentVersion, agentOS, matchStatus, matchedAccountMask string,
+	detectedAccountMatch *bool,
+	hasUsage bool,
+	filteredCount int,
+	nowUTC time.Time,
+) error {
+	if nowUTC.IsZero() {
+		nowUTC = s.nowUTC()
+	} else {
+		nowUTC = nowUTC.UTC()
+	}
+	nowStr := nowUTC.Format(time.RFC3339)
+	normDeviceID := NormalizeDeviceID(rawDeviceID)
+	normOS := NormalizeAgentOS(agentOS)
 	if filteredCount < 0 {
 		filteredCount = 0
 	}
 	if matchStatus != "matched" {
 		matchedAccountMask = ""
 	}
+
+	// 1. 精准更新当前命中的 member_tokens 记录（含老客户端升级后的 device_id 回填）。
+	if tokenID > 0 {
+		setClauses := []string{"last_used_at=?"}
+		args := []any{nowStr}
+		if normDeviceID != "" {
+			setClauses = append(setClauses, "device_id=?")
+			args = append(args, normDeviceID)
+		}
+		if detectedAccountMatch != nil {
+			am := 0
+			if *detectedAccountMatch {
+				am = 1
+			}
+			setClauses = append(setClauses, "account_match=?")
+			args = append(args, am)
+		}
+		if hasUsage {
+			setClauses = append(setClauses, "last_usage_at=?")
+			args = append(args, nowStr)
+		}
+		if normOS != "" {
+			setClauses = append(setClauses, "agent_os=?")
+			args = append(args, normOS)
+		}
+		args = append(args, tokenID)
+		if _, err := s.db.Exec(
+			`UPDATE member_tokens SET `+strings.Join(setClauses, ", ")+` WHERE id=?`,
+			args...,
+		); err != nil {
+			return err
+		}
+	}
+
+	// 2. 防同步副机污染成员级状态：未登录目标反重力账号且无有效流水的副机，在近 10 分钟内存在其他已匹配主设备时，不覆盖 members 级状态。
+	isUnmatchedSecondary := detectedAccountMatch != nil && !*detectedAccountMatch && !hasUsage && matchStatus != "paused"
+	if isUnmatchedSecondary {
+		cutoff10m := nowUTC.Add(-10 * time.Minute).Format(time.RFC3339)
+		var matchedPeers int
+		err := s.db.QueryRow(`
+			SELECT COUNT(1)
+			FROM member_tokens
+			WHERE carpool_id=? AND member_id=?
+			  AND id != ?
+			  AND account_match = 1
+			  AND last_used_at != ''
+			  AND last_used_at >= ?
+		`, carpoolID, memberID, tokenID, cutoff10m).Scan(&matchedPeers)
+		if err == nil && matchedPeers > 0 {
+			return nil
+		}
+	}
+
 	_, err := s.db.Exec(`
 		UPDATE members
 		SET last_heartbeat_at=?, agent_version=?, agent_os=?,
 		    account_match_status=?, detected_account_mask=?, filtered_count=?
 		WHERE carpool_id=? AND id=?
-	`, now, strings.TrimSpace(agentVersion), strings.TrimSpace(agentOS),
+	`, nowStr, strings.TrimSpace(agentVersion), normOS,
 		strings.TrimSpace(matchStatus), strings.TrimSpace(matchedAccountMask), filteredCount, carpoolID, memberID)
 	return err
 }

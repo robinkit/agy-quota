@@ -203,7 +203,7 @@
           </div>
         </section>
 
-        <!-- 时间窗口与池子筛选 -->
+        <!-- 时间窗口、池子筛选与剩余/已用模式切换 -->
         <div class="filter-bar">
           <div class="segmented" id="window-filter" role="tablist" aria-label="时间窗口">
             <button class="seg-btn" data-window="5h" type="button">5 小时</button>
@@ -211,10 +211,16 @@
             <button class="seg-btn" data-window="today" type="button">今日</button>
             <button class="seg-btn" data-window="30d" type="button">近 30 天</button>
           </div>
-          <div class="segmented" id="pool-filter" role="tablist" aria-label="配额池筛选">
-            <button class="seg-btn active" data-pool="all" type="button">全部合并</button>
-            <button class="seg-btn" data-pool="gemini" type="button">Gemini 池</button>
-            <button class="seg-btn" data-pool="claude_gpt" type="button">Claude &amp; GPT 池</button>
+          <div class="filter-bar-right">
+            <div class="segmented" id="pool-filter" role="tablist" aria-label="配额池筛选">
+              <button class="seg-btn active" data-pool="all" type="button">全部合并</button>
+              <button class="seg-btn" data-pool="gemini" type="button">Gemini 池</button>
+              <button class="seg-btn" data-pool="claude_gpt" type="button">Claude &amp; GPT 池</button>
+            </div>
+            <div class="mode-pill-toggle" id="display-mode-toggle" role="tablist" aria-label="配额显示方式">
+              <button class="mode-pill-btn active" data-display-mode="remaining" type="button" role="tab" aria-selected="true">剩余</button>
+              <button class="mode-pill-btn" data-display-mode="used" type="button" role="tab" aria-selected="false">已用</button>
+            </div>
           </div>
         </div>
 

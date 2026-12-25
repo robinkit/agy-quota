@@ -28,6 +28,10 @@ export const PANEL_CSS = `
   --aq-err-text: #b91c1c;
   --aq-err-soft: rgba(239, 68, 68, 0.13);
   --aq-bench: #334155;
+  --aq-mode-bg: #e9eef5;
+  --aq-mode-active-bg: #ffffff;
+  --aq-mode-active-fg: #0f172a;
+  --aq-mode-active-shadow: 0 1px 2px rgba(15, 23, 42, 0.12), 0 1px 1px rgba(15, 23, 42, 0.06);
   --aq-shadow: 0 1px 2px rgba(15, 23, 42, 0.04), 0 3px 10px rgba(15, 23, 42, 0.03);
   --aq-font: var(--orca-font-sans, -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif);
   --aq-mono: var(--orca-font-mono, ui-monospace, SFMono-Regular, Menlo, Consolas, monospace);
@@ -60,6 +64,10 @@ html.dark {
   --aq-err-text: #fca5a5;
   --aq-err-soft: rgba(248, 113, 113, 0.16);
   --aq-bench: #cbd5e1;
+  --aq-mode-bg: #1e293b;
+  --aq-mode-active-bg: #334155;
+  --aq-mode-active-fg: #f8fafc;
+  --aq-mode-active-shadow: 0 1px 3px rgba(0, 0, 0, 0.36);
   --aq-shadow: 0 1px 3px rgba(0, 0, 0, 0.28);
 }
 
@@ -596,13 +604,22 @@ button, input, select {
   border-top: 1px dashed var(--aq-border);
 }
 
-/* 单排筛选条（时间窗 + 配额池同一排，窄宽时优雅折行） */
+/* 单排筛选条（时间窗 + 配额池 + 剩余/已用模式同一排，窄宽时优雅折行） */
 .aq-filters {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
-  gap: 6px 8px;
+  gap: 6px;
+}
+
+.aq-filters-right {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  max-width: 100%;
+  min-width: 0;
 }
 
 .aq-seg {
@@ -619,7 +636,7 @@ button, input, select {
 
 .aq-seg-btn {
   height: 24px;
-  padding: 0 9px;
+  padding: 0 8px;
   border: 1px solid transparent;
   border-radius: 7px;
   background: transparent;
@@ -645,10 +662,56 @@ button, input, select {
   font-weight: 650;
 }
 
+.aq-mode-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 2px;
+  border-radius: 999px;
+  background: var(--aq-mode-bg);
+  border: 1px solid var(--aq-border);
+  flex-shrink: 0;
+}
+
+.aq-mode-btn {
+  height: 24px;
+  padding: 0 9px;
+  border: none;
+  border-radius: 999px;
+  background: transparent;
+  color: var(--aq-muted-fg);
+  font-size: 11.5px;
+  font-weight: 550;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background 0.15s ease, color 0.15s ease, box-shadow 0.15s ease;
+}
+
+.aq-mode-btn:hover:not(.is-active) {
+  color: var(--aq-fg);
+}
+
+.aq-mode-btn.is-active {
+  background: var(--aq-mode-active-bg);
+  color: var(--aq-mode-active-fg);
+  font-weight: 650;
+  box-shadow: var(--aq-mode-active-shadow);
+}
+
 @media (max-width: 419px) {
+  .aq-filters-right {
+    width: 100%;
+    justify-content: space-between;
+  }
+
   .aq-seg {
     display: grid;
     width: 100%;
+  }
+
+  .aq-filters-right .aq-seg-3 {
+    flex: 1 1 0;
+    width: auto;
   }
 
   .aq-seg-4 {

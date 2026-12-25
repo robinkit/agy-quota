@@ -210,7 +210,7 @@ func (s *Server) handleDashboard(w http.ResponseWriter, r *http.Request, auth *A
 	nowUTC := s.nowFunc()
 	startUTC, endUTC, capLabel := s.resolveWindowRange(window, nowUTC)
 
-	members, err := s.store.ListMembersByCarpool(targetCarpoolID)
+	members, err := s.store.ListMembersByCarpoolAt(targetCarpoolID, nowUTC)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "加载成员列表失败")
 		return

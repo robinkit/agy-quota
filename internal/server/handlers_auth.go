@@ -14,10 +14,11 @@ type carpoolCodeRequest struct {
 }
 
 type carpoolJoinRequest struct {
-	Code   string `json:"code"`
-	Email  string `json:"email"`
-	Name   string `json:"name"`   // 可选显示昵称备注；兼容旧客户端仅传 name
-	Client string `json:"client"` // "web" 或 "agent"
+	Code     string `json:"code"`
+	Email    string `json:"email"`
+	Name     string `json:"name"`                // 可选显示昵称备注；兼容旧客户端仅传 name
+	Client   string `json:"client"`              // "web" 或 "agent"
+	DeviceID string `json:"device_id,omitempty"` // 匿名 16 位机器指纹（SHA-256 前 16 位）
 }
 
 type ownerLoginRequest struct {
@@ -133,7 +134,7 @@ func (s *Server) handleCarpoolJoin(w http.ResponseWriter, r *http.Request) {
 	}
 
 	clientLabel := strings.ToLower(strings.TrimSpace(req.Client))
-	member, deviceToken, created, err := s.store.JoinCarpoolByEmail(cp.ID, email, nickname, clientLabel)
+	member, deviceToken, created, err := s.store.JoinCarpoolByEmail(cp.ID, email, nickname, clientLabel, req.DeviceID)
 	if err != nil {
 		switch {
 		case errors.Is(err, storage.ErrEmailTaken), errors.Is(err, storage.ErrNicknameTaken):

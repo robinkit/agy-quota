@@ -377,6 +377,56 @@ html, body {
   margin-bottom: 18px;
 }
 
+.filter-bar-right {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  max-width: 100%;
+}
+
+.mode-pill-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 3px;
+  border-radius: 999px;
+  background: #e9eef5;
+  border: 1px solid var(--border);
+  flex-shrink: 0;
+}
+
+.mode-pill-btn {
+  border: none;
+  background: transparent;
+  color: var(--text-secondary);
+  padding: 5px 12px;
+  border-radius: 999px;
+  font-size: 12.5px;
+  font-weight: 500;
+  line-height: 1.25;
+  cursor: pointer;
+  white-space: nowrap;
+  font-family: inherit;
+  transition: background 0.16s ease, color 0.16s ease, box-shadow 0.16s ease;
+}
+
+.mode-pill-btn:hover:not(.active) {
+  color: var(--text);
+}
+
+.mode-pill-btn:focus-visible {
+  outline: 2px solid var(--primary);
+  outline-offset: 2px;
+}
+
+.mode-pill-btn.active {
+  background: #ffffff;
+  color: var(--text);
+  font-weight: 650;
+  box-shadow: 0 1px 3px rgba(15, 23, 42, 0.12), 0 1px 1px rgba(15, 23, 42, 0.06);
+}
+
 .segmented {
   display: inline-flex;
   background: var(--surface);
@@ -2085,6 +2135,15 @@ tr:last-child td {
   }
   .seg-btn {
     padding: 6px 10px;
+    font-size: 12px;
+  }
+  .filter-bar-right {
+    width: 100%;
+    justify-content: space-between;
+    gap: 8px;
+  }
+  .mode-pill-btn {
+    padding: 5px 10px;
     font-size: 12px;
   }
   .hide-mobile {

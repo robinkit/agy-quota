@@ -115,7 +115,7 @@ func (s *Server) handleCarpoolRotateCode(w http.ResponseWriter, r *http.Request,
 }
 
 func (s *Server) handleAdminListMembers(w http.ResponseWriter, r *http.Request, auth *AuthContext) {
-	members, err := s.store.ListMembersByCarpool(auth.CarpoolID)
+	members, err := s.store.ListMembersByCarpoolAt(auth.CarpoolID, s.nowFunc())
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "读取成员失败")
 		return

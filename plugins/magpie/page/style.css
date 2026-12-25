@@ -25,6 +25,10 @@
   --danger-text: #b91c1c;
   --neutral-soft: #f1f5f9;
   --track: #e2e8f0;
+  --mode-pill-bg: #e9eef5;
+  --mode-pill-active-bg: #ffffff;
+  --mode-pill-active-fg: #0f172a;
+  --mode-pill-active-shadow: 0 1px 3px rgba(15, 23, 42, 0.12), 0 1px 1px rgba(15, 23, 42, 0.06);
   --radius: 14px;
   --radius-sm: 9px;
   --shadow: 0 1px 2px rgba(15, 23, 42, 0.04), 0 4px 12px rgba(15, 23, 42, 0.03);
@@ -58,6 +62,10 @@
     --danger-text: #fca5a5;
     --neutral-soft: #1e293b;
     --track: #263449;
+    --mode-pill-bg: #1e293b;
+    --mode-pill-active-bg: #334155;
+    --mode-pill-active-fg: #f8fafc;
+    --mode-pill-active-shadow: 0 1px 3px rgba(0, 0, 0, 0.36);
     --shadow: 0 1px 2px rgba(0, 0, 0, 0.28);
   }
 }
@@ -89,6 +97,10 @@
   --danger-text: #fca5a5;
   --neutral-soft: #1e293b;
   --track: #263449;
+  --mode-pill-bg: #1e293b;
+  --mode-pill-active-bg: #334155;
+  --mode-pill-active-fg: #f8fafc;
+  --mode-pill-active-shadow: 0 1px 3px rgba(0, 0, 0, 0.36);
   --shadow: 0 1px 2px rgba(0, 0, 0, 0.28);
 }
 
@@ -772,6 +784,48 @@ code {
   font-weight: 650;
 }
 
+.mode-pill-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 2px;
+  border-radius: 999px;
+  background: var(--mode-pill-bg);
+  border: 1px solid var(--border);
+  flex-shrink: 0;
+}
+
+.mode-pill-btn {
+  border: none;
+  background: transparent;
+  color: var(--text-secondary);
+  padding: 4px 10px;
+  border-radius: 999px;
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1.25;
+  font-family: inherit;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background 0.15s ease, color 0.15s ease, box-shadow 0.15s ease;
+}
+
+.mode-pill-btn:hover:not(.active) {
+  color: var(--text);
+}
+
+.mode-pill-btn:focus-visible {
+  outline: 2px solid var(--primary);
+  outline-offset: 2px;
+}
+
+.mode-pill-btn.active {
+  background: var(--mode-pill-active-bg);
+  color: var(--mode-pill-active-fg);
+  font-weight: 650;
+  box-shadow: var(--mode-pill-active-shadow);
+}
+
 /* 空状态与引导卡片 */
 .empty-card {
   text-align: center;
@@ -876,10 +930,12 @@ code {
 
 .pool-meta-sub {
   font-size: 11px;
+  line-height: 1.42;
   color: var(--text-muted);
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
+  white-space: normal;
+  overflow: visible;
+  text-overflow: clip;
+  word-break: break-word;
 }
 
 .kpi-mini-grid {

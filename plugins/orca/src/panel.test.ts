@@ -21,7 +21,9 @@ import {
   PANEL_POLL_INTERVAL_MS,
   PANEL_VISIBILITY_THROTTLE_MS,
   POOL_OPTIONS,
+  resolveMemberDisplayState,
   resolveMemberEffectiveQuota,
+  resolvePoolDisplayState,
   resolveProgressTone,
   shouldAutoExpandConfig,
   validateCoreConfigForm
@@ -191,6 +193,8 @@ test('PANEL_CSS 包含 Orca 双主题变量、极简顶栏、共享池主卡、�
   assert.ok(PANEL_CSS.includes('repeat(2, minmax(0, 1fr))'))
   assert.ok(PANEL_CSS.includes('@media (min-width: 460px)'))
   assert.ok(PANEL_CSS.includes('.aq-toggle-card'))
+  assert.ok(PANEL_CSS.includes('.aq-mode-pill'))
+  assert.ok(PANEL_CSS.includes('.aq-mode-btn'))
 })
 
 test('formatOfficialQuotaSummary 正确格式化官方余量提示', () => {
@@ -616,6 +620,206 @@ test('面板可见时按 20s 轻量轮询、隐藏停止跳过、切回可见超
       assert.equal(storageSetCalls.filter((c) => c.key === STORAGE_PANEL_PREFS_KEY).length, 0)
     } finally {
       await worker.deactivate()
+    }
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('resolvePoolDisplayState 与 resolveMemberDisplayState 在剩余/已用双模式下精确联动且不影响占全队', () => {
+  const pool = {
+    pool: 'gemini',
+    label: 'Gemini 池',
+    cost_usd: 442.37,
+    cap_usd: 2400,
+    usage_pct_of_cap: 18.43,
+    event_count: 88,
+    cap_5h_usd: 600,
+    cap_7d_usd: 2400,
+    official_available: true,
+    official_remaining_pct: 79.6,
+    official_used_pct: 20.4
+  }
+  const remPool = resolvePoolDisplayState(pool, 'remaining')
+  assert.equal(remPool.barWidthPct, 79.6)
+  assert.equal(remPool.tone, 'ok')
+  assert.equal(remPool.heroPctText, '79.6%')
+  assert.equal(remPool.heroLabelText, '官方剩余')
+
+  const usedPool = resolvePoolDisplayState(pool, 'used')
+  assert.equal(usedPool.barWidthPct, 20.4)
+  assert.equal(usedPool.tone, 'ok')
+  assert.equal(usedPool.heroPctText, '20.4%')
+  assert.equal(usedPool.heroLabelText, '官方已用')
+
+  const warnPool = resolvePoolDisplayState({ ...pool, official_remaining_pct: 18, official_used_pct: 82 }, 'remaining')
+  assert.equal(warnPool.tone, 'warn')
+  const critPool = resolvePoolDisplayState({ ...pool, official_remaining_pct: 4.2, official_used_pct: 95.8 }, 'remaining')
+  assert.equal(critPool.tone, 'over')
+
+  const member: MemberCard = {
+    id: 1,
+    name: 'Alice',
+    device_count: 1,
+    is_self: true,
+    role: 'member',
+    enabled: true,
+    share_weight: 1,
+    share_pct: 25,
+    quota_cap_usd: 600,
+    effective_cap_usd: 500,
+    effective_cap_source: 'calibrated',
+    effective_used_pct: 21.8,
+    reference_cap_usd: 600,
+    cost_usd: 109,
+    team_share_pct: 35.0,
+    quota_usage_pct: 18.17,
+    quota_status: 'ok',
+    input_tokens: 1000,
+    cache_read_tokens: 2000,
+    output_tokens: 500,
+    cache_hit_rate: 66.7,
+    event_count: 42,
+    heartbeat_status: 'online',
+    last_heartbeat_at: '2026-12-25T00:00:00Z',
+    agent_version: '0.6.0',
+    agent_os: 'windows/amd64',
+    account_match_status: 'matched',
+    account_masked: 'al***@gmail.com',
+    filtered_count: 0
+  }
+
+  const mRem = resolveMemberDisplayState(member, 'remaining')
+  assert.equal(mRem.barWidthPct, 78.2)
+  assert.equal(mRem.displayLabel, '个人实测剩余')
+  assert.equal(mRem.displayValueText, '剩 78.2%')
+  assert.equal(mRem.selfFocusValueText, '78.2%')
+  assert.equal(mRem.selfFocusLabelText, '个人剩余')
+  assert.equal(mRem.teamSharePct, 35.0)
+
+  const mUsed = resolveMemberDisplayState(member, 'used')
+  assert.equal(mUsed.barWidthPct, 21.8)
+  assert.equal(mUsed.displayLabel, '个人实测已用')
+  assert.equal(mUsed.displayValueText, '21.8%')
+  assert.equal(mUsed.selfFocusValueText, '21.8%')
+  assert.equal(mUsed.selfFocusLabelText, '个人已用')
+  assert.equal(mUsed.teamSharePct, 35.0)
+
+  const mOver = resolveMemberDisplayState({ ...member, cost_usd: 620, effective_used_pct: 124.0, quota_status: 'over' }, 'remaining')
+  assert.equal(mOver.barWidthPct, 0)
+  assert.equal(mOver.displayValueText, '已超额 +24.0%')
+  assert.equal(mOver.selfFocusValueText, '+24.0%')
+  assert.equal(mOver.selfFocusLabelText, '个人超额')
+})
+
+test('Orca Worker displayMode 切换按需持久化、重复点击零多余 storage.set 且重启自动恢复', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-orca-display-mode-'))
+  try {
+    const storageSetCalls: Array<{ key: string; value: unknown }> = []
+    const persistedStorage = new Map<string, unknown>()
+    const host = mockHost({
+      capabilities: ['storage:own', 'settings:own'],
+      settings: {
+        serverUrl: 'quota.example.com',
+        carpoolCode: 'AGY-ABCD-2345-WXYZ',
+        email: 'alice@gmail.com',
+        syncIntervalSec: 15,
+        paused: false,
+        statusBarEnabled: false
+      }
+    })
+
+    const transport: HttpTransport = async (req: HttpRequestSpec): Promise<HttpResponseData> => {
+      const u = new URL(req.url)
+      if (u.pathname === '/api/carpool/join') {
+        return {
+          status: 201,
+          body: JSON.stringify({
+            carpool: { id: 1, name: '家庭组', strict_account_match: true },
+            member: { id: 1, email: 'alice@gmail.com', name: 'Alice', role: 'captain' },
+            device_token: 'agy_dev_mode_tok',
+            reclaimed: false
+          })
+        }
+      }
+      if (u.pathname === '/api/agent/config') {
+        return {
+          status: 200,
+          body: JSON.stringify({
+            carpool_id: 1,
+            carpool_name: '家庭组',
+            member_name: 'Alice',
+            member_email: 'alice@gmail.com',
+            member_role: 'captain',
+            bound_accounts: ['alice@gmail.com'],
+            bound_accounts_raw: 'alice@gmail.com',
+            bound_accounts_configured: true,
+            strict_account_match: true,
+            updated_at: '2026-12-25T00:00:00Z'
+          })
+        }
+      }
+      return { status: 200, body: JSON.stringify({ ok: true, usage_inserted: 0 }) }
+    }
+
+    const mountWithSpy = async () => {
+      const baseActivate = createWorkerActivation({
+        transport,
+        sourceRoots: [],
+        appStoragePath: path.join(dir, 'missing.json'),
+        stateFilePath: path.join(dir, 'state.json'),
+        autoStartBackground: false
+      })
+      return mountWorker(
+        {
+          default: async (orca) =>
+            baseActivate({
+              ...orca,
+              storage: {
+                ...orca.storage,
+                get: async (key) => (persistedStorage.has(key) ? (persistedStorage.get(key) as never) : undefined),
+                set: async (key, value) => {
+                  storageSetCalls.push({ key, value })
+                  persistedStorage.set(key, value)
+                }
+              }
+            }),
+          deactivate
+        },
+        { host }
+      )
+    }
+
+    const w1 = await mountWithSpy()
+    try {
+      const initSnap = (await w1.request('quota.getState')) as WorkerStatusSnapshot
+      assert.equal(initSnap.displayMode, 'remaining')
+      assert.equal(storageSetCalls.filter((c) => c.key === STORAGE_PANEL_PREFS_KEY).length, 0)
+
+      // 点击已处于激活态的 remaining -> 零写入
+      await w1.request('quota.setDisplayMode', { displayMode: 'remaining' })
+      assert.equal(storageSetCalls.filter((c) => c.key === STORAGE_PANEL_PREFS_KEY).length, 0)
+
+      // 切换为 used -> 持久化写入 1 次
+      const usedSnap = (await w1.request('quota.setDisplayMode', { displayMode: 'used' })) as WorkerStatusSnapshot
+      assert.equal(usedSnap.displayMode, 'used')
+      assert.equal(storageSetCalls.filter((c) => c.key === STORAGE_PANEL_PREFS_KEY).length, 1)
+
+      // 再次点击 used 或同筛选拉取看板 -> 绝不重复写入 storage.set
+      await w1.request('quota.setDisplayMode', { displayMode: 'used' })
+      assert.equal(storageSetCalls.filter((c) => c.key === STORAGE_PANEL_PREFS_KEY).length, 1)
+    } finally {
+      await w1.deactivate()
+    }
+
+    // 重启恢复：自动读出已持久化的 displayMode='used'
+    const w2 = await mountWithSpy()
+    try {
+      const restored = (await w2.request('quota.getState')) as WorkerStatusSnapshot
+      assert.equal(restored.displayMode, 'used')
+      assert.equal(storageSetCalls.filter((c) => c.key === STORAGE_PANEL_PREFS_KEY).length, 1)
+    } finally {
+      await w2.deactivate()
     }
   } finally {
     fs.rmSync(dir, { recursive: true, force: true })

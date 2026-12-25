@@ -465,6 +465,8 @@ test('端到端：自动 join 换 Token、严格过滤、修改邮箱重绑重�
       assert.equal(pauseRes.paused, true);
       assert.equal(remote.ingests[remote.ingests.length - 1].body.paused, true);
       assert.equal(remote.ingests[remote.ingests.length - 1].body.usage.length, 0);
+      assert.match(String(remote.joins[0].device_id || ''), /^[a-f0-9]{16}$/);
+      assert.equal(remote.ingests[0].body.device_id, remote.joins[0].device_id);
     } finally {
       await inst.stop();
     }
@@ -567,8 +569,35 @@ test('http-server 托管 dashboard.html、安全响应头、随机令牌鉴权�
       const indexHtmlDisk = fs.readFileSync(path.join(pageDir, 'index.html'), 'utf8');
       assert.ok(!/\bfetch\s*\(/.test(bootJsDisk), 'boot.js 严禁发起 fetch 请求');
       assert.ok(!/\bfetch\s*\(/.test(indexHtmlDisk), 'index.html 严禁发起 fetch 请求');
-      assert.ok(!/\b(localStorage|sessionStorage)\b/.test(appJsDisk), 'app.js 严禁访问 localStorage/sessionStorage 以免沙盒 SecurityError');
+      assert.ok(!/\bsessionStorage\b/.test(appJsDisk), 'app.js 不应访问 sessionStorage');
       assert.ok(!/\b(localStorage|sessionStorage)\b/.test(bootJsDisk), 'boot.js 严禁访问 localStorage/sessionStorage');
+      // 校验 app.js 在严格沙盒 iframe（访问 window.localStorage 直接抛 SecurityError）中可零报错加载与切换展示模式
+      {
+        const throwingWindow = {};
+        Object.defineProperty(throwingWindow, 'localStorage', {
+          get() {
+            throw new DOMException('Blocked a frame with origin "null" from accessing storage.', 'SecurityError');
+          },
+        });
+        const sandbox = {
+          window: throwingWindow,
+          URL,
+          URLSearchParams,
+          console,
+          setTimeout,
+          clearTimeout,
+          setInterval,
+          clearInterval,
+          Buffer,
+          TextDecoder,
+          globalThis: {},
+        };
+        sandbox.globalThis = sandbox;
+        vm.runInNewContext(appJsDisk, sandbox);
+        const h = sandbox.__agyQuotaMagpiePage;
+        assert.equal(h.loadDisplayMode(), 'remaining');
+        assert.equal(h.saveDisplayMode('used'), 'used');
+      }
       assert.ok(indexHtmlDisk.includes('_magpie/bridge.js'));
       assert.ok(indexHtmlDisk.includes('boot.js'));
 
@@ -1317,20 +1346,29 @@ test('Magpie 成员卡片双比例口径：已校准优先显示实测均摊与�
   assert.equal(qCal.effectiveUsedPct, 44.32);
   assert.equal(qCal.status, 'ok');
 
-  const htmlCal = helpers.renderMemberCard(calMember);
+  const htmlCal = helpers.renderMemberCard(calMember, 'used');
   assert.ok(htmlCal.includes('实测均摊 ≈ $381.63'), '应主显实测均摊金额');
   assert.ok(htmlCal.includes('参考 $612.50'), '应附注静态参考金额');
-  assert.ok(htmlCal.includes('个人实测额度进度'), '应标明个人实测额度进度');
-  assert.ok(htmlCal.includes('44.3%'), '应显示 effective_used_pct');
+  assert.ok(htmlCal.includes('个人实测额度进度'), '已用模式应标明个人实测额度进度');
+  assert.ok(htmlCal.includes('44.3%'), '已用模式应显示 effective_used_pct');
   assert.ok(htmlCal.includes('34.8%'), '应显示占全队比例');
   assert.ok(htmlCal.includes('fill-ok'), '<75% 应使用绿色 fill-ok');
   assert.ok(htmlCal.includes('benchmark-line'), '占全队条应带均摊竖线');
 
-  // 2. 警戒区间 (75~95% -> warn) 与 超额区间 (>=95% -> over)
-  const htmlWarn = helpers.renderMemberCard({ ...calMember, effective_used_pct: 82.0, quota_status: 'warn' });
+  // 1.5 默认「剩余」模式：个人额度条满条往下掉（55.7%），占全队比例（34.8%）不受切换影响
+  const htmlCalRem = helpers.renderMemberCard(calMember);
+  assert.ok(htmlCalRem.includes('个人实测剩余额度'), '默认剩余模式应标明个人实测剩余额度');
+  assert.ok(htmlCalRem.includes('剩 55.7%'), '剩余模式应显示 100 - 44.32 = 55.7%');
+  assert.ok(htmlCalRem.includes('34.8%'), '占全队消耗比例不受剩余/已用切换影响');
+
+  // 2. 警戒区间 (75~95% -> warn)、超额区间 (>=95% -> over) 及 >=100% 超额标注
+  const htmlWarn = helpers.renderMemberCard({ ...calMember, effective_used_pct: 82.0, quota_status: 'warn' }, 'used');
   assert.ok(htmlWarn.includes('fill-warn'), '75~95% 应使用橙色 fill-warn');
-  const htmlOver = helpers.renderMemberCard({ ...calMember, effective_used_pct: 96.5, quota_status: 'over' });
+  const htmlOver = helpers.renderMemberCard({ ...calMember, effective_used_pct: 96.5, quota_status: 'over' }, 'used');
   assert.ok(htmlOver.includes('fill-danger'), '>=95% 应使用红色 fill-danger');
+  const htmlExceededRem = helpers.renderMemberCard({ ...calMember, cost_usd: 450, effective_used_pct: 117.9, quota_status: 'over' }, 'remaining');
+  assert.ok(htmlExceededRem.includes('已超额 +17.9%'), '超额时剩余模式应明确标注超额百分比');
+  assert.ok(htmlExceededRem.includes('width: 0%'), '超额时剩余模式进度条宽度应归零');
 
   // 3. 未校准：回退静态参考 $612.50
   const htmlRef = helpers.renderMemberCard({
@@ -1338,9 +1376,56 @@ test('Magpie 成员卡片双比例口径：已校准优先显示实测均摊与�
     effective_cap_usd: 612.5,
     effective_cap_source: 'reference',
     effective_used_pct: 27.61,
-  });
+  }, 'used');
   assert.ok(htmlRef.includes('参考均摊 $612.50'));
   assert.ok(htmlRef.includes('个人参考额度进度'));
+
+  // 3.5 共享池展示模式（剩余/已用）计算与持久化（含受限沙盒 SecurityError 回退）
+  const memMap = new Map();
+  const fakeStorage = {
+    getItem: (k) => (memMap.has(k) ? memMap.get(k) : null),
+    setItem: (k, v) => { memMap.set(k, String(v)); },
+  };
+  assert.equal(helpers.loadDisplayMode(fakeStorage), 'remaining');
+  assert.equal(helpers.saveDisplayMode('used', fakeStorage), 'used');
+  assert.equal(helpers.loadDisplayMode(fakeStorage), 'used');
+  const throwingStorage = {
+    getItem: () => { throw new Error('SecurityError'); },
+    setItem: () => { throw new Error('SecurityError'); },
+  };
+  assert.equal(helpers.loadDisplayMode(throwingStorage), 'remaining');
+  assert.equal(helpers.saveDisplayMode('used', throwingStorage), 'used');
+
+  const poolSample = {
+    cost_usd: 442.37,
+    cap_usd: 2400,
+    usage_pct_of_cap: 18.43,
+    official_available: true,
+    official_remaining_pct: 79.6,
+    official_used_pct: 20.4,
+  };
+  const pmRem = helpers.resolvePoolDisplayMetrics(poolSample, 'remaining', 'fill-gemini');
+  assert.equal(pmRem.barWidthPct, 79.6);
+  assert.equal(pmRem.fillCls, 'fill-gemini');
+  assert.ok(pmRem.valueText.startsWith('剩余 79.6%'));
+
+  const pmUsed = helpers.resolvePoolDisplayMetrics(poolSample, 'used', 'fill-gemini');
+  assert.equal(pmUsed.barWidthPct, 20.4);
+  assert.equal(pmUsed.fillCls, 'fill-gemini');
+  assert.ok(pmUsed.valueText.startsWith('已用 20.4%'));
+
+  const pmLowRem = helpers.resolvePoolDisplayMetrics({ ...poolSample, official_remaining_pct: 12.0, official_used_pct: 88.0 }, 'remaining', 'fill-gemini');
+  assert.equal(pmLowRem.fillCls, 'fill-warn');
+  const pmCritRem = helpers.resolvePoolDisplayMetrics({ ...poolSample, official_remaining_pct: 3.5, official_used_pct: 96.5 }, 'remaining', 'fill-gemini');
+  assert.equal(pmCritRem.fillCls, 'fill-danger');
+
+  // 验证 Magpie CSS 允许 .pool-meta-sub 柔和换行且不再使用截断省略号
+  const stylePath = new URL('../page/style.css', import.meta.url);
+  const styleCss = fs.readFileSync(stylePath, 'utf8');
+  const poolMetaRule = styleCss.match(/\.pool-meta-sub\s*\{[^}]+\}/);
+  assert.ok(poolMetaRule, 'style.css 必须包含 .pool-meta-sub 规则');
+  assert.ok(!poolMetaRule[0].includes('text-overflow: ellipsis'), '.pool-meta-sub 不得使用省略号截断重置时间');
+  assert.ok(poolMetaRule[0].includes('white-space: normal'), '.pool-meta-sub 应允许柔和换行完整显示重置时间');
 
   // 4. 池子元信息格式化：手动起算时间 + <5% 低样本防抖
   assert.ok(typeof helpers.formatPoolMetaSummary === 'function');

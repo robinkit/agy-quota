@@ -1,3 +1,27 @@
+export const DISPLAY_MODE_STORAGE_KEY = 'agy_quota_display_mode';
+
+export function normalizeDisplayMode(raw) {
+  return raw === 'used' ? 'used' : 'remaining';
+}
+
+export function loadDisplayMode(storage = typeof window !== 'undefined' ? window.localStorage : null) {
+  try {
+    return normalizeDisplayMode(storage?.getItem?.(DISPLAY_MODE_STORAGE_KEY));
+  } catch {
+    return 'remaining';
+  }
+}
+
+export function saveDisplayMode(mode, storage = typeof window !== 'undefined' ? window.localStorage : null) {
+  const norm = normalizeDisplayMode(mode);
+  try {
+    storage?.setItem?.(DISPLAY_MODE_STORAGE_KEY, norm);
+  } catch {
+    // 忽略受限环境存储异常
+  }
+  return norm;
+}
+
 export function fmtUSD(v) {
   const n = Number(v || 0);
   if (n >= 100) return '$' + n.toFixed(2);
@@ -154,6 +178,8 @@ export function roleLabel(role) {
 }
 
 export function renderMemberCardHTML(m, opts = {}) {
+  const displayMode = normalizeDisplayMode(opts.displayMode);
+  const isRemaining = displayMode === 'remaining';
   const hasEff = typeof m.effective_cap_usd === 'number' && Number.isFinite(m.effective_cap_usd) && m.effective_cap_usd > 0;
   const effCap = hasEff ? m.effective_cap_usd : Number(m.quota_cap_usd || 0);
   const refCap =
@@ -161,12 +187,17 @@ export function renderMemberCardHTML(m, opts = {}) {
       ? m.reference_cap_usd
       : Number(m.quota_cap_usd || 0);
   const isCalibrated = m.effective_cap_source === 'calibrated' && hasEff;
+  const costUsd = Number(m.cost_usd || 0);
   const effPct =
     typeof m.effective_used_pct === 'number' && Number.isFinite(m.effective_used_pct)
       ? m.effective_used_pct
       : effCap > 0
-        ? (Number(m.cost_usd || 0) / effCap) * 100
+        ? (costUsd / effCap) * 100
         : Number(m.quota_usage_pct || 0);
+  const isOver = effPct >= 100;
+  const overPct = Math.max(0, effPct - 100);
+  const remPct = Math.min(100, Math.max(0, 100 - effPct));
+  const remUsd = Math.max(0, effCap - costUsd);
   const effectiveStatus =
     effPct >= 95 || m.quota_status === 'over'
       ? 'over'
@@ -174,7 +205,7 @@ export function renderMemberCardHTML(m, opts = {}) {
         ? 'warn'
         : 'ok';
   const fillCls = effectiveStatus === 'over' ? 'fill-danger' : effectiveStatus === 'warn' ? 'fill-warn' : 'fill-ok';
-  const quotaBarWidth = Math.min(100, Math.max(0, effPct));
+  const quotaBarWidth = isRemaining ? (isOver ? 0 : remPct) : Math.min(100, Math.max(0, effPct));
   const teamShareWidth = Math.min(100, Math.max(0, Number(m.team_share_pct || 0)));
   const benchPct = Math.min(96, Math.max(4, Number(m.share_pct || 25)));
   const emailDisplay = m.email || m.email_mask || '';
@@ -182,7 +213,23 @@ export function renderMemberCardHTML(m, opts = {}) {
   const capHTML = isCalibrated
     ? `<div class="member-cap num" title="按官方实时校准反推满池均摊">实测均摊 ≈ ${fmtUSD(effCap)}</div><div class="member-cap-ref num">参考 ${fmtUSD(refCap)}</div>`
     : `<div class="member-cap num">参考均摊 ${fmtUSD(effCap)}</div>`;
-  const personalProgressLabel = isCalibrated ? '个人实测额度进度' : '个人参考额度进度';
+  const personalProgressLabel = isRemaining
+    ? (isCalibrated ? '个人实测剩余额度' : '个人参考剩余额度')
+    : (isCalibrated ? '个人实测额度已用' : '个人参考额度已用');
+  let personalStatusBadgeHTML = '';
+  if (isRemaining) {
+    if (isOver) {
+      personalStatusBadgeHTML = `<span class="badge badge-danger num">已超额 +${fmtPct(overPct)}</span>`;
+    } else if (effectiveStatus === 'over') {
+      personalStatusBadgeHTML = `<span class="badge badge-danger num">告急 · 剩 ${fmtPct(remPct)} (${fmtUSD(remUsd)})</span>`;
+    } else if (effectiveStatus === 'warn') {
+      personalStatusBadgeHTML = `<span class="badge badge-warn num">偏低 · 剩 ${fmtPct(remPct)} (${fmtUSD(remUsd)})</span>`;
+    } else {
+      personalStatusBadgeHTML = `<span class="badge badge-ok num">剩 ${fmtPct(remPct)} (${fmtUSD(remUsd)})</span>`;
+    }
+  } else {
+    personalStatusBadgeHTML = renderQuotaStatusBadge(effectiveStatus, effPct);
+  }
   const editSelfBtn = (opts.allowEditSelf && m.is_self)
     ? '<button class="btn btn-sm btn-inline-edit" data-edit-self-name="1" type="button">改备注</button>'
     : '';
@@ -224,7 +271,7 @@ export function renderMemberCardHTML(m, opts = {}) {
       <div class="progress-wrap" style="margin-top:2px">
         <div class="progress-meta">
           <span>${personalProgressLabel}</span>
-          ${renderQuotaStatusBadge(effectiveStatus, effPct)}
+          ${personalStatusBadgeHTML}
         </div>
         <div class="progress-track">
           <div class="progress-fill ${fillCls}" style="width:${quotaBarWidth}%"></div>

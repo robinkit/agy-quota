@@ -499,8 +499,9 @@ func TestMultiDeviceConcurrentIngestLegacyCompatAndRevocation(t *testing.T) {
 	}
 
 	dashMerged := fetchDashboardWithCookie(t, ts.URL+"/api/dashboard?window=7d&pool=all", capCookie)
-	if len(dashMerged.Members) != 1 || dashMerged.Members[0].Name != "小李" || dashMerged.Members[0].DeviceCount != 3 {
-		t.Fatalf("expected single merged member 小李 with 3 devices, got %+v", dashMerged.Members)
+	// 仅统计近 7 天实际活跃的设备（设备 A 与设备 B 均上报了心跳与流水，未上报心跳的网页登录 Token 不计入设备数）
+	if len(dashMerged.Members) != 1 || dashMerged.Members[0].Name != "小李" || dashMerged.Members[0].DeviceCount != 2 {
+		t.Fatalf("expected single merged member 小李 with 2 active devices, got %+v", dashMerged.Members)
 	}
 	if math.Abs(dashMerged.Members[0].CostUSD-35.0) > 1e-6 || dashMerged.Members[0].EventCount != 2 {
 		t.Fatalf("expected merged cost=$35.0 and event_count=2, got cost=%v events=%d", dashMerged.Members[0].CostUSD, dashMerged.Members[0].EventCount)

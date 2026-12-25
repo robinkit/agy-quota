@@ -6,11 +6,14 @@ import {
   fmtTimeShort,
   fmtTokens,
   fmtUSD,
+  loadDisplayMode,
+  normalizeDisplayMode,
   poolBadgeClass,
   poolLabel,
   renderAccountMatchBadge,
   renderHeartbeatBadge,
   renderMemberCardHTML,
+  saveDisplayMode,
   showToast,
 } from '/static/js/utils.js?v=0.6.0-r1';
 
@@ -38,9 +41,20 @@ const state = {
   activePage: 'dashboard',
   window: '7d',
   pool: 'all',
+  displayMode: loadDisplayMode(),
   dashboard: null,
   confirmAction: null,
 };
+
+function syncDisplayModeUI() {
+  const mode = normalizeDisplayMode(state.displayMode);
+  state.displayMode = mode;
+  document.querySelectorAll('#display-mode-toggle .mode-pill-btn').forEach((btn) => {
+    const active = btn.dataset.displayMode === mode;
+    btn.classList.toggle('active', active);
+    btn.setAttribute('aria-selected', active ? 'true' : 'false');
+  });
+}
 
 function byId(id) {
   return document.getElementById(id);
@@ -556,6 +570,20 @@ function bindEvents() {
     state.pool = btn.dataset.pool;
     document.querySelectorAll('#pool-filter .seg-btn').forEach((b) => b.classList.toggle('active', b === btn));
     loadDashboard();
+  });
+
+  // 剩余 / 已用展示模式切换（带 localStorage 持久化，即时重绘共享池与个人额度条）
+  syncDisplayModeUI();
+  on('display-mode-toggle', 'click', (e) => {
+    const btn = e.target.closest('button[data-display-mode]');
+    if (!btn) return;
+    const nextMode = normalizeDisplayMode(btn.dataset.displayMode);
+    if (nextMode === state.displayMode) return;
+    state.displayMode = saveDisplayMode(nextMode);
+    syncDisplayModeUI();
+    if (state.dashboard) {
+      renderDashboard(state.dashboard);
+    }
   });
 
   // 未配置单价提醒 → 直接跳转到一级「池子与费率」Tab
@@ -1304,7 +1332,7 @@ function fmtUSDCompact(v) {
   return fmtUSD(n);
 }
 
-function renderPoolSummaryCard(poolKey, ps, badgeCls, badgeText, fillCls) {
+function renderPoolSummaryCard(poolKey, ps, badgeCls, badgeText, fillCls, displayMode = 'remaining') {
   const p = ps || {
     cost_usd: 0,
     cap_usd: 0,
@@ -1315,27 +1343,44 @@ function renderPoolSummaryCard(poolKey, ps, badgeCls, badgeText, fillCls) {
     official_available: false,
     quota_source: 'static_reference',
   };
+  const isRemaining = normalizeDisplayMode(displayMode) === 'remaining';
   const hasOfficial = Boolean(p.official_available && p.official_remaining_pct !== undefined);
   const isManualOfficial = hasOfficial && p.quota_source === 'manual_official';
-  const remPct = Number(p.official_remaining_pct ?? 100);
-  const usedPct = Number(p.official_used_pct ?? 0);
-  const barPct = hasOfficial ? Math.min(100, Math.max(0, usedPct)) : Math.min(100, Math.max(0, Number(p.usage_pct_of_cap || 0)));
-  const effectiveFillCls = barPct >= 95 ? 'fill-danger' : barPct >= 75 ? 'fill-warn' : fillCls;
+  const usedPct = hasOfficial
+    ? Number(p.official_used_pct ?? Math.max(0, 100 - Number(p.official_remaining_pct ?? 100)))
+    : Number(p.usage_pct_of_cap || 0);
+  const remPct = hasOfficial
+    ? Number(p.official_remaining_pct ?? 100)
+    : Math.min(100, Math.max(0, 100 - usedPct));
+  const barPct = isRemaining
+    ? Math.min(100, Math.max(0, remPct))
+    : Math.min(100, Math.max(0, usedPct));
+  const isDanger = isRemaining ? remPct < 5 : usedPct >= 95;
+  const isWarn = !isDanger && (isRemaining ? remPct <= 25 : usedPct >= 75);
+  const effectiveFillCls = isDanger ? 'fill-danger' : isWarn ? 'fill-warn' : fillCls;
+  const statusBadgeCls = isDanger ? 'badge-danger' : isWarn ? 'badge-warn' : 'badge-neutral';
   const sourceBadge = hasOfficial
     ? isManualOfficial
       ? '<span class="badge badge-ok">手动填入官方 %</span>'
       : '<span class="badge badge-ok">官方 agy 同步</span>'
     : '<span class="badge badge-neutral">静态参考池</span>';
 
-  let heroHtml = '';
-  let resetLineHtml = '';
-  if (hasOfficial) {
-    heroHtml = `
+  const heroHtml = isRemaining
+    ? `
       <div class="pool-official-hero">
         <span class="metric-big num">剩余 ${fmtPct(remPct)}</span>
-        <span class="badge ${usedPct >= 95 ? 'badge-danger' : usedPct >= 75 ? 'badge-warn' : 'badge-neutral'} num">已用 ${fmtPct(usedPct)}</span>
+        <span class="badge ${statusBadgeCls} num">已用 ${fmtPct(usedPct)}</span>
+      </div>
+    `
+    : `
+      <div class="pool-official-hero">
+        <span class="metric-big num">已用 ${fmtPct(usedPct)}</span>
+        <span class="badge ${statusBadgeCls} num">剩余 ${fmtPct(remPct)}</span>
       </div>
     `;
+
+  let resetLineHtml = '';
+  if (hasOfficial) {
     const resetText = p.official_reset_at
       ? `重置于 ${fmtTimeShort(p.official_reset_at)}`
       : isManualOfficial
@@ -1345,8 +1390,7 @@ function renderPoolSummaryCard(poolKey, ps, badgeCls, badgeText, fillCls) {
     const obsText = p.official_observed_at ? `${obsPrefix}${fmtRelativeTime(p.official_observed_at)}` : '';
     resetLineHtml = `<div class="metric-sub num">${escapeHTML(resetText + obsText)}</div>`;
   } else {
-    heroHtml = `<div class="metric-big num">${fmtUSD(p.cost_usd)}</div>`;
-    resetLineHtml = `<div class="metric-sub num">官方参考额度 ${fmtUSD(p.cap_usd)} · 已用 ${fmtPct(p.usage_pct_of_cap)}</div>`;
+    resetLineHtml = `<div class="metric-sub num">已报 ${fmtUSD(p.cost_usd)} · 官方参考额度 ${fmtUSD(p.cap_usd)}</div>`;
   }
 
   const isLowSample = Boolean(p.implied_pool_low_sample);
@@ -1454,7 +1498,10 @@ function renderDashboard(data) {
     : `官方参考合计 ${fmtUSD(team.pool_cap_usd)} · Gemini 与 Claude/GPT 独立计额`;
   if (state.pool !== 'all' && team.official_available && team.official_remaining_pct !== undefined) {
     const impliedTxt = team.implied_pool_usd ? ` · 实时计算 ${fmtUSD(team.implied_pool_usd)}` : '';
-    teamSubLine = `官方剩余 ${fmtPct(team.official_remaining_pct)} · 官方参考 ${fmtUSD(team.pool_cap_usd)}${impliedTxt}`;
+    const officialLead = state.displayMode === 'used'
+      ? `官方已用 ${fmtPct(team.official_used_pct ?? Math.max(0, 100 - Number(team.official_remaining_pct || 0)))}`
+      : `官方剩余 ${fmtPct(team.official_remaining_pct)}`;
+    teamSubLine = `${officialLead} · 官方参考 ${fmtUSD(team.pool_cap_usd)}${impliedTxt}`;
   }
 
   byId('summary-grid').innerHTML = `
@@ -1479,8 +1526,8 @@ function renderDashboard(data) {
       </div>
     </article>
 
-    ${renderPoolSummaryCard('gemini', gem, 'badge-gemini', 'Gemini 池', 'fill-gemini')}
-    ${renderPoolSummaryCard('claude_gpt', cld, 'badge-claude', 'Claude & GPT 池', 'fill-claude')}
+    ${renderPoolSummaryCard('gemini', gem, 'badge-gemini', 'Gemini 池', 'fill-gemini', state.displayMode)}
+    ${renderPoolSummaryCard('claude_gpt', cld, 'badge-claude', 'Claude & GPT 池', 'fill-claude', state.displayMode)}
   `;
 
   const lockSuffix = data.carpool?.locked ? ' · 站长已手动锁车' : ' · 不限人数';
@@ -1499,7 +1546,9 @@ function renderDashboard(data) {
       </div>
     `;
   } else {
-    membersGrid.innerHTML = members.map((m) => renderMemberCardHTML(m, { allowEditSelf: true })).join('');
+    membersGrid.innerHTML = members
+      .map((m) => renderMemberCardHTML(m, { allowEditSelf: true, displayMode: state.displayMode }))
+      .join('');
   }
 
   renderTrendChart(trend || []);

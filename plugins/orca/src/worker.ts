@@ -4,6 +4,7 @@ import crypto from 'node:crypto'
 import type { JsonValue, OrcaWorkerApi } from 'orca/worker'
 import { AccountResolver, matchesBoundAccounts } from './account'
 import { ApiError, defaultHttpTransport, QuotaApiClient, type HttpTransport } from './api-client'
+import { computeDeviceID } from './device-id'
 import {
   collectOfficialQuotas,
   defaultOfficialQuotaRunner,
@@ -19,6 +20,7 @@ import {
   normalizeCarpoolCode,
   normalizeDashboardPool,
   normalizeDashboardWindow,
+  normalizeDisplayMode,
   normalizeEmail,
   normalizeServerUrl,
   normalizeSettings,
@@ -31,10 +33,12 @@ import {
   type DashboardPool,
   type DashboardResponse,
   type DashboardWindow,
+  type DisplayMode,
   type FetchDashboardInput,
   type OfficialQuotaWire,
   type PluginSettings,
   type SaveSettingsInput,
+  type SetDisplayModeInput,
   type SyncOfficialQuotaResult,
   type WorkerStatusSnapshot
 } from './protocol'
@@ -78,6 +82,7 @@ export interface WorkerDependencies {
   stateFilePath?: string
   tzOffsetMinutes?: number
   nowMs?: () => number
+  deviceId?: string
   officialQuotaRunner?: OfficialQuotaRunner
   officialQuotaIntervalMs?: number
   /** 测试环境可设为 false 以手动驱动同步周期。 */
@@ -288,6 +293,10 @@ export function createWorkerActivation(deps: WorkerDependencies = {}) {
     }
 
     const nowMs = deps.nowMs ?? (() => Date.now())
+    const deviceId =
+      typeof deps.deviceId === 'string' && deps.deviceId.trim()
+        ? deps.deviceId.trim().toLowerCase()
+        : computeDeviceID()
     const apiClient = new QuotaApiClient(deps.transport ?? defaultHttpTransport)
     const officialQuotaRunner = deps.officialQuotaRunner ?? defaultOfficialQuotaRunner
     const officialQuotaIntervalMs =
@@ -322,6 +331,7 @@ export function createWorkerActivation(deps: WorkerDependencies = {}) {
     let dashboard7d: DashboardResponse | null = null
     let dashboardWindow: DashboardWindow = '7d'
     let dashboardPool: DashboardPool = 'all'
+    let dashboardDisplayMode: DisplayMode = 'remaining'
     let dashboardError = ''
 
     interface SyncCycleOptions {
@@ -366,14 +376,16 @@ export function createWorkerActivation(deps: WorkerDependencies = {}) {
           const prefs = rawPrefs as Record<string, unknown>
           dashboardWindow = normalizeDashboardWindow(prefs.window)
           dashboardPool = normalizeDashboardPool(prefs.pool)
+          dashboardDisplayMode = normalizeDisplayMode(prefs.displayMode)
         }
       } catch {
-        // 使用默认 7d / all
+        // 使用默认 7d / all / remaining
       }
-      // 无论本地是否曾落盘偏好，都将初始默认值记为已持久化基线，避免默认 7d/all 自动轮询产生多余刷盘
+      // 无论本地是否曾落盘偏好，都将初始默认值记为已持久化基线，避免默认 7d/all/remaining 自动轮询产生多余刷盘
       lastPersistedPanelPrefsJson = JSON.stringify({
         window: dashboardWindow,
-        pool: dashboardPool
+        pool: dashboardPool,
+        displayMode: dashboardDisplayMode
       })
 
       if (hasCompleteCoreSettings(settings)) {
@@ -453,6 +465,7 @@ export function createWorkerActivation(deps: WorkerDependencies = {}) {
         dashboard,
         dashboardWindow,
         dashboardPool,
+        displayMode: dashboardDisplayMode,
         dashboardError
       }
     }
@@ -480,8 +493,12 @@ export function createWorkerActivation(deps: WorkerDependencies = {}) {
       }
     }
 
-    async function persistPanelPrefs(win: DashboardWindow, pool: DashboardPool): Promise<void> {
-      const payload = { window: win, pool }
+    async function persistPanelPrefs(
+      win: DashboardWindow,
+      pool: DashboardPool,
+      displayMode: DisplayMode = dashboardDisplayMode
+    ): Promise<void> {
+      const payload = { window: win, pool, displayMode }
       const serialized = JSON.stringify(payload)
       if (serialized === lastPersistedPanelPrefsJson) {
         return
@@ -542,7 +559,7 @@ export function createWorkerActivation(deps: WorkerDependencies = {}) {
       lastError = ''
       broadcastState()
 
-      const joinRes = await apiClient.joinCarpool(serverUrl, carpoolCode, email)
+      const joinRes = await apiClient.joinCarpool(serverUrl, carpoolCode, email, deviceId)
       const resolvedEmail = normalizeEmail(joinRes.member.email || email)
       const prevServer = auth.serverUrl
       const prevEmail = auth.email
@@ -715,6 +732,7 @@ export function createWorkerActivation(deps: WorkerDependencies = {}) {
         const resp = await apiClient.postIngest(auth.serverUrl, auth.deviceToken, {
           agent_version: agentVersion,
           agent_os: agentOs,
+          device_id: deviceId,
           usage: [],
           detected_account_match: detectedMatch,
           matched_account_mask: matchedMask,
@@ -745,6 +763,7 @@ export function createWorkerActivation(deps: WorkerDependencies = {}) {
         const resp = await apiClient.postIngest(auth.serverUrl, auth.deviceToken, {
           agent_version: agentVersion,
           agent_os: agentOs,
+          device_id: deviceId,
           usage: usagePayload,
           official_quotas: !sentAtLeastOnce && officialQuotas.length > 0 ? officialQuotas : undefined,
           detected_account_match: detectedMatch,
@@ -1168,6 +1187,7 @@ export function createWorkerActivation(deps: WorkerDependencies = {}) {
         const payload = {
           agent_version: `orca-plugin/${PLUGIN_VERSION}`,
           agent_os: resolveAgentOs(),
+          device_id: deviceId,
           usage: [],
           official_quotas: records,
           detected_account_match: detectedMatch,
@@ -1231,13 +1251,28 @@ export function createWorkerActivation(deps: WorkerDependencies = {}) {
         const pool = normalizeDashboardPool(req.pool ?? dashboardPool)
         dashboardWindow = win
         dashboardPool = pool
-        await persistPanelPrefs(win, pool)
+        await persistPanelPrefs(win, pool, dashboardDisplayMode)
         if (auth.serverUrl && auth.deviceToken) {
           await refreshDashboardInternal(win, pool)
         } else if (hasCompleteCoreSettings(settings)) {
           await runSyncCycle({ fetchDashboard: true, rerunIfInFlight: true })
         }
         await updateStatusBar()
+        const snap = buildBroadcastSnapshot(buildSnapshot())
+        broadcastState()
+        return snap as unknown as JsonValue
+      })
+    )
+
+    disposables.push(
+      orca.panels.handle('quota.setDisplayMode', async (input) => {
+        const req =
+          input && typeof input === 'object' && !Array.isArray(input)
+            ? (input as unknown as Partial<SetDisplayModeInput>)
+            : {}
+        const nextMode = normalizeDisplayMode(req.displayMode)
+        dashboardDisplayMode = nextMode
+        await persistPanelPrefs(dashboardWindow, dashboardPool, nextMode)
         const snap = buildBroadcastSnapshot(buildSnapshot())
         broadcastState()
         return snap as unknown as JsonValue

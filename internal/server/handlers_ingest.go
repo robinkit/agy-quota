@@ -12,6 +12,7 @@ import (
 type ingestRequest struct {
 	AgentVersion         string                          `json:"agent_version"`
 	AgentOS              string                          `json:"agent_os"`
+	DeviceID             string                          `json:"device_id,omitempty"`
 	Usage                []scanner.UsageRecord           `json:"usage"`
 	OfficialQuotas       []storage.OfficialQuotaSnapshot `json:"official_quotas,omitempty"`
 	DetectedAccountMatch *bool                           `json:"detected_account_match,omitempty"`
@@ -30,7 +31,7 @@ func resolveMemberFilterAccounts(member *storage.Member) []string {
 	return []string{}
 }
 
-func (s *Server) handleAgentConfig(w http.ResponseWriter, r *http.Request, member *storage.Member, cp *storage.Carpool) {
+func (s *Server) handleAgentConfig(w http.ResponseWriter, r *http.Request, member *storage.Member, cp *storage.Carpool, _ int64) {
 	settings, err := s.store.GetCarpoolAccountFilter(cp.ID)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "读取车队配置失败")
@@ -53,7 +54,7 @@ func (s *Server) handleAgentConfig(w http.ResponseWriter, r *http.Request, membe
 	})
 }
 
-func (s *Server) handleIngest(w http.ResponseWriter, r *http.Request, member *storage.Member, cp *storage.Carpool) {
+func (s *Server) handleIngest(w http.ResponseWriter, r *http.Request, member *storage.Member, cp *storage.Carpool, tokenID int64) {
 	var req ingestRequest
 	if status, msg := decodeJSONWithLimit(w, r, maxIngestBodyBytes, &req); status != 0 {
 		writeError(w, status, msg)
@@ -72,6 +73,12 @@ func (s *Server) handleIngest(w http.ResponseWriter, r *http.Request, member *st
 	effectiveAccounts := resolveMemberFilterAccounts(member)
 	effectiveRaw := scanner.FormatBoundAccounts(effectiveAccounts)
 
+	usageInserted, err := s.store.IngestUsageEvents(cp.ID, member.ID, req.Usage)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "写入用量记录失败")
+		return
+	}
+
 	matchStatus := ""
 	switch {
 	case req.Paused:
@@ -87,13 +94,20 @@ func (s *Server) handleIngest(w http.ResponseWriter, r *http.Request, member *st
 	if matchStatus == "matched" {
 		matchedMask = req.MatchedAccountMask
 	}
-	_ = s.store.UpdateHeartbeatWithAccountStatus(cp.ID, member.ID, req.AgentVersion, req.AgentOS, matchStatus, matchedMask, req.FilteredCount)
-
-	usageInserted, err := s.store.IngestUsageEvents(cp.ID, member.ID, req.Usage)
-	if err != nil {
-		writeError(w, http.StatusInternalServerError, "写入用量记录失败")
-		return
-	}
+	_ = s.store.RecordTokenHeartbeat(
+		cp.ID,
+		member.ID,
+		tokenID,
+		req.DeviceID,
+		req.AgentVersion,
+		req.AgentOS,
+		matchStatus,
+		matchedMask,
+		req.DetectedAccountMatch,
+		len(req.Usage) > 0,
+		req.FilteredCount,
+		s.nowFunc(),
+	)
 
 	officialUpdated := 0
 	if len(req.OfficialQuotas) > 0 {

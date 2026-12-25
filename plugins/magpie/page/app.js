@@ -10,6 +10,9 @@
   const TOKEN_RELOAD_COOLDOWN_MS = 10000;
   const TAB_DASHBOARD = 'dashboard';
   const TAB_CONFIG = 'config';
+  const DISPLAY_MODE_STORAGE_KEY = 'agy_quota_magpie_display_mode';
+  const DISPLAY_MODE_REMAINING = 'remaining';
+  const DISPLAY_MODE_USED = 'used';
 
   const TOKEN_CSS_VAR_MAP = {
     bg: '--bg',
@@ -43,6 +46,8 @@
     serverUrl: '',
     window: '7d',
     pool: 'all',
+    displayMode: DISPLAY_MODE_REMAINING,
+    lastDashboardResp: null,
     paused: false,
     formHydrated: false,
     hasCarpoolCode: false,
@@ -67,6 +72,49 @@
 
   function normalizeTab(tab) {
     return tab === TAB_CONFIG ? TAB_CONFIG : TAB_DASHBOARD;
+  }
+
+  function normalizeDisplayMode(raw) {
+    return raw === DISPLAY_MODE_USED ? DISPLAY_MODE_USED : DISPLAY_MODE_REMAINING;
+  }
+
+  function getSafeLocalStorage() {
+    try {
+      if (typeof window !== 'undefined' && window.localStorage) {
+        return window.localStorage;
+      }
+    } catch {
+      // 严格沙盒 iframe（null origin）访问 localStorage 会抛出 SecurityError，自动降级内存态
+    }
+    return null;
+  }
+
+  function loadDisplayMode(storage = getSafeLocalStorage()) {
+    try {
+      return normalizeDisplayMode(storage?.getItem?.(DISPLAY_MODE_STORAGE_KEY));
+    } catch {
+      return DISPLAY_MODE_REMAINING;
+    }
+  }
+
+  function saveDisplayMode(mode, storage = getSafeLocalStorage()) {
+    const norm = normalizeDisplayMode(mode);
+    try {
+      storage?.setItem?.(DISPLAY_MODE_STORAGE_KEY, norm);
+    } catch {
+      // 忽略受限沙盒存储异常，保留内存态
+    }
+    return norm;
+  }
+
+  function syncDisplayModeButtons(mode = state.displayMode) {
+    const norm = normalizeDisplayMode(mode);
+    if (typeof document === 'undefined' || typeof document.querySelectorAll !== 'function') return;
+    document.querySelectorAll('#display-mode-toggle .mode-pill-btn').forEach((btn) => {
+      const active = btn.dataset.displayMode === norm;
+      btn.classList.toggle('active', active);
+      btn.setAttribute('aria-selected', active ? 'true' : 'false');
+    });
   }
 
   function base64UrlToUtf8(encoded) {
@@ -685,12 +733,17 @@
         ? m.reference_cap_usd
         : fallbackCap;
     const isCalibrated = m?.effective_cap_source === 'calibrated' && hasEff;
+    const costUsd = Number(m?.cost_usd || 0);
     const effectiveUsedPct =
       typeof m?.effective_used_pct === 'number' && Number.isFinite(m.effective_used_pct)
         ? m.effective_used_pct
         : effectiveCapUsd > 0
-          ? (Number(m?.cost_usd || 0) / effectiveCapUsd) * 100
+          ? (costUsd / effectiveCapUsd) * 100
           : Number(m?.quota_usage_pct || 0);
+    const isOver = effectiveUsedPct >= 100;
+    const overPct = Math.max(0, effectiveUsedPct - 100);
+    const remainingPct = isOver ? 0 : Math.min(100, Math.max(0, 100 - effectiveUsedPct));
+    const remainingUsd = Math.max(0, effectiveCapUsd - costUsd);
     const status = effectiveUsedPct >= 95 || m?.quota_status === 'over'
       ? 'over'
       : effectiveUsedPct >= 75 || m?.quota_status === 'warn'
@@ -700,8 +753,92 @@
       effectiveCapUsd,
       referenceCapUsd,
       effectiveUsedPct,
+      remainingPct,
+      remainingUsd,
+      isOver,
+      overPct,
       isCalibrated,
       status,
+    };
+  }
+
+  /** 按「剩余 / 已用」模式解析共享池进度条宽度、颜色与主标文案。 */
+  function resolvePoolDisplayMetrics(poolData, displayMode = DISPLAY_MODE_REMAINING, defaultFillCls = 'fill-gemini') {
+    const p = poolData || {};
+    const mode = normalizeDisplayMode(displayMode);
+    const isRemaining = mode === DISPLAY_MODE_REMAINING;
+    const hasOfficial = Boolean(p.official_available && p.official_remaining_pct !== undefined);
+    const usedPct = hasOfficial
+      ? Number(p.official_used_pct ?? Math.max(0, 100 - Number(p.official_remaining_pct ?? 100)))
+      : Number(p.usage_pct_of_cap || 0);
+    const remPct = hasOfficial
+      ? Number(p.official_remaining_pct ?? 100)
+      : Math.min(100, Math.max(0, 100 - usedPct));
+    const barWidthPct = isRemaining
+      ? Math.min(100, Math.max(0, remPct))
+      : Math.min(100, Math.max(0, usedPct));
+    const isDanger = isRemaining ? remPct < 5 : usedPct >= 95;
+    const isWarn = !isDanger && (isRemaining ? remPct <= 25 : usedPct >= 75);
+    const fillCls = isDanger ? 'fill-danger' : isWarn ? 'fill-warn' : defaultFillCls;
+    const valueText = isRemaining
+      ? hasOfficial
+        ? `剩余 ${fmtPct(remPct)} · 已用 ${fmtPct(usedPct)}`
+        : `剩余 ${fmtPct(remPct)} · 已报 ${fmtUSD(p.cost_usd)}`
+      : hasOfficial
+        ? `已用 ${fmtPct(usedPct)} · 剩余 ${fmtPct(remPct)}`
+        : `已用 ${fmtPct(usedPct)} · 已报 ${fmtUSD(p.cost_usd)}`;
+    return {
+      mode,
+      isRemaining,
+      hasOfficial,
+      usedPct,
+      remPct,
+      barWidthPct,
+      fillCls,
+      valueText,
+    };
+  }
+
+  /** 按「剩余 / 已用」模式解析成员个人配额条的宽度、色阶与文案（占全队消耗比例不受影响）。 */
+  function resolveMemberDisplayMetrics(m, displayMode = DISPLAY_MODE_REMAINING) {
+    const mode = normalizeDisplayMode(displayMode);
+    const isRemaining = mode === DISPLAY_MODE_REMAINING;
+    const q = resolveMemberQuota(m);
+    const fillCls = q.status === 'over' ? 'fill-danger' : q.status === 'warn' ? 'fill-warn' : 'fill-ok';
+    const barWidthPct = isRemaining
+      ? q.isOver
+        ? 0
+        : q.remainingPct
+      : Math.min(100, Math.max(0, q.effectiveUsedPct));
+    const label = isRemaining
+      ? q.isCalibrated
+        ? '个人实测剩余额度'
+        : '个人参考剩余额度'
+      : q.isCalibrated
+        ? '个人实测额度进度'
+        : '个人参考额度进度';
+    let badgeHTML = '';
+    if (isRemaining) {
+      if (q.isOver) {
+        badgeHTML = `<span class="badge badge-danger num">已超额 +${fmtPct(q.overPct)}</span>`;
+      } else if (q.status === 'over') {
+        badgeHTML = `<span class="badge badge-danger num">告急 · 剩 ${fmtPct(q.remainingPct)}</span>`;
+      } else if (q.status === 'warn') {
+        badgeHTML = `<span class="badge badge-warn num">偏低 · 剩 ${fmtPct(q.remainingPct)}</span>`;
+      } else {
+        badgeHTML = `<span class="badge badge-ok num">剩 ${fmtPct(q.remainingPct)} · ${fmtUSD(q.remainingUsd)}</span>`;
+      }
+    } else {
+      badgeHTML = renderQuotaStatusBadge(q.status, q.effectiveUsedPct);
+    }
+    return {
+      ...q,
+      mode,
+      isRemaining,
+      fillCls,
+      barWidthPct,
+      label,
+      badgeHTML,
     };
   }
 
@@ -713,17 +850,14 @@
     return '';
   }
 
-  function renderMemberCard(m) {
-    const q = resolveMemberQuota(m);
-    const fillCls = q.status === 'over' ? 'fill-danger' : q.status === 'warn' ? 'fill-warn' : 'fill-ok';
-    const quotaBarWidth = Math.min(100, Math.max(0, q.effectiveUsedPct));
+  function renderMemberCard(m, displayMode = state.displayMode) {
+    const dm = resolveMemberDisplayMetrics(m, displayMode);
     const teamShareWidth = Math.min(100, Math.max(0, Number(m.team_share_pct || 0)));
     const benchPct = Math.min(96, Math.max(4, Number(m.share_pct || 25)));
     const emailDisplay = m.email || m.email_mask || '';
-    const capPrimaryHTML = q.isCalibrated
-      ? `<div class="member-cap num" title="按官方实时校准反推满池均摊">实测均摊 ≈ ${fmtUSD(q.effectiveCapUsd)}</div><div class="member-cap-ref num">参考 ${fmtUSD(q.referenceCapUsd)}</div>`
-      : `<div class="member-cap num">参考均摊 ${fmtUSD(q.effectiveCapUsd)}</div>`;
-    const personalLabel = q.isCalibrated ? '个人实测额度进度' : '个人参考额度进度';
+    const capPrimaryHTML = dm.isCalibrated
+      ? `<div class="member-cap num" title="按官方实时校准反推满池均摊">实测均摊 ≈ ${fmtUSD(dm.effectiveCapUsd)}</div><div class="member-cap-ref num">参考 ${fmtUSD(dm.referenceCapUsd)}</div>`
+      : `<div class="member-cap num">参考均摊 ${fmtUSD(dm.effectiveCapUsd)}</div>`;
     const modelsHTML =
       Array.isArray(m.models) && m.models.length > 0
         ? m.models
@@ -764,11 +898,11 @@
 
       <div class="progress-wrap">
         <div class="progress-meta">
-          <span>${personalLabel}</span>
-          ${renderQuotaStatusBadge(q.status, q.effectiveUsedPct)}
+          <span>${dm.label}</span>
+          ${dm.badgeHTML}
         </div>
         <div class="progress-track">
-          <div class="progress-fill ${fillCls}" style="width: ${quotaBarWidth}%"></div>
+          <div class="progress-fill ${dm.fillCls}" style="width: ${dm.barWidthPct}%"></div>
         </div>
       </div>
 
@@ -829,6 +963,7 @@
   }
 
   function renderDashboard(resp) {
+    state.lastDashboardResp = resp || null;
     const loadingEl = byId('dashboard-loading');
     const emptyEl = byId('empty-state');
     const contentEl = byId('dashboard-content');
@@ -851,6 +986,8 @@
     const pools = team.pools || {};
     const gPool = pools.gemini || {};
     const cPool = pools.claude_gpt || {};
+    const displayMode = normalizeDisplayMode(state.displayMode);
+    const isRemaining = displayMode === DISPLAY_MODE_REMAINING;
 
     metaEl.textContent = `${d.carpool?.name || '车队'} · ${d.timezone || 'UTC+8'}`;
 
@@ -881,30 +1018,32 @@
     capSubEl.title = teamEffCal ? `静态参考满池 ${fmtUSD(team.pool_cap_usd)}` : '';
     byId('team-cap-label').textContent =
       state.pool === 'all' ? '全队已上报消耗（两池独立计额）' : team.cap_label || '总池子容量';
-    byId('team-cap-pct').textContent =
-      state.pool !== 'all' && team.official_available && team.official_remaining_pct !== undefined
-        ? `剩余 ${fmtPct(team.official_remaining_pct)}`
-        : fmtPct(teamEffPct);
 
-    const teamPct =
+    const teamUsedPct =
       state.pool !== 'all' && team.official_available && team.official_used_pct !== undefined
-        ? Math.min(100, Math.max(0, Number(team.official_used_pct || 0)))
-        : Math.min(100, Math.max(0, teamEffPct));
-    const teamBar = byId('team-cap-bar');
-    teamBar.style.width = `${teamPct}%`;
-    teamBar.className = `progress-fill ${teamPct >= 95 ? 'fill-danger' : teamPct >= 75 ? 'fill-warn' : 'fill-primary'}`;
+        ? Number(team.official_used_pct || 0)
+        : teamEffPct;
+    const teamRemPct =
+      state.pool !== 'all' && team.official_available && team.official_remaining_pct !== undefined
+        ? Number(team.official_remaining_pct || 0)
+        : Math.min(100, Math.max(0, 100 - teamUsedPct));
+    byId('team-cap-pct').textContent = isRemaining ? `剩余 ${fmtPct(teamRemPct)}` : `已用 ${fmtPct(teamUsedPct)}`;
 
-    const renderPoolRow = (poolData, valId, barId, metaId) => {
-      const hasOfficial = Boolean(poolData.official_available && poolData.official_remaining_pct !== undefined);
-      const remPct = Number(poolData.official_remaining_pct ?? 100);
-      const usedPct = Number(poolData.official_used_pct ?? 0);
-      const pct = hasOfficial
-        ? Math.min(100, Math.max(0, usedPct))
-        : Math.min(100, Math.max(0, Number(poolData.usage_pct_of_cap || 0)));
-      byId(valId).textContent = hasOfficial
-        ? `剩余 ${fmtPct(remPct)} · 已用 ${fmtPct(usedPct)}`
-        : `${fmtUSD(poolData.cost_usd)} / 参考 ${fmtUSD(poolData.cap_usd)}`;
-      byId(barId).style.width = `${pct}%`;
+    const teamBarWidth = isRemaining
+      ? Math.min(100, Math.max(0, teamRemPct))
+      : Math.min(100, Math.max(0, teamUsedPct));
+    const teamDanger = isRemaining ? teamRemPct < 5 : teamUsedPct >= 95;
+    const teamWarn = !teamDanger && (isRemaining ? teamRemPct <= 25 : teamUsedPct >= 75);
+    const teamBar = byId('team-cap-bar');
+    teamBar.style.width = `${teamBarWidth}%`;
+    teamBar.className = `progress-fill ${teamDanger ? 'fill-danger' : teamWarn ? 'fill-warn' : 'fill-primary'}`;
+
+    const renderPoolRow = (poolData, valId, barId, metaId, defaultFillCls) => {
+      const m = resolvePoolDisplayMetrics(poolData, displayMode, defaultFillCls);
+      byId(valId).textContent = m.valueText;
+      const barEl = byId(barId);
+      barEl.style.width = `${m.barWidthPct}%`;
+      barEl.className = `progress-fill ${m.fillCls}`;
 
       const poolMetaEl = byId(metaId);
       if (poolMetaEl) {
@@ -915,8 +1054,8 @@
     };
 
     byId('team-events-badge').textContent = `${team.event_count ?? 0} 次调用`;
-    renderPoolRow(gPool, 'pool-gemini-val', 'pool-gemini-bar', 'pool-gemini-meta');
-    renderPoolRow(cPool, 'pool-claude-val', 'pool-claude-bar', 'pool-claude-meta');
+    renderPoolRow(gPool, 'pool-gemini-val', 'pool-gemini-bar', 'pool-gemini-meta', 'fill-gemini');
+    renderPoolRow(cPool, 'pool-claude-val', 'pool-claude-bar', 'pool-claude-meta', 'fill-claude');
 
     byId('team-members-badge').textContent = `${team.enabled_members ?? 0} 人启用`;
     byId('team-cache-hit').textContent = fmtPct(team.cache_hit_rate);
@@ -927,7 +1066,7 @@
     const members = Array.isArray(d.members) ? d.members : [];
     byId('members-grid').innerHTML =
       members.length > 0
-        ? members.map(renderMemberCard).join('')
+        ? members.map((m) => renderMemberCard(m, displayMode)).join('')
         : '<div class="card empty-card" style="grid-column:1/-1">车队暂无成员用量记录</div>';
   }
 
@@ -1291,11 +1430,28 @@
       document.querySelectorAll('#pool-filter .seg-btn').forEach((b) => b.classList.toggle('active', b === btn));
       refreshAll().catch(() => {});
     });
+
+    const displayModeToggle = byId('display-mode-toggle');
+    if (displayModeToggle) {
+      displayModeToggle.addEventListener('click', (e) => {
+        const btn = e.target.closest('button[data-display-mode]');
+        if (!btn) return;
+        const nextMode = normalizeDisplayMode(btn.dataset.displayMode);
+        if (nextMode === state.displayMode) return;
+        state.displayMode = saveDisplayMode(nextMode);
+        syncDisplayModeButtons(state.displayMode);
+        if (state.lastDashboardResp) {
+          renderDashboard(state.lastDashboardResp);
+        }
+      });
+    }
   }
 
   function init() {
+    state.displayMode = loadDisplayMode();
     applyHostTheme(window.location?.search || '', document);
     bindEvents();
+    syncDisplayModeButtons(state.displayMode);
     refreshAll({ retryOnConnectError: true }).catch(() => {});
     state.refreshTimer = setInterval(() => {
       if (!document.hidden) {
@@ -1311,8 +1467,14 @@
     TOKEN_RELOAD_COOLDOWN_MS,
     TAB_DASHBOARD,
     TAB_CONFIG,
+    DISPLAY_MODE_STORAGE_KEY,
+    DISPLAY_MODE_REMAINING,
+    DISPLAY_MODE_USED,
     resolveInitialTab,
     normalizeTab,
+    normalizeDisplayMode,
+    loadDisplayMode,
+    saveDisplayMode,
     parseHostThemeParams,
     applyHostTheme,
     readAuthToken,
@@ -1321,6 +1483,8 @@
     buildTokenReloadUrl,
     maybeAutoReloadOnInvalidToken,
     resolveMemberQuota,
+    resolvePoolDisplayMetrics,
+    resolveMemberDisplayMetrics,
     renderMemberCard,
     formatPoolMetaSummary,
   };

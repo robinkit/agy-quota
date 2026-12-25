@@ -3,6 +3,7 @@ import type {} from 'orca/frame'
 import {
   clampProgressPct,
   createPanelAutoRefreshController,
+  DISPLAY_MODE_OPTIONS,
   formatAccountMatchBanner,
   formatConnectionBadge,
   formatHeartbeatLabel,
@@ -17,8 +18,8 @@ import {
   PANEL_POLL_INTERVAL_MS,
   PANEL_VISIBILITY_THROTTLE_MS,
   POOL_OPTIONS,
-  resolveMemberEffectiveQuota,
-  resolveProgressTone,
+  resolveMemberDisplayState,
+  resolvePoolDisplayState,
   shouldAutoExpandConfig,
   validateCoreConfigForm,
   WINDOW_OPTIONS,
@@ -27,9 +28,11 @@ import {
 import { PANEL_CSS } from './panel-styles.ts'
 import {
   DEFAULT_SETTINGS,
+  normalizeDisplayMode,
   normalizeEmail,
   type DashboardPool,
   type DashboardWindow,
+  type DisplayMode,
   type MemberCard,
   type PluginSettings,
   type PoolSummary,
@@ -301,6 +304,24 @@ async function requestDashboard(
 
 async function handleFilterChange(win: DashboardWindow, pool: DashboardPool): Promise<void> {
   await requestDashboard(win, pool, { silent: false })
+}
+
+async function handleDisplayModeChange(mode: DisplayMode): Promise<void> {
+  const nextMode = normalizeDisplayMode(mode)
+  if (uiState.snapshot?.displayMode === nextMode) return
+  if (uiState.snapshot) {
+    uiState.snapshot = { ...uiState.snapshot, displayMode: nextMode }
+    render()
+  }
+  try {
+    const snap = (await window.orca.plugin.request('quota.setDisplayMode', {
+      displayMode: nextMode
+    })) as unknown as WorkerStatusSnapshot
+    applySnapshot(snap)
+    render()
+  } catch (err) {
+    showNotice(err instanceof Error ? err.message : '切换展示模式失败', 'err')
+  }
 }
 
 async function refreshDashboardSilently(): Promise<boolean> {
@@ -576,12 +597,13 @@ function renderConfigCard(snap: WorkerStatusSnapshot): string {
   `
 }
 
-/** 渲染共享池真实水位主卡（Gemini 主池高亮，Claude 池以独立紧凑副条收于底部，绝不混加 $2450 当大标题）。 */
+/** 渲染共享池真实水位主卡（Gemini 主池高亮，Claude 池以独立紧凑副条收于底部，支持剩余/已用双模式联动）。 */
 function renderSharedPoolHero(
   pool: DashboardPool,
   geminiPool: PoolSummary | undefined,
   claudePool: PoolSummary | undefined,
-  enabledMembers: number
+  enabledMembers: number,
+  displayMode: DisplayMode
 ): string {
   const memberDivisor = Math.max(1, enabledMembers)
   const isClaudeOnly = pool === 'claude_gpt'
@@ -591,11 +613,8 @@ function renderSharedPoolHero(
 
   const costUsd = primaryPool?.cost_usd ?? 0
   const refCapUsd = primaryPool?.cap_usd ?? 0
-  const hasOfficial = Boolean(
-    primaryPool?.official_available && primaryPool.official_remaining_pct !== undefined
-  )
-  const remPct = Number(primaryPool?.official_remaining_pct ?? 100)
-  const usedPct = Number(primaryPool?.official_used_pct ?? 0)
+  const disp = resolvePoolDisplayState(primaryPool, displayMode)
+  const hasOfficial = disp.hasOfficial
   const isLowSample = Boolean(primaryPool?.implied_pool_low_sample)
   const impliedUsd =
     !isLowSample &&
@@ -605,26 +624,24 @@ function renderSharedPoolHero(
       : 0
   const effectivePoolUsd = impliedUsd > 0 ? impliedUsd : refCapUsd
   const perMemberUsd = effectivePoolUsd > 0 ? effectivePoolUsd / memberDivisor : 0
-  const refUsagePct = primaryPool?.usage_pct_of_cap ?? 0
-  const barPct = hasOfficial ? clampProgressPct(usedPct) : clampProgressPct(refUsagePct)
-  const barTone = resolveProgressTone(hasOfficial ? usedPct : refUsagePct)
   const resetShort = hasOfficial ? formatResetShort(primaryPool?.official_reset_at) : ''
   const sourceLabel =
     primaryPool?.quota_source === 'manual_official' ? '手填校准' : 'CLI 校准'
-  const heroFootText = formatPoolFootLine(primaryPool, hasOfficial, costUsd, usedPct, refCapUsd)
+  const heroFootText = formatPoolFootLine(
+    primaryPool,
+    hasOfficial,
+    costUsd,
+    disp.usedPct,
+    refCapUsd,
+    displayMode
+  )
+  const heroFillCls =
+    disp.tone === 'ok' ? (isClaudeOnly ? 'tone-claude' : 'tone-accent') : `tone-${disp.tone}`
 
   const renderClaudeSubBar = (): string => {
     if (pool !== 'all' || !claudePool) return ''
-    const cHasOfficial = Boolean(
-      claudePool.official_available && claudePool.official_remaining_pct !== undefined
-    )
-    const cRem = Number(claudePool.official_remaining_pct ?? 100)
-    const cUsed = Number(claudePool.official_used_pct ?? 0)
-    const cBarPct = cHasOfficial
-      ? clampProgressPct(cUsed)
-      : clampProgressPct(claudePool.usage_pct_of_cap)
-    const cTone = resolveProgressTone(cHasOfficial ? cUsed : claudePool.usage_pct_of_cap)
-    const cFillCls = cTone === 'ok' ? 'tone-claude' : `tone-${cTone}`
+    const cDisp = resolvePoolDisplayState(claudePool, displayMode)
+    const cFillCls = cDisp.tone === 'ok' ? 'tone-claude' : `tone-${cDisp.tone}`
     const cLowSample = Boolean(claudePool.implied_pool_low_sample)
     const cImplied =
       !cLowSample &&
@@ -636,15 +653,8 @@ function renderSharedPoolHero(
       claudePool.cycle_start_is_override && claudePool.effective_cycle_start
         ? formatResetShort(claudePool.effective_cycle_start)
         : ''
-    const cCapPart =
-      cImplied > 0
-        ? `算 ${formatUsdCompact(cImplied)}`
-        : cLowSample
-          ? `参 ${formatUsdCompact(claudePool.cap_usd)}`
-          : `参 ${formatUsdCompact(claudePool.cap_usd)}`
-    const rightText = cHasOfficial
-      ? `剩余 ${formatPercent(cRem)} · ${formatUsd(claudePool.cost_usd)} / ${cCapPart}`
-      : `${formatUsd(claudePool.cost_usd)} / 参 ${formatUsdCompact(claudePool.cap_usd)} · ${formatPercent(claudePool.usage_pct_of_cap)}`
+    const cCapPart = cImplied > 0 ? `算 ${formatUsdCompact(cImplied)}` : `参 ${formatUsdCompact(claudePool.cap_usd)}`
+    const rightText = `${cDisp.subBadgePrefix} · ${formatUsd(claudePool.cost_usd)} / ${cCapPart}`
     const subTitleParts = [
       'Claude & GPT 独立配额池',
       cCycleShort ? `自 ${cCycleShort} 起算` : '',
@@ -659,7 +669,7 @@ function renderSharedPoolHero(
         </span>
         <div class="aq-subpool-bar-wrap">
           <div class="aq-bar-track aq-bar-thin">
-            <div class="aq-bar-fill ${cFillCls}" style="width: ${cBarPct}%"></div>
+            <div class="aq-bar-fill ${cFillCls}" style="width: ${cDisp.barWidthPct}%"></div>
           </div>
         </div>
         <span class="aq-subpool-val aq-num" title="${esc(subTitleParts.join(' · '))}">${esc(rightText)}</span>
@@ -690,14 +700,14 @@ function renderSharedPoolHero(
       </div>
 
       <div class="aq-hero-body">
-        ${
-          hasOfficial
-            ? `
-          <div class="aq-hero-primary">
-            <span class="aq-hero-big tone-${barTone} aq-num">${esc(formatPercent(remPct))}</span>
-            <span class="aq-hero-big-label">官方剩余</span>
-          </div>
-          <div class="aq-hero-caps">
+        <div class="aq-hero-primary">
+          <span class="aq-hero-big tone-${disp.tone} aq-num">${esc(disp.heroPctText)}</span>
+          <span class="aq-hero-big-label">${esc(disp.heroLabelText)}</span>
+        </div>
+        <div class="aq-hero-caps">
+          ${
+            hasOfficial
+              ? `
             <div class="aq-hero-cap-item" title="${esc(isLowSample ? '官方已用不足 5%，暂按参考池均摊' : '实时计算满池 = 全车已报 ÷ 官方已用%')}">
               <span class="aq-hero-cap-label">实测满池</span>
               <span class="aq-hero-cap-val aq-num">${esc(impliedUsd > 0 ? `≈ ${formatUsdCompact(impliedUsd)}` : isLowSample ? '暂按参考' : '待≥5%')}</span>
@@ -706,29 +716,23 @@ function renderSharedPoolHero(
               <span class="aq-hero-cap-label">${impliedUsd > 0 ? '人均可用' : '人均参考'}</span>
               <span class="aq-hero-cap-val aq-num">${esc(impliedUsd > 0 ? `≈ ${formatUsdCompact(perMemberUsd)}` : formatUsdCompact(perMemberUsd))}</span>
             </div>
-          </div>
-        `
-            : `
-          <div class="aq-hero-primary">
-            <span class="aq-hero-big tone-${barTone} aq-num">${esc(formatUsd(costUsd))}</span>
-            <span class="aq-hero-big-label aq-num">/ 参考 ${esc(formatUsdCompact(refCapUsd))}</span>
-          </div>
-          <div class="aq-hero-caps">
+          `
+              : `
             <div class="aq-hero-cap-item">
-              <span class="aq-hero-cap-label">参考进度</span>
-              <span class="aq-hero-cap-val aq-num">${esc(formatPercent(refUsagePct))}</span>
+              <span class="aq-hero-cap-label">全车已报</span>
+              <span class="aq-hero-cap-val aq-num">${esc(formatUsd(costUsd))}</span>
             </div>
             <div class="aq-hero-cap-item">
               <span class="aq-hero-cap-label">人均参考</span>
               <span class="aq-hero-cap-val aq-num">${esc(formatUsdCompact(perMemberUsd))}</span>
             </div>
-          </div>
-        `
-        }
+          `
+          }
+        </div>
       </div>
 
       <div class="aq-bar-track">
-        <div class="aq-bar-fill tone-${barTone}" style="width: ${barPct}%"></div>
+        <div class="aq-bar-fill ${heroFillCls}" style="width: ${disp.barWidthPct}%"></div>
       </div>
 
       <div class="aq-hero-foot aq-num">
@@ -740,11 +744,12 @@ function renderSharedPoolHero(
   `
 }
 
-/** 紧贴共享池主卡下方的「我的本周配额」聚焦高亮条。 */
+/** 紧贴共享池主卡下方的「我的本周配额」聚焦高亮条（个人指标随剩余/已用联动，占全队保持不变）。 */
 function renderSelfFocusStrip(
   win: DashboardWindow,
   members: MemberCard[],
-  memberEmail: string
+  memberEmail: string,
+  displayMode: DisplayMode
 ): string {
   const normEmail = normalizeEmail(memberEmail)
   const selfCard =
@@ -752,13 +757,18 @@ function renderSelfFocusStrip(
     (normEmail ? members.find((m) => normalizeEmail(m.email ?? '') === normEmail) : undefined)
   if (!selfCard) return ''
 
-  const q = resolveMemberEffectiveQuota(selfCard)
+  const q = resolveMemberDisplayState(selfCard, displayMode)
   const capText = q.isCalibrated
     ? `/ 个人可用 ≈ ${formatUsdCompact(q.effectiveCapUsd)}`
     : `/ 个人参考 ${formatUsdCompact(q.effectiveCapUsd)}`
   const capTitle = q.isCalibrated
     ? `实测满池均摊 ${formatUsd(q.effectiveCapUsd)}（静态参考均摊 ${formatUsd(q.referenceCapUsd)}）`
     : `静态参考均摊 ${formatUsd(q.effectiveCapUsd)}`
+  const personalTitle = q.isRemaining
+    ? q.isOver
+      ? `个人已超出均摊额度 ${formatPercent(q.overPct)}`
+      : `个人剩余约 ${formatUsd(q.remainingUsd)}（已用 ${formatPercent(q.effectiveUsedPct)}）`
+    : `${q.personalLabel}：本人已用 ÷ 个人可用额度`
 
   return `
     <section class="aq-self-focus" aria-label="我的配额聚焦">
@@ -774,9 +784,9 @@ function renderSelfFocusStrip(
       </div>
 
       <div class="aq-self-ratios">
-        <div class="aq-self-metric" title="${esc(q.personalLabel)}：本人已用 ÷ 个人可用额度">
-          <span class="aq-self-pct tone-${q.tone} aq-num">${esc(formatPercent(q.effectiveUsedPct))}</span>
-          <span class="aq-self-pct-label">个人额度</span>
+        <div class="aq-self-metric" title="${esc(personalTitle)}">
+          <span class="aq-self-pct tone-${q.tone} aq-num">${esc(q.selfFocusValueText)}</span>
+          <span class="aq-self-pct-label">${esc(q.selfFocusLabelText)}</span>
         </div>
         <span class="aq-self-sep" aria-hidden="true"></span>
         <div class="aq-self-metric" title="占全队比例：本人已用 ÷ 全车已报总和（均摊基准 ${esc(formatPercent(selfCard.share_pct))}）">
@@ -788,15 +798,18 @@ function renderSelfFocusStrip(
   `
 }
 
-/** 清爽双列成员卡片：清晰呈现「个人实测/参考额度」与「占全队已用（带均摊竖线）」双比例条。 */
-function renderMemberCard(member: MemberCard): string {
-  const q = resolveMemberEffectiveQuota(member)
+/** 清爽双列成员卡片：个人额度条联动剩余/已用，占全队已用（带均摊竖线）不受切换影响。 */
+function renderMemberCard(member: MemberCard, displayMode: DisplayMode): string {
+  const q = resolveMemberDisplayState(member, displayMode)
   const hb = formatHeartbeatLabel(member.heartbeat_status)
-  const personalBarW = clampProgressPct(q.effectiveUsedPct)
   const teamBarW = clampProgressPct(q.teamSharePct)
-  const capShort = q.isCalibrated
-    ? `均摊 ≈ ${formatUsdCompact(q.effectiveCapUsd)}`
-    : `均摊 ${formatUsdCompact(q.effectiveCapUsd)}`
+  const capShort = q.isRemaining
+    ? q.isOver
+      ? `超 ${formatUsd(member.cost_usd - q.effectiveCapUsd)}`
+      : `剩 ${formatUsdCompact(q.remainingUsd)}`
+    : q.isCalibrated
+      ? `均摊 ≈ ${formatUsdCompact(q.effectiveCapUsd)}`
+      : `均摊 ${formatUsdCompact(q.effectiveCapUsd)}`
   const footTitle = q.isCalibrated
     ? `实测满池均摊 ${formatUsd(q.effectiveCapUsd)} · 静态参考均摊 ${formatUsd(q.referenceCapUsd)}`
     : `静态参考均摊 ${formatUsd(q.effectiveCapUsd)}`
@@ -814,11 +827,11 @@ function renderMemberCard(member: MemberCard): string {
 
       <div class="aq-ratio-block">
         <div class="aq-ratio-meta">
-          <span>${esc(q.personalLabel)}</span>
-          <strong class="aq-ratio-val tone-${q.tone} aq-num">${esc(formatPercent(q.effectiveUsedPct))}</strong>
+          <span>${esc(q.displayLabel)}</span>
+          <strong class="aq-ratio-val tone-${q.tone} aq-num">${esc(q.displayValueText)}</strong>
         </div>
         <div class="aq-bar-track aq-bar-thin">
-          <div class="aq-bar-fill tone-${q.tone}" style="width: ${personalBarW}%"></div>
+          <div class="aq-bar-fill tone-${q.tone}" style="width: ${q.barWidthPct}%"></div>
         </div>
       </div>
 
@@ -848,6 +861,7 @@ function renderDashboardArea(snap: WorkerStatusSnapshot): string {
 
   const win = snap.dashboardWindow
   const pool = snap.dashboardPool
+  const displayMode = normalizeDisplayMode(snap.displayMode)
 
   const filtersHtml = `
     <div class="aq-filters">
@@ -862,16 +876,31 @@ function renderDashboardArea(snap: WorkerStatusSnapshot): string {
         `
         ).join('')}
       </div>
-      <div class="aq-seg aq-seg-3" role="tablist" aria-label="配额池筛选">
-        ${POOL_OPTIONS.map(
-          (opt) => `
-          <button
-            type="button"
-            class="aq-seg-btn ${pool === opt.value ? 'is-active' : ''}"
-            data-pool="${opt.value}"
-          >${esc(opt.label)}</button>
-        `
-        ).join('')}
+      <div class="aq-filters-right">
+        <div class="aq-seg aq-seg-3" role="tablist" aria-label="配额池筛选">
+          ${POOL_OPTIONS.map(
+            (opt) => `
+            <button
+              type="button"
+              class="aq-seg-btn ${pool === opt.value ? 'is-active' : ''}"
+              data-pool="${opt.value}"
+            >${esc(opt.label)}</button>
+          `
+          ).join('')}
+        </div>
+        <div class="aq-mode-pill" role="tablist" aria-label="配额显示方式">
+          ${DISPLAY_MODE_OPTIONS.map(
+            (opt) => `
+            <button
+              type="button"
+              class="aq-mode-btn ${displayMode === opt.value ? 'is-active' : ''}"
+              role="tab"
+              aria-selected="${displayMode === opt.value ? 'true' : 'false'}"
+              data-display-mode="${opt.value}"
+            >${esc(opt.label)}</button>
+          `
+          ).join('')}
+        </div>
       </div>
     </div>
   `
@@ -901,8 +930,8 @@ function renderDashboardArea(snap: WorkerStatusSnapshot): string {
     ${filtersHtml}
     ${snap.dashboardError ? `<div class="aq-alert-err">${esc(snap.dashboardError)}</div>` : ''}
 
-    ${renderSharedPoolHero(pool, geminiPool, claudePool, enabledMembers)}
-    ${renderSelfFocusStrip(win, members, snap.connection.memberEmail)}
+    ${renderSharedPoolHero(pool, geminiPool, claudePool, enabledMembers, displayMode)}
+    ${renderSelfFocusStrip(win, members, snap.connection.memberEmail, displayMode)}
 
     <div class="aq-section-head">
       <span class="aq-section-title">全队成员（${members.length}）</span>
@@ -912,7 +941,7 @@ function renderDashboardArea(snap: WorkerStatusSnapshot): string {
     <div class="aq-member-list">
       ${
         members.length > 0
-          ? members.map(renderMemberCard).join('')
+          ? members.map((m) => renderMemberCard(m, displayMode)).join('')
           : '<div class="aq-card aq-empty">当前时间窗口暂无成员用量记录</div>'
       }
     </div>
@@ -962,7 +991,7 @@ function bindEvents(signal: AbortSignal): void {
     'click',
     (event) => {
       const target = (event.target as HTMLElement | null)?.closest<HTMLElement>(
-        '[data-action], [data-window], [data-pool]'
+        '[data-action], [data-window], [data-pool], [data-display-mode]'
       )
       if (!target) return
 
@@ -1003,6 +1032,12 @@ function bindEvents(signal: AbortSignal): void {
       const pool = target.dataset.pool as DashboardPool | undefined
       if (pool && uiState.snapshot) {
         void handleFilterChange(uiState.snapshot.dashboardWindow, pool)
+        return
+      }
+
+      const mode = target.dataset.displayMode as DisplayMode | undefined
+      if (mode && uiState.snapshot) {
+        void handleDisplayModeChange(mode)
       }
     },
     { signal }

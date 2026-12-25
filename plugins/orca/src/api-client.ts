@@ -69,6 +69,7 @@ export interface AgentConfigResponse {
 export interface IngestPayload {
   agent_version: string
   agent_os: string
+  device_id?: string
   usage: UsageRecordWire[]
   official_quotas?: OfficialQuotaWire[]
   detected_account_match?: boolean
@@ -211,16 +212,21 @@ export class QuotaApiClient {
   async joinCarpool(
     serverUrl: string,
     code: string,
-    email: string
+    email: string,
+    deviceId?: string
   ): Promise<JoinCarpoolResponse> {
+    const bodyObj: Record<string, string> = {
+      code,
+      email,
+      client: 'orca-plugin'
+    }
+    if (deviceId && deviceId.trim()) {
+      bodyObj.device_id = deviceId.trim()
+    }
     const resp = await this.transport({
       method: 'POST',
       url: `${serverUrl}/api/carpool/join`,
-      body: JSON.stringify({
-        code,
-        email,
-        client: 'orca-plugin'
-      })
+      body: JSON.stringify(bodyObj)
     })
     const data = parseJsonOrError<JoinCarpoolResponse>(resp, '自动上车失败')
     if (!data.device_token || !data.device_token.trim()) {

@@ -47,6 +47,7 @@ type Options struct {
 	OfficialQuotaRunner   scanner.OfficialQuotaRunner
 	OfficialQuotaInterval time.Duration
 	NowFunc               func() time.Time
+	DeviceID              string
 
 	// 可选 CLI 覆盖项（热加载配置文件时保持这些显式命令行参数优先生效）
 	OverrideServerURL   string
@@ -71,6 +72,7 @@ type Agent struct {
 	officialQuotaRunner   scanner.OfficialQuotaRunner
 	officialQuotaInterval time.Duration
 	nowFunc               func() time.Time
+	deviceID              string
 
 	mu                     sync.RWMutex
 	cfg                    *config.AgentConfig
@@ -182,6 +184,11 @@ func New(cfg *config.AgentConfig, store *storage.AgentStore, opts Options) *Agen
 		nowFunc = func() time.Time { return time.Now().UTC() }
 	}
 
+	deviceID := strings.TrimSpace(opts.DeviceID)
+	if deviceID == "" {
+		deviceID = ComputeDeviceID()
+	}
+
 	a := &Agent{
 		cfgPath:      strings.TrimSpace(opts.ConfigPath),
 		statePath:    strings.TrimSpace(opts.StatePath),
@@ -196,6 +203,7 @@ func New(cfg *config.AgentConfig, store *storage.AgentStore, opts Options) *Agen
 		officialQuotaRunner:   opts.OfficialQuotaRunner,
 		officialQuotaInterval: officialInterval,
 		nowFunc:               nowFunc,
+		deviceID:              deviceID,
 		overrides: cliOverrides{
 			serverURL:   strings.TrimSpace(opts.OverrideServerURL),
 			carpoolCode: strings.TrimSpace(opts.OverrideCarpoolCode),
@@ -514,10 +522,11 @@ func (a *Agent) JoinCarpool(serverURL, carpoolCode, email, nickname string) (*Jo
 	}
 
 	reqBody, _ := json.Marshal(map[string]any{
-		"code":   carpoolCode,
-		"email":  email,
-		"name":   nickname,
-		"client": "agent",
+		"code":      carpoolCode,
+		"email":     email,
+		"name":      nickname,
+		"client":    "agent",
+		"device_id": a.deviceID,
 	})
 	req, err := http.NewRequest(http.MethodPost, serverURL+"/api/carpool/join", bytes.NewReader(reqBody))
 	if err != nil {
@@ -1321,6 +1330,7 @@ func (a *Agent) postIngest(
 	payload := map[string]any{
 		"agent_version":  version.Version,
 		"agent_os":       runtime.GOOS + "/" + runtime.GOARCH,
+		"device_id":      a.deviceID,
 		"usage":          usage,
 		"filtered_count": meta.FilteredCount,
 		"paused":         meta.Paused,

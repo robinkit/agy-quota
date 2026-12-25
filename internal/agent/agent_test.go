@@ -131,10 +131,10 @@ func TestAgentThreeParamAutoJoinStateSeparationAndPauseIsolation(t *testing.T) {
 	if secondToken == "" || secondToken == firstToken {
 		t.Fatalf("second device join should receive a distinct new device token")
 	}
-	if m1, err := srvStore.GetMemberByDeviceToken(firstToken); err != nil || m1 == nil || m1.Email != "laowang@gmail.com" {
+	if m1, _, err := srvStore.GetMemberByDeviceToken(firstToken); err != nil || m1 == nil || m1.Email != "laowang@gmail.com" {
 		t.Fatalf("first device token must remain valid after second device join: m=%+v err=%v", m1, err)
 	}
-	if m2, err := srvStore.GetMemberByDeviceToken(secondToken); err != nil || m2 == nil || m2.Email != "laowang@gmail.com" {
+	if m2, _, err := srvStore.GetMemberByDeviceToken(secondToken); err != nil || m2 == nil || m2.Email != "laowang@gmail.com" {
 		t.Fatalf("second device token must be valid: m=%+v err=%v", m2, err)
 	}
 

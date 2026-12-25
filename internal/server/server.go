@@ -162,7 +162,7 @@ func (s *Server) registerRoutes() {
 }
 
 type authedHandler func(w http.ResponseWriter, r *http.Request, auth *AuthContext)
-type bearerHandler func(w http.ResponseWriter, r *http.Request, member *storage.Member, cp *storage.Carpool)
+type bearerHandler func(w http.ResponseWriter, r *http.Request, member *storage.Member, cp *storage.Carpool, tokenID int64)
 
 func (s *Server) authenticateRequest(r *http.Request) (*AuthContext, error) {
 	// 1. 优先检查 Authorization: Bearer <agy_dev_...>
@@ -172,7 +172,7 @@ func (s *Server) authenticateRequest(r *http.Request) (*AuthContext, error) {
 		if token == "" {
 			return nil, nil
 		}
-		m, err := s.store.GetMemberByDeviceToken(token)
+		m, _, err := s.store.GetMemberByDeviceTokenAt(token, s.nowFunc())
 		if err != nil || m == nil || !m.Enabled {
 			return nil, err
 		}
@@ -329,7 +329,7 @@ func (s *Server) requireBearer(next bearerHandler) http.HandlerFunc {
 			return
 		}
 		token := strings.TrimSpace(auth[7:])
-		m, err := s.store.GetMemberByDeviceToken(token)
+		m, tokenID, err := s.store.GetMemberByDeviceTokenAt(token, s.nowFunc())
 		if err != nil {
 			writeError(w, http.StatusInternalServerError, "设备凭据校验异常")
 			return
@@ -347,7 +347,7 @@ func (s *Server) requireBearer(next bearerHandler) http.HandlerFunc {
 			writeError(w, http.StatusUnauthorized, "所属车队不存在")
 			return
 		}
-		next(w, r, m, cp)
+		next(w, r, m, cp, tokenID)
 	}
 }
 

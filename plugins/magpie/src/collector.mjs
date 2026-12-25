@@ -48,6 +48,7 @@ import {
   defaultOfficialQuotaRunner,
   resolveAgyBinaryPath,
 } from './official-quota.mjs';
+import { computeDeviceID } from './device-id.mjs';
 
 const PKG_VERSION = (() => {
   try {
@@ -155,6 +156,9 @@ export class Collector {
     this.defaultRoots = opts.defaultRoots ?? defaultSourceRoots();
     this.fetchImpl = opts.fetchImpl ?? globalThis.fetch.bind(globalThis);
     this.nowFn = opts.nowFn ?? (() => Date.now());
+    this.deviceId = typeof opts.deviceId === 'string' && opts.deviceId.trim()
+      ? opts.deviceId.trim().toLowerCase()
+      : computeDeviceID();
     this.officialQuotaRunner = opts.officialQuotaRunner ?? defaultOfficialQuotaRunner;
     this.officialQuotaIntervalMs =
       Number.isFinite(opts.officialQuotaIntervalMs) && opts.officialQuotaIntervalMs > 0
@@ -628,6 +632,7 @@ export class Collector {
         code: carpoolCode,
         email,
         client: 'magpie-plugin',
+        device_id: this.deviceId,
       },
     });
 
@@ -995,6 +1000,7 @@ export class Collector {
     const payload = {
       agent_version: `magpie-plugin/${PKG_VERSION}`,
       agent_os: `${process.platform}/${process.arch}`,
+      device_id: this.deviceId,
       usage,
       filtered_count: meta.filtered_count,
       paused: meta.paused,
