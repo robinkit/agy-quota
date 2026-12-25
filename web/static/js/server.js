@@ -27,6 +27,8 @@ const state = {
   carpoolMembers: [],
   adminMembers: [],
   adminPricing: [],
+  adminPools: null,
+  pools7dSummary: null,
   editingMemberId: null,
   activePage: 'dashboard',
   window: '7d',
@@ -207,7 +209,7 @@ async function loadActivePage(showFeedback = false) {
     return;
   }
   if (state.activePage === 'pricing') {
-    await Promise.all([loadDashboard(false), loadAdminPricing()]);
+    await Promise.all([loadDashboard(false), loadAdminPricing(), loadAdminPoolsData()]);
     loadAdminPools();
     if (showFeedback) showToast('池子参考额度与模型单价已刷新');
     return;
@@ -824,6 +826,24 @@ function bindEvents() {
   on('pool-form-gemini', 'submit', (e) => savePoolSetting(e, 'gemini'));
   on('pool-form-claude', 'submit', (e) => savePoolSetting(e, 'claude_gpt'));
 
+  document.querySelectorAll('button[data-override-now]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const pool = btn.dataset.overrideNow;
+      const prefix = pool === 'gemini' ? 'gemini' : 'claude';
+      const input = byId(`override-${prefix}-input`);
+      if (!input) return;
+      input.value = nowToDatetimeLocal();
+      input.focus();
+      showToast(`已填入当前本地时间，点击「保存 ${poolLabel(pool)}配置」生效`);
+    });
+  });
+
+  document.querySelectorAll('button[data-override-clear]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      clearPoolCycleStartOverride(btn.dataset.overrideClear);
+    });
+  });
+
   on('upsert-pricing-form', 'submit', async (e) => {
     e.preventDefault();
     try {
@@ -1034,21 +1054,109 @@ async function switchOwnerCarpool(cpId) {
   }
 }
 
+function fmtMonthDayTime(iso) {
+  if (!iso) return '';
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return '';
+  const pad = (x) => String(x).padStart(2, '0');
+  return `${pad(d.getMonth() + 1)}/${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+}
+
+function isoToDatetimeLocal(iso) {
+  if (!iso) return '';
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return '';
+  const pad = (x) => String(x).padStart(2, '0');
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`;
+}
+
+function nowToDatetimeLocal() {
+  const d = new Date();
+  const pad = (x) => String(x).padStart(2, '0');
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`;
+}
+
+function datetimeLocalToISO(raw) {
+  const val = String(raw || '').trim();
+  if (!val) return '';
+  const d = new Date(val);
+  if (Number.isNaN(d.getTime())) return null;
+  return d.toISOString().replace(/\.\d{3}Z$/, 'Z');
+}
+
+async function loadAdminPoolsData() {
+  try {
+    const [poolsRes, dash7d] = await Promise.all([
+      apiFetch('/api/admin/pools'),
+      apiFetch('/api/dashboard?window=7d&pool=all'),
+    ]);
+    if (poolsRes?.pool_settings) {
+      state.adminPools = poolsRes.pool_settings;
+    }
+    if (dash7d?.team?.pools) {
+      state.pools7dSummary = dash7d.team.pools;
+    }
+  } catch (err) {
+    showToast(err.message, true);
+  }
+}
+
 async function savePoolSetting(e, pool) {
   e.preventDefault();
   const prefix = pool === 'gemini' ? 'gemini' : 'claude';
+  const rawOverride = (byId(`override-${prefix}-input`)?.value || '').trim();
+  const overrideISO = rawOverride ? datetimeLocalToISO(rawOverride) : '';
+  if (rawOverride && !overrideISO) {
+    showToast('本周期起算时间格式无效，请重新选择', true);
+    return;
+  }
   try {
     const res = await apiFetch(`/api/admin/pools/${pool}`, {
       method: 'PUT',
       body: JSON.stringify({
         cap_5h_usd: Number(byId(`cap-${prefix}-5h`)?.value),
         cap_7d_usd: Number(byId(`cap-${prefix}-7d`)?.value),
+        cycle_start_override: overrideISO,
       }),
     });
-    if (state.dashboard && res.pool_settings) {
-      state.dashboard.pool_settings = res.pool_settings;
+    if (res.pool_settings) {
+      state.adminPools = res.pool_settings;
+      if (state.dashboard) {
+        state.dashboard.pool_settings = res.pool_settings;
+      }
     }
-    showToast(`已更新 ${poolLabel(pool)} 官方参考额度`);
+    await Promise.all([loadDashboard(false), loadAdminPoolsData()]);
+    loadAdminPools();
+    if (overrideISO) {
+      showToast(`已保存 ${poolLabel(pool)}配置（本周期自 ${fmtMonthDayTime(overrideISO)} 起算）`);
+    } else {
+      showToast(`已保存 ${poolLabel(pool)}配置（默认跟随官方重置日 - 7 天）`);
+    }
+  } catch (err) {
+    showToast(err.message, true);
+  }
+}
+
+async function clearPoolCycleStartOverride(pool) {
+  const prefix = pool === 'gemini' ? 'gemini' : 'claude';
+  const input = byId(`override-${prefix}-input`);
+  try {
+    const res = await apiFetch(`/api/admin/pools/${pool}`, {
+      method: 'PUT',
+      body: JSON.stringify({
+        cycle_start_override: '',
+      }),
+    });
+    if (input) input.value = '';
+    if (res.pool_settings) {
+      state.adminPools = res.pool_settings;
+      if (state.dashboard) {
+        state.dashboard.pool_settings = res.pool_settings;
+      }
+    }
+    await Promise.all([loadDashboard(false), loadAdminPoolsData()]);
+    loadAdminPools();
+    showToast(`已恢复 ${poolLabel(pool)}默认周期起算时间`);
   } catch (err) {
     showToast(err.message, true);
   }
@@ -1132,22 +1240,34 @@ function renderPoolSummaryCard(poolKey, ps, badgeCls, badgeText, fillCls) {
     resetLineHtml = `<div class="metric-sub num">官方参考额度 ${fmtUSD(p.cap_usd)} · 已用 ${fmtPct(p.usage_pct_of_cap)}</div>`;
   }
 
-  const hasImplied = p.implied_pool_usd !== undefined && p.implied_pool_usd !== null && Number(p.implied_pool_usd) > 0;
+  const isLowSample = Boolean(p.implied_pool_low_sample);
+  const hasImplied = !isLowSample && p.implied_pool_usd !== undefined && p.implied_pool_usd !== null && Number(p.implied_pool_usd) > 0;
   const impliedValText = hasImplied
     ? fmtUSD(p.implied_pool_usd)
-    : hasOfficial
-      ? '待消耗 ≥1%'
-      : '待手动校准';
+    : isLowSample
+      ? '暂按参考池'
+      : hasOfficial
+        ? '待消耗 ≥5%'
+        : '待手动校准';
   const impliedSubText = hasImplied
     ? '全员接入后最准'
-    : hasOfficial
-      ? '已用≥1%自动反推'
-      : '填入剩余%即反推';
+    : isLowSample
+      ? '已用不足 5%'
+      : hasOfficial
+        ? '已用≥5%自动反推'
+        : '填入剩余%即反推';
+
+  const cycleOverrideBadge =
+    p.cycle_start_is_override && p.effective_cycle_start
+      ? `<div class="pool-meta-badges"><span class="badge badge-cycle-override num" title="站长手动校准本周期起算时间，仅影响 7 天滚动统计">自 ${escapeHTML(fmtMonthDayTime(p.effective_cycle_start))} 起算</span></div>`
+      : '';
 
   const sourceHint = hasOfficial
-    ? isManualOfficial
-      ? '来源：手动填入官方剩余 % · 实时计算额度 = 全车已上报 ÷ 官方已用%'
-      : '来源：官方 agy usage 同步 · 实时计算额度 = 全车已上报 ÷ 官方已用%'
+    ? isLowSample
+      ? '已用不足 5%，暂按参考池均摊（官方已用达到 5% 后自动启用实测满池）'
+      : isManualOfficial
+        ? '来源：手动填入官方剩余 % · 实时计算额度 = 全车已上报 ÷ 官方已用%'
+        : '来源：官方 agy usage 同步 · 实时计算额度 = 全车已上报 ÷ 官方已用%'
     : '使用静态参考池（可点击「填入官方 %」手动校准，或按需运行 agy-quota sync-official）';
 
   return `
@@ -1161,6 +1281,7 @@ function renderPoolSummaryCard(poolKey, ps, badgeCls, badgeText, fillCls) {
       </div>
       ${heroHtml}
       ${resetLineHtml}
+      ${cycleOverrideBadge}
       <div class="progress-wrap">
         <div class="progress-track">
           <div class="progress-fill ${effectiveFillCls}" style="width:${barPct}%"></div>
@@ -1465,16 +1586,48 @@ async function loadAdminPricing() {
   }
 }
 
+function renderPoolOverrideControl(poolKey, prefix, setting, summary7d) {
+  const input = byId(`override-${prefix}-input`);
+  const statusEl = byId(`override-status-${prefix}`);
+  const clearBtn = byId(`btn-override-clear-${prefix}`);
+  const overrideIso = (setting?.cycle_start_override || '').trim();
+  if (input) {
+    input.value = overrideIso ? isoToDatetimeLocal(overrideIso) : '';
+  }
+  if (clearBtn) {
+    clearBtn.disabled = !overrideIso;
+  }
+  if (!statusEl) return;
+  if (!overrideIso) {
+    statusEl.className = 'badge badge-neutral';
+    statusEl.textContent = '默认跟随官方重置日 - 7天';
+    return;
+  }
+  if (summary7d?.cycle_start_is_override) {
+    const startText = fmtMonthDayTime(summary7d.effective_cycle_start || overrideIso);
+    statusEl.className = 'badge badge-ok num';
+    statusEl.textContent = `已生效 · 自 ${startText} 起算`;
+    return;
+  }
+  const setText = fmtMonthDayTime(overrideIso);
+  statusEl.className = 'badge badge-warn num';
+  statusEl.textContent = setText ? `已设 ${setText}（未生效/已过周期）` : '已设置（当前周期未生效）';
+}
+
 function loadAdminPools() {
-  const ps = state.dashboard?.pool_settings || {};
+  const ps = state.adminPools || state.dashboard?.pool_settings || {};
+  const pools7d = state.pools7dSummary || (state.dashboard?.window === '7d' ? state.dashboard?.team?.pools : null) || {};
   if (ps.gemini) {
     if (byId('cap-gemini-5h')) byId('cap-gemini-5h').value = ps.gemini.cap_5h_usd;
     if (byId('cap-gemini-7d')) byId('cap-gemini-7d').value = ps.gemini.cap_7d_usd;
   }
+  renderPoolOverrideControl('gemini', 'gemini', ps.gemini, pools7d.gemini);
+
   if (ps.claude_gpt) {
     if (byId('cap-claude-5h')) byId('cap-claude-5h').value = ps.claude_gpt.cap_5h_usd;
     if (byId('cap-claude-7d')) byId('cap-claude-7d').value = ps.claude_gpt.cap_7d_usd;
   }
+  renderPoolOverrideControl('claude_gpt', 'claude', ps.claude_gpt, pools7d.claude_gpt);
 }
 
 /* ===== 一级页面 4：车队与安全 ===== */

@@ -134,13 +134,14 @@ type UsageEventRow struct {
 	OutputTokens    int64  `json:"output_tokens"`
 }
 
-// PoolSetting 表示单个车队内单个配额池的 20x 官方参考额度设置。
+// PoolSetting 表示单个车队内单个配额池的 20x 官方参考额度与手动周期起算时间设置。
 type PoolSetting struct {
-	CarpoolID int64   `json:"carpool_id"`
-	Pool      string  `json:"pool"`
-	Cap5hUSD  float64 `json:"cap_5h_usd"`
-	Cap7dUSD  float64 `json:"cap_7d_usd"`
-	UpdatedAt string  `json:"updated_at"`
+	CarpoolID          int64   `json:"carpool_id"`
+	Pool               string  `json:"pool"`
+	Cap5hUSD           float64 `json:"cap_5h_usd"`
+	Cap7dUSD           float64 `json:"cap_7d_usd"`
+	CycleStartOverride string  `json:"cycle_start_override"`
+	UpdatedAt          string  `json:"updated_at"`
 }
 
 // OfficialQuotaSnapshot 表示官方共享池配额快照（来源可为手动单次 `agy-quota sync-official`/CLI 或网页手动填入）。
@@ -327,6 +328,7 @@ CREATE TABLE IF NOT EXISTS pool_settings (
 	cap_7d_usd REAL NOT NULL,
 	cap_5h_calibrated INTEGER NOT NULL DEFAULT 0,
 	cap_7d_calibrated INTEGER NOT NULL DEFAULT 0,
+	cycle_start_override TEXT NOT NULL DEFAULT '',
 	updated_at TEXT NOT NULL,
 	PRIMARY KEY(carpool_id, pool)
 );
@@ -356,6 +358,9 @@ CREATE TABLE IF NOT EXISTS carpool_quota_snapshots (
 	}
 	if err := ensureTableColumn(s.db, "carpool_quota_snapshots", "source", "TEXT NOT NULL DEFAULT 'cli'"); err != nil {
 		return fmt.Errorf("迁移 carpool_quota_snapshots.source 列失败: %w", err)
+	}
+	if err := ensureTableColumn(s.db, "pool_settings", "cycle_start_override", "TEXT NOT NULL DEFAULT ''"); err != nil {
+		return fmt.Errorf("迁移 pool_settings.cycle_start_override 列失败: %w", err)
 	}
 	if _, err := s.db.Exec(`CREATE UNIQUE INDEX IF NOT EXISTS idx_members_carpool_email ON members(carpool_id, email) WHERE email != ''`); err != nil {
 		return fmt.Errorf("创建 members 邮箱唯一索引失败: %w", err)
@@ -1675,10 +1680,10 @@ func (s *ServerStore) DeletePricing(carpoolID, id int64) error {
 	return nil
 }
 
-// ListPoolSettings 返回指定车队各配额池的 20x 官方参考额度设置。
+// ListPoolSettings 返回指定车队各配额池的 20x 官方参考额度与周期起算覆盖设置。
 func (s *ServerStore) ListPoolSettings(carpoolID int64) (map[string]PoolSetting, error) {
 	rows, err := s.db.Query(`
-		SELECT carpool_id, pool, cap_5h_usd, cap_7d_usd, updated_at
+		SELECT carpool_id, pool, cap_5h_usd, cap_7d_usd, cycle_start_override, updated_at
 		FROM pool_settings WHERE carpool_id=?
 	`, carpoolID)
 	if err != nil {
@@ -1689,7 +1694,7 @@ func (s *ServerStore) ListPoolSettings(carpoolID int64) (map[string]PoolSetting,
 	out := make(map[string]PoolSetting)
 	for rows.Next() {
 		var ps PoolSetting
-		if err := rows.Scan(&ps.CarpoolID, &ps.Pool, &ps.Cap5hUSD, &ps.Cap7dUSD, &ps.UpdatedAt); err != nil {
+		if err := rows.Scan(&ps.CarpoolID, &ps.Pool, &ps.Cap5hUSD, &ps.Cap7dUSD, &ps.CycleStartOverride, &ps.UpdatedAt); err != nil {
 			return nil, err
 		}
 		out[ps.Pool] = ps
@@ -1697,17 +1702,51 @@ func (s *ServerStore) ListPoolSettings(carpoolID int64) (map[string]PoolSetting,
 	return out, rows.Err()
 }
 
-// UpdatePoolSetting 站长同时更新某池子的 5h 与 7d 官方参考额度。
-func (s *ServerStore) UpdatePoolSetting(carpoolID int64, pool string, cap5h, cap7d float64) error {
+// GetPoolSetting 查询指定车队单个配额池的设置记录。
+func (s *ServerStore) GetPoolSetting(carpoolID int64, pool string) (*PoolSetting, error) {
+	pool = pricing.NormalizePool(pool)
+	var ps PoolSetting
+	err := s.db.QueryRow(`
+		SELECT carpool_id, pool, cap_5h_usd, cap_7d_usd, cycle_start_override, updated_at
+		FROM pool_settings WHERE carpool_id=? AND pool=?
+	`, carpoolID, pool).Scan(&ps.CarpoolID, &ps.Pool, &ps.Cap5hUSD, &ps.Cap7dUSD, &ps.CycleStartOverride, &ps.UpdatedAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &ps, nil
+}
+
+// UpdatePoolSetting 站长更新某池子的 5h / 7d 官方参考额度；若显式传入 cycleStartOverride（非 nil），同步更新本周期起算时间覆盖（空串表示清除恢复默认），未传（nil）时保留既有覆盖值。
+func (s *ServerStore) UpdatePoolSetting(carpoolID int64, pool string, cap5h, cap7d float64, cycleStartOverride *string) error {
 	if cap5h <= 0 || cap7d <= 0 {
 		return errors.New("官方参考额度必须大于 0")
 	}
 	pool = pricing.NormalizePool(pool)
 	now := time.Now().UTC().Format(time.RFC3339)
+
+	if cycleStartOverride == nil {
+		_, err := s.db.Exec(`
+			UPDATE pool_settings SET cap_5h_usd=?, cap_7d_usd=?, updated_at=?
+			WHERE carpool_id=? AND pool=?
+		`, cap5h, cap7d, now, carpoolID, pool)
+		return err
+	}
+
+	normalizedOverride := strings.TrimSpace(*cycleStartOverride)
+	if normalizedOverride != "" {
+		t, err := parseFlexibleRFC3339(normalizedOverride)
+		if err != nil {
+			return errors.New("本周期起算时间格式无效，请使用 RFC3339 时间戳")
+		}
+		normalizedOverride = t.UTC().Format(time.RFC3339)
+	}
 	_, err := s.db.Exec(`
-		UPDATE pool_settings SET cap_5h_usd=?, cap_7d_usd=?, updated_at=?
+		UPDATE pool_settings SET cap_5h_usd=?, cap_7d_usd=?, cycle_start_override=?, updated_at=?
 		WHERE carpool_id=? AND pool=?
-	`, cap5h, cap7d, now, carpoolID, pool)
+	`, cap5h, cap7d, normalizedOverride, now, carpoolID, pool)
 	return err
 }
 

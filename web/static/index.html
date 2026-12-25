@@ -352,7 +352,21 @@
                   <input id="cap-gemini-7d" class="input num" type="number" step="1" min="1" required />
                 </div>
               </div>
-              <button class="btn btn-primary" type="submit">保存 Gemini 池参考额度</button>
+              <div class="pool-override-box">
+                <div class="pool-override-head">
+                  <label for="override-gemini-input">本周期起算时间（官方中途重置手动校准）</label>
+                  <span id="override-status-gemini" class="badge badge-neutral">默认跟随官方重置日 - 7天</span>
+                </div>
+                <div class="pool-override-controls">
+                  <input id="override-gemini-input" class="input num" type="datetime-local" aria-label="Gemini 池本周期起算时间" />
+                  <div class="pool-override-quick-btns">
+                    <button class="btn btn-sm" type="button" data-override-now="gemini">设为当前</button>
+                    <button id="btn-override-clear-gemini" class="btn btn-sm" type="button" data-override-clear="gemini">恢复默认</button>
+                  </div>
+                </div>
+                <div class="hint" style="margin-top:6px">仅作用于「7 天滚动」Gemini 池统计，历史流水完整保留；进入下周官方周期后自动失效。</div>
+              </div>
+              <button class="btn btn-primary" type="submit">保存 Gemini 池配置</button>
             </form>
 
             <form id="pool-form-claude" class="card">
@@ -370,7 +384,21 @@
                   <input id="cap-claude-7d" class="input num" type="number" step="1" min="1" required />
                 </div>
               </div>
-              <button class="btn btn-primary" type="submit">保存 Claude &amp; GPT 池参考额度</button>
+              <div class="pool-override-box">
+                <div class="pool-override-head">
+                  <label for="override-claude-input">本周期起算时间（官方中途重置手动校准）</label>
+                  <span id="override-status-claude" class="badge badge-neutral">默认跟随官方重置日 - 7天</span>
+                </div>
+                <div class="pool-override-controls">
+                  <input id="override-claude-input" class="input num" type="datetime-local" aria-label="Claude 与 GPT 池本周期起算时间" />
+                  <div class="pool-override-quick-btns">
+                    <button class="btn btn-sm" type="button" data-override-now="claude_gpt">设为当前</button>
+                    <button id="btn-override-clear-claude" class="btn btn-sm" type="button" data-override-clear="claude_gpt">恢复默认</button>
+                  </div>
+                </div>
+                <div class="hint" style="margin-top:6px">仅作用于「7 天滚动」Claude &amp; GPT 池统计，历史流水完整保留；进入下周官方周期后自动失效。</div>
+              </div>
+              <button class="btn btn-primary" type="submit">保存 Claude &amp; GPT 池配置</button>
             </form>
           </div>
         </section>
@@ -534,7 +562,7 @@
           <div class="field">
             <label for="om-remaining-pct">当前官方剩余百分比（0 ~ 100）</label>
             <input id="om-remaining-pct" class="input" type="number" min="0" max="100" step="0.1" placeholder="例如：88.3" required />
-            <div class="hint">填写剩余百分比（如官方显示剩余 80.5%，直接填 80.5；当已用 ≥ 1% 且全车有上报时自动反推实时计算额度）。</div>
+            <div class="hint">填写剩余百分比（如官方显示剩余 80.5%，直接填 80.5；当已用 ≥ 5% 且全车有上报时自动反推实时计算额度）。</div>
           </div>
           <div class="field">
             <label for="om-reset-time">官方重置时间（选填，东八区本地时间）</label>

@@ -807,6 +807,27 @@
   `;
   }
 
+  function formatPoolMetaSummary(poolData) {
+    const p = poolData || {};
+    const hasOfficial = Boolean(p.official_available && p.official_remaining_pct !== undefined);
+    const isLowSample = Boolean(p.implied_pool_low_sample);
+    const impliedTxt =
+      !isLowSample && p.implied_pool_usd && Number(p.implied_pool_usd) > 0
+        ? `计算 ${fmtUSD(p.implied_pool_usd)}`
+        : isLowSample
+          ? '已用不足 5%，暂按参考池'
+          : hasOfficial
+            ? '计算 待≥5%'
+            : '计算 待校准';
+    const cycleStartTxt =
+      p.cycle_start_is_override && p.effective_cycle_start
+        ? ` · 自 ${fmtResetShort(p.effective_cycle_start)} 起算`
+        : '';
+    const srcTxt = hasOfficial ? (p.quota_source === 'manual_official' ? ' · 手填' : ' · CLI') : '';
+    const resetTxt = hasOfficial && p.official_reset_at ? ` · 重置 ${fmtResetShort(p.official_reset_at)}` : '';
+    return `已报 ${fmtUSD(p.cost_usd)} · 参考 ${fmtUSD(p.cap_usd)} · ${impliedTxt}${cycleStartTxt}${resetTxt}${srcTxt}`;
+  }
+
   function renderDashboard(resp) {
     const loadingEl = byId('dashboard-loading');
     const emptyEl = byId('empty-state');
@@ -885,17 +906,11 @@
         : `${fmtUSD(poolData.cost_usd)} / 参考 ${fmtUSD(poolData.cap_usd)}`;
       byId(barId).style.width = `${pct}%`;
 
-      const impliedTxt =
-        poolData.implied_pool_usd && Number(poolData.implied_pool_usd) > 0
-          ? `计算 ${fmtUSD(poolData.implied_pool_usd)}`
-          : hasOfficial
-            ? '计算 待≥1%'
-            : '计算 待校准';
-      const srcTxt = hasOfficial ? (poolData.quota_source === 'manual_official' ? ' · 手填' : ' · CLI') : '';
-      const resetTxt = hasOfficial && poolData.official_reset_at ? ` · 重置 ${fmtResetShort(poolData.official_reset_at)}` : '';
       const poolMetaEl = byId(metaId);
       if (poolMetaEl) {
-        poolMetaEl.textContent = `已报 ${fmtUSD(poolData.cost_usd)} · 参考 ${fmtUSD(poolData.cap_usd)} · ${impliedTxt}${resetTxt}${srcTxt}`;
+        const metaText = formatPoolMetaSummary(poolData);
+        poolMetaEl.textContent = metaText;
+        poolMetaEl.title = metaText;
       }
     };
 
@@ -1307,6 +1322,7 @@
     maybeAutoReloadOnInvalidToken,
     resolveMemberQuota,
     renderMemberCard,
+    formatPoolMetaSummary,
   };
 
   if (typeof globalThis !== 'undefined') {

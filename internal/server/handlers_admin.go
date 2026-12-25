@@ -2,9 +2,11 @@ package server
 
 import (
 	"errors"
+	"math"
 	"net/http"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/agy-quota/agy-quota/internal/pricing"
 	"github.com/agy-quota/agy-quota/internal/storage"
@@ -264,20 +266,97 @@ func (s *Server) handleAdminDeletePricing(w http.ResponseWriter, r *http.Request
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
+func (s *Server) handleAdminListPools(w http.ResponseWriter, r *http.Request, auth *AuthContext) {
+	pools, err := s.store.ListPoolSettings(auth.CarpoolID)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "读取池子配置失败")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"pool_settings": pools,
+	})
+}
+
 type updatePoolRequest struct {
-	Cap5hUSD float64 `json:"cap_5h_usd"`
-	Cap7dUSD float64 `json:"cap_7d_usd"`
-	Note     string  `json:"note"`
+	Cap5hUSD           *float64 `json:"cap_5h_usd,omitempty"`
+	Cap7dUSD           *float64 `json:"cap_7d_usd,omitempty"`
+	CycleStartOverride *string  `json:"cycle_start_override,omitempty"`
+	Note               string   `json:"note,omitempty"`
 }
 
 func (s *Server) handleAdminUpdatePool(w http.ResponseWriter, r *http.Request, auth *AuthContext) {
-	pool := pricing.NormalizePool(r.PathValue("pool"))
+	rawPool := strings.ToLower(strings.TrimSpace(r.PathValue("pool")))
+	var pool string
+	switch rawPool {
+	case pricing.PoolGemini:
+		pool = pricing.PoolGemini
+	case pricing.PoolClaudeGPT:
+		pool = pricing.PoolClaudeGPT
+	default:
+		writeError(w, http.StatusBadRequest, "无效的配额池标识（仅支持 gemini 或 claude_gpt）")
+		return
+	}
+
 	var req updatePoolRequest
 	if status, msg := decodeJSONWithLimit(w, r, maxJSONBodyBytes, &req); status != 0 {
 		writeError(w, status, msg)
 		return
 	}
-	if err := s.store.UpdatePoolSetting(auth.CarpoolID, pool, req.Cap5hUSD, req.Cap7dUSD); err != nil {
+	if req.Cap5hUSD == nil && req.Cap7dUSD == nil && req.CycleStartOverride == nil {
+		writeError(w, http.StatusBadRequest, "请提供要更新的池子配置")
+		return
+	}
+
+	existing, err := s.store.GetPoolSetting(auth.CarpoolID, pool)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "读取现有池子配置失败")
+		return
+	}
+	if existing == nil {
+		writeError(w, http.StatusNotFound, "目标配额池配置不存在")
+		return
+	}
+
+	cap5h := existing.Cap5hUSD
+	if req.Cap5hUSD != nil {
+		if math.IsNaN(*req.Cap5hUSD) || math.IsInf(*req.Cap5hUSD, 0) || *req.Cap5hUSD <= 0 {
+			writeError(w, http.StatusBadRequest, "官方参考额度必须大于 0")
+			return
+		}
+		cap5h = *req.Cap5hUSD
+	}
+	cap7d := existing.Cap7dUSD
+	if req.Cap7dUSD != nil {
+		if math.IsNaN(*req.Cap7dUSD) || math.IsInf(*req.Cap7dUSD, 0) || *req.Cap7dUSD <= 0 {
+			writeError(w, http.StatusBadRequest, "官方参考额度必须大于 0")
+			return
+		}
+		cap7d = *req.Cap7dUSD
+	}
+
+	var overridePtr *string
+	if req.CycleStartOverride != nil {
+		rawOverride := strings.TrimSpace(*req.CycleStartOverride)
+		if rawOverride == "" {
+			empty := ""
+			overridePtr = &empty
+		} else {
+			ovTime, parseErr := parseDashboardRFC3339(rawOverride)
+			if parseErr != nil {
+				writeError(w, http.StatusBadRequest, "本周期起算时间格式无效，请使用合法 RFC3339 时间戳")
+				return
+			}
+			ovUTC := ovTime.UTC()
+			if ovUTC.After(s.nowFunc().UTC().Add(5 * time.Minute)) {
+				writeError(w, http.StatusBadRequest, "本周期起算时间不能晚于当前时间")
+				return
+			}
+			norm := ovUTC.Format(time.RFC3339)
+			overridePtr = &norm
+		}
+	}
+
+	if err := s.store.UpdatePoolSetting(auth.CarpoolID, pool, cap5h, cap7d, overridePtr); err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}

@@ -127,6 +127,7 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("GET /api/admin/pricing", s.requireCarpoolManager(s.handleAdminListPricing))
 	s.mux.HandleFunc("POST /api/admin/pricing", s.requireCarpoolManager(s.handleAdminUpsertPricing))
 	s.mux.HandleFunc("DELETE /api/admin/pricing/{id}", s.requireCarpoolManager(s.handleAdminDeletePricing))
+	s.mux.HandleFunc("GET /api/admin/pools", s.requireCarpoolManager(s.handleAdminListPools))
 	s.mux.HandleFunc("PUT /api/admin/pools/{pool}", s.requireCarpoolManager(s.handleAdminUpdatePool))
 
 	// 站长专属多车管理接口（仅 owner）

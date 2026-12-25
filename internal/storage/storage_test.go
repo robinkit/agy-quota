@@ -579,6 +579,131 @@ func TestMigrateBackfillsGemini35FlashLiteWithoutOverwritingCustom(t *testing.T)
 	}
 }
 
+func TestMigratePoolSettingsCycleStartOverrideAndPreserveOnPartialUpdate(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "legacy-pool-override.db")
+	// 1. 直接构造不含 cycle_start_override 列的老库（保留 usage_events 历史流水）
+	rawDB, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	legacySQL := `
+CREATE TABLE carpools (
+	id INTEGER PRIMARY KEY AUTOINCREMENT,
+	name TEXT NOT NULL,
+	code_hash TEXT NOT NULL UNIQUE,
+	code_hint TEXT NOT NULL,
+	max_seats INTEGER NOT NULL DEFAULT 0,
+	locked INTEGER NOT NULL DEFAULT 0,
+	bound_accounts TEXT NOT NULL DEFAULT '',
+	strict_account_match INTEGER NOT NULL DEFAULT 1,
+	created_at TEXT NOT NULL,
+	updated_at TEXT NOT NULL
+);
+CREATE TABLE members (
+	id INTEGER PRIMARY KEY AUTOINCREMENT,
+	carpool_id INTEGER NOT NULL REFERENCES carpools(id) ON DELETE CASCADE,
+	email TEXT NOT NULL DEFAULT '',
+	name TEXT NOT NULL,
+	role TEXT NOT NULL DEFAULT 'member',
+	share_weight REAL NOT NULL DEFAULT 1.0,
+	device_token_hash TEXT NOT NULL UNIQUE,
+	device_token_prefix TEXT NOT NULL,
+	enabled INTEGER NOT NULL DEFAULT 1,
+	last_heartbeat_at TEXT NOT NULL DEFAULT '',
+	agent_version TEXT NOT NULL DEFAULT '',
+	agent_os TEXT NOT NULL DEFAULT '',
+	detected_account_mask TEXT NOT NULL DEFAULT '',
+	account_match_status TEXT NOT NULL DEFAULT '',
+	filtered_count INTEGER NOT NULL DEFAULT 0,
+	created_at TEXT NOT NULL
+);
+CREATE TABLE usage_events (
+	id INTEGER PRIMARY KEY AUTOINCREMENT,
+	carpool_id INTEGER NOT NULL REFERENCES carpools(id) ON DELETE CASCADE,
+	member_id INTEGER NOT NULL REFERENCES members(id) ON DELETE CASCADE,
+	session_hash TEXT NOT NULL,
+	step_index INTEGER NOT NULL,
+	created_at TEXT NOT NULL,
+	model TEXT NOT NULL,
+	input_tokens INTEGER NOT NULL DEFAULT 0,
+	cache_read_tokens INTEGER NOT NULL DEFAULT 0,
+	output_tokens INTEGER NOT NULL DEFAULT 0,
+	ingested_at TEXT NOT NULL,
+	UNIQUE(carpool_id, member_id, session_hash, step_index)
+);
+CREATE TABLE pool_settings (
+	carpool_id INTEGER NOT NULL REFERENCES carpools(id) ON DELETE CASCADE,
+	pool TEXT NOT NULL,
+	cap_5h_usd REAL NOT NULL,
+	cap_7d_usd REAL NOT NULL,
+	cap_5h_calibrated INTEGER NOT NULL DEFAULT 0,
+	cap_7d_calibrated INTEGER NOT NULL DEFAULT 0,
+	updated_at TEXT NOT NULL,
+	PRIMARY KEY(carpool_id, pool)
+);
+INSERT INTO carpools(id, name, code_hash, code_hint, created_at, updated_at)
+VALUES(1, '老车队', 'legacy-code-hash', 'AGY-****-OLD1', '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z');
+INSERT INTO members(id, carpool_id, email, name, role, device_token_hash, device_token_prefix, created_at)
+VALUES(1, 1, 'alice@gmail.com', 'Alice', 'captain', 'legacy-tok-hash', 'agy_dev_old...', '2026-12-01T00:00:00Z');
+INSERT INTO usage_events(carpool_id, member_id, session_hash, step_index, created_at, model, input_tokens, cache_read_tokens, output_tokens, ingested_at)
+VALUES(1, 1, 'hist-session-01', 1, '2026-12-24T04:00:00Z', 'gemini-4-neon', 1000, 500, 200, '2026-12-24T04:01:00Z');
+INSERT INTO pool_settings(carpool_id, pool, cap_5h_usd, cap_7d_usd, updated_at)
+VALUES(1, 'gemini', 600, 2400, '2026-12-01T00:00:00Z'), (1, 'claude_gpt', 25, 50, '2026-12-01T00:00:00Z');
+`
+	if _, err := rawDB.Exec(legacySQL); err != nil {
+		t.Fatalf("seed legacy db failed: %v", err)
+	}
+	_ = rawDB.Close()
+
+	// 2. 用 OpenServerStore 打开老库，验证平滑新增 cycle_start_override 列且不损 usage_events
+	store, err := OpenServerStore(dbPath)
+	if err != nil {
+		t.Fatalf("OpenServerStore migrate failed: %v", err)
+	}
+	defer store.Close()
+
+	pools, err := store.ListPoolSettings(1)
+	if err != nil {
+		t.Fatalf("ListPoolSettings failed: %v", err)
+	}
+	if pools[pricing.PoolGemini].CycleStartOverride != "" || pools[pricing.PoolClaudeGPT].CycleStartOverride != "" {
+		t.Fatalf("migrated cycle_start_override should default to empty string, got %+v", pools)
+	}
+	evs, err := store.QueryUsageEventsSince(1, mustParseTime("2026-12-20T00:00:00Z"), mustParseTime("2026-12-26T00:00:00Z"))
+	if err != nil || len(evs) != 1 || evs[0].SessionHash != "hist-session-01" {
+		t.Fatalf("usage_events must remain intact after migration, got %+v err=%v", evs, err)
+	}
+
+	// 3. 写入带时区的 override -> 自动归一化为 UTC RFC3339
+	ov := "2026-12-25T08:00:00+08:00"
+	if err := store.UpdatePoolSetting(1, pricing.PoolGemini, 600, 2400, &ov); err != nil {
+		t.Fatalf("UpdatePoolSetting with override failed: %v", err)
+	}
+	gem, err := store.GetPoolSetting(1, pricing.PoolGemini)
+	if err != nil || gem == nil || gem.CycleStartOverride != "2026-12-25T00:00:00Z" {
+		t.Fatalf("expected normalized UTC override 2026-12-25T00:00:00Z, got %+v err=%v", gem, err)
+	}
+
+	// 4. 老路径（cycleStartOverride == nil）仅更新参考额度 -> 绝不静默清空已有 cycle_start_override
+	if err := store.UpdatePoolSetting(1, pricing.PoolGemini, 650, 2600, nil); err != nil {
+		t.Fatalf("UpdatePoolSetting with nil override failed: %v", err)
+	}
+	gem, err = store.GetPoolSetting(1, pricing.PoolGemini)
+	if err != nil || gem.Cap5hUSD != 650 || gem.Cap7dUSD != 2600 || gem.CycleStartOverride != "2026-12-25T00:00:00Z" {
+		t.Fatalf("nil override must preserve existing cycle_start_override, got %+v err=%v", gem, err)
+	}
+
+	// 5. 显式传空串 -> 清除恢复默认
+	empty := ""
+	if err := store.UpdatePoolSetting(1, pricing.PoolGemini, 650, 2600, &empty); err != nil {
+		t.Fatalf("UpdatePoolSetting clear override failed: %v", err)
+	}
+	gem, err = store.GetPoolSetting(1, pricing.PoolGemini)
+	if err != nil || gem.CycleStartOverride != "" {
+		t.Fatalf("empty override should clear value, got %+v err=%v", gem, err)
+	}
+}
+
 func mustParseTime(s string) time.Time {
 	tm, err := time.Parse(time.RFC3339, s)
 	if err != nil {

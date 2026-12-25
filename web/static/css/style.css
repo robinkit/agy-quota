@@ -1828,6 +1828,67 @@ tr:last-child td {
   line-height: 1.45;
 }
 
+.pool-meta-badges {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  margin-top: 6px;
+}
+
+.badge-cycle-override {
+  background: var(--primary-soft);
+  color: var(--primary);
+  border: 1px solid rgba(37, 99, 235, 0.2);
+  font-size: 11px;
+  padding: 2px 8px;
+}
+
+/* 池子与费率 Tab：本周期起算时间手动校准区 */
+.pool-override-box {
+  margin: 4px 0 14px;
+  padding: 12px 13px;
+  background: var(--surface-subtle);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+}
+
+.pool-override-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-bottom: 8px;
+}
+
+.pool-override-head label {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--text);
+  margin: 0;
+}
+
+.pool-override-controls {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.pool-override-controls .input {
+  flex: 1 1 200px;
+  min-width: 0;
+  background: var(--surface);
+}
+
+.pool-override-quick-btns {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
 .pool-card-head-right {
   display: inline-flex;
   align-items: center;
@@ -1949,6 +2010,20 @@ tr:last-child td {
   }
   .pool-metric-val {
     font-size: 12.5px;
+  }
+  .pool-override-controls {
+    flex-direction: column;
+    align-items: stretch;
+  }
+  .pool-override-controls .input {
+    flex: none;
+    width: 100%;
+  }
+  .pool-override-quick-btns {
+    width: 100%;
+  }
+  .pool-override-quick-btns .btn {
+    flex: 1 1 0;
   }
   .btn-official-manual {
     margin-left: 0;

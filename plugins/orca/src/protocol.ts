@@ -129,6 +129,10 @@ export interface PoolSummary {
   quota_source?: 'official_agy_usage' | 'manual_official' | 'static_reference' | string
   window_start?: string
   window_end?: string
+  cycle_start_override?: string
+  effective_cycle_start?: string
+  cycle_start_is_override?: boolean
+  implied_pool_low_sample?: boolean
 }
 
 /** 服务端看板全队汇总。 */

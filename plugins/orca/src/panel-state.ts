@@ -9,7 +9,8 @@ import {
   type DashboardPool,
   type DashboardWindow,
   type MemberCard,
-  type PluginSettings
+  type PluginSettings,
+  type PoolSummary
 } from './protocol.ts'
 
 export const WINDOW_OPTIONS: ReadonlyArray<{ value: DashboardWindow; label: string }> = [
@@ -214,6 +215,42 @@ export function formatResetShort(isoString?: string): string {
   if (Number.isNaN(d.getTime())) return ''
   const pad = (n: number) => String(n).padStart(2, '0')
   return `${pad(d.getMonth() + 1)}/${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`
+}
+
+/** 格式化池子卡片单行底部说明（兼容手动起算时间与 <5% 低样本保护，保持单行不撑高面板）。 */
+export function formatPoolFootLine(
+  pool: PoolSummary | undefined,
+  hasOfficial: boolean,
+  costUsd: number,
+  usedPct: number,
+  refCapUsd: number
+): string {
+  const cycleShort =
+    pool?.cycle_start_is_override && pool.effective_cycle_start
+      ? formatResetShort(pool.effective_cycle_start)
+      : ''
+  const cycleTag = cycleShort ? `自 ${cycleShort} 起算` : ''
+  const isLowSample = Boolean(pool?.implied_pool_low_sample)
+
+  if (hasOfficial) {
+    if (isLowSample) {
+      return [cycleTag, '已用不足 5%，暂按参考池均摊', `已报 ${formatUsd(costUsd)}`]
+        .filter(Boolean)
+        .join(' · ')
+    }
+    return [
+      cycleTag,
+      `全车已报 ${formatUsd(costUsd)}（已用 ${formatPercent(usedPct)}）`,
+      `参考 ${formatUsdCompact(refCapUsd)}`
+    ]
+      .filter(Boolean)
+      .join(' · ')
+  }
+
+  if (cycleTag) {
+    return `${cycleTag} · 未校准官方余量`
+  }
+  return '未校准官方余量 · 点击「上传官方余量」获取真实满池与重置倒计时'
 }
 
 export interface ConfigValidationResult {

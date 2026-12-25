@@ -6,6 +6,7 @@ import {
   formatConnectionBadge,
   formatHeartbeatLabel,
   formatPercent,
+  formatPoolFootLine,
   formatRelativeTime,
   formatResetShort,
   formatSelfFocusTitle,
@@ -537,8 +538,11 @@ function renderSharedPoolHero(
   )
   const remPct = Number(primaryPool?.official_remaining_pct ?? 100)
   const usedPct = Number(primaryPool?.official_used_pct ?? 0)
+  const isLowSample = Boolean(primaryPool?.implied_pool_low_sample)
   const impliedUsd =
-    typeof primaryPool?.implied_pool_usd === 'number' && primaryPool.implied_pool_usd > 0
+    !isLowSample &&
+    typeof primaryPool?.implied_pool_usd === 'number' &&
+    primaryPool.implied_pool_usd > 0
       ? primaryPool.implied_pool_usd
       : 0
   const effectivePoolUsd = impliedUsd > 0 ? impliedUsd : refCapUsd
@@ -549,6 +553,7 @@ function renderSharedPoolHero(
   const resetShort = hasOfficial ? formatResetShort(primaryPool?.official_reset_at) : ''
   const sourceLabel =
     primaryPool?.quota_source === 'manual_official' ? '手填校准' : 'CLI 校准'
+  const heroFootText = formatPoolFootLine(primaryPool, hasOfficial, costUsd, usedPct, refCapUsd)
 
   const renderClaudeSubBar = (): string => {
     if (pool !== 'all' || !claudePool) return ''
@@ -562,13 +567,31 @@ function renderSharedPoolHero(
       : clampProgressPct(claudePool.usage_pct_of_cap)
     const cTone = resolveProgressTone(cHasOfficial ? cUsed : claudePool.usage_pct_of_cap)
     const cFillCls = cTone === 'ok' ? 'tone-claude' : `tone-${cTone}`
+    const cLowSample = Boolean(claudePool.implied_pool_low_sample)
     const cImplied =
-      typeof claudePool.implied_pool_usd === 'number' && claudePool.implied_pool_usd > 0
+      !cLowSample &&
+      typeof claudePool.implied_pool_usd === 'number' &&
+      claudePool.implied_pool_usd > 0
         ? claudePool.implied_pool_usd
         : 0
+    const cCycleShort =
+      claudePool.cycle_start_is_override && claudePool.effective_cycle_start
+        ? formatResetShort(claudePool.effective_cycle_start)
+        : ''
+    const cCapPart =
+      cImplied > 0
+        ? `算 ${formatUsdCompact(cImplied)}`
+        : cLowSample
+          ? `参 ${formatUsdCompact(claudePool.cap_usd)}`
+          : `参 ${formatUsdCompact(claudePool.cap_usd)}`
     const rightText = cHasOfficial
-      ? `剩余 ${formatPercent(cRem)} · ${formatUsd(claudePool.cost_usd)} / ${cImplied > 0 ? `算 ${formatUsdCompact(cImplied)}` : `参 ${formatUsdCompact(claudePool.cap_usd)}`}`
+      ? `剩余 ${formatPercent(cRem)} · ${formatUsd(claudePool.cost_usd)} / ${cCapPart}`
       : `${formatUsd(claudePool.cost_usd)} / 参 ${formatUsdCompact(claudePool.cap_usd)} · ${formatPercent(claudePool.usage_pct_of_cap)}`
+    const subTitleParts = [
+      'Claude & GPT 独立配额池',
+      cCycleShort ? `自 ${cCycleShort} 起算` : '',
+      cLowSample ? '已用不足 5%，暂按参考池均摊' : ''
+    ].filter(Boolean)
 
     return `
       <div class="aq-subpool-row">
@@ -581,7 +604,7 @@ function renderSharedPoolHero(
             <div class="aq-bar-fill ${cFillCls}" style="width: ${cBarPct}%"></div>
           </div>
         </div>
-        <span class="aq-subpool-val aq-num" title="Claude & GPT 独立配额池">${esc(rightText)}</span>
+        <span class="aq-subpool-val aq-num" title="${esc(subTitleParts.join(' · '))}">${esc(rightText)}</span>
       </div>
     `
   }
@@ -617,9 +640,9 @@ function renderSharedPoolHero(
             <span class="aq-hero-big-label">官方剩余</span>
           </div>
           <div class="aq-hero-caps">
-            <div class="aq-hero-cap-item" title="实时计算满池 = 全车已报 ÷ 官方已用%">
+            <div class="aq-hero-cap-item" title="${esc(isLowSample ? '官方已用不足 5%，暂按参考池均摊' : '实时计算满池 = 全车已报 ÷ 官方已用%')}">
               <span class="aq-hero-cap-label">实测满池</span>
-              <span class="aq-hero-cap-val aq-num">${esc(impliedUsd > 0 ? `≈ ${formatUsdCompact(impliedUsd)}` : '待≥1%')}</span>
+              <span class="aq-hero-cap-val aq-num">${esc(impliedUsd > 0 ? `≈ ${formatUsdCompact(impliedUsd)}` : isLowSample ? '暂按参考' : '待≥5%')}</span>
             </div>
             <div class="aq-hero-cap-item" title="按当前 ${memberDivisor} 位在车成员均摊">
               <span class="aq-hero-cap-label">${impliedUsd > 0 ? '人均可用' : '人均参考'}</span>
@@ -651,11 +674,7 @@ function renderSharedPoolHero(
       </div>
 
       <div class="aq-hero-foot aq-num">
-        ${
-          hasOfficial
-            ? `<span>全车已报 ${esc(formatUsd(costUsd))}（已用 ${esc(formatPercent(usedPct))}） · 参考 ${esc(formatUsdCompact(refCapUsd))}</span>`
-            : `<span>未校准官方余量 · 点击「上传官方余量」获取真实满池与重置倒计时</span>`
-        }
+        <span class="aq-hero-foot-text" title="${esc(heroFootText)}">${esc(heroFootText)}</span>
       </div>
 
       ${renderClaudeSubBar()}

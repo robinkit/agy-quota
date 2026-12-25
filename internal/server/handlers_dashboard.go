@@ -61,6 +61,12 @@ type MemberCard struct {
 	Models             []ModelBreakdown `json:"models"`
 }
 
+const (
+	// minImpliedPoolUsedFrac 表示启用官方实测满池反推（implied_pool_usd -> effective_cap_usd）的最小已用比例门槛（5%）。
+	// 低于 5% 时分母极小、波动失真严重，自动回退到静态参考池。
+	minImpliedPoolUsedFrac = 0.05
+)
+
 // PoolSummary 描述单个配额池的窗口消耗、官方实时快照与参考/反推容量基准。
 type PoolSummary struct {
 	Pool                 string   `json:"pool"`
@@ -83,6 +89,10 @@ type PoolSummary struct {
 	QuotaSource          string   `json:"quota_source"`
 	WindowStart          string   `json:"window_start,omitempty"`
 	WindowEnd            string   `json:"window_end,omitempty"`
+	CycleStartOverride   string   `json:"cycle_start_override"`
+	EffectiveCycleStart  string   `json:"effective_cycle_start"`
+	CycleStartIsOverride bool     `json:"cycle_start_is_override"`
+	ImpliedPoolLowSample bool     `json:"implied_pool_low_sample"`
 }
 
 // CarpoolMemberOption 描述顶栏“我的身份”下拉菜单中的可选成员项。
@@ -223,17 +233,20 @@ func (s *Server) handleDashboard(w http.ResponseWriter, r *http.Request, auth *A
 		return
 	}
 
-	// 计算每个配额池的实际统计窗口与官方快照状态（有新鲜官方快照且 reset_time 有效时直接对齐官方周期；手填无 reset_time 时回退常规窗口但仍展示官方剩余与实时计算额度）。
+	// 计算每个配额池的实际统计窗口与官方快照状态（有新鲜官方快照且 reset_time 有效时直接对齐官方周期；手填无 reset_time 时回退常规窗口但仍展示官方剩余与实时计算额度；7d 窗口支持站长按池独立手动校准起算时间）。
 	type poolEffectiveWindow struct {
-		start            time.Time
-		end              time.Time
-		officialAvail    bool
-		remainingFrac    float64
-		usedFrac         float64
-		officialResetAt  string
-		officialObserved string
-		quotaSource      string
-		aligned          bool
+		start                time.Time
+		end                  time.Time
+		hasResetTime         bool
+		resetTime            time.Time
+		officialAvail        bool
+		remainingFrac        float64
+		usedFrac             float64
+		officialResetAt      string
+		officialObserved     string
+		quotaSource          string
+		aligned              bool
+		cycleStartIsOverride bool
 	}
 	poolWindows := make(map[string]poolEffectiveWindow, 2)
 	queryStart := startUTC
@@ -273,12 +286,14 @@ func (s *Server) handleDashboard(w http.ResponseWriter, r *http.Request, auth *A
 									pw.quotaSource = qSource
 									pw.start = resetUTC.Add(-winDur)
 									pw.end = resetUTC
+									pw.hasResetTime = true
+									pw.resetTime = resetUTC
 									pw.aligned = true
 								}
 							}
 						} else if rf >= 1.0-1e-9 || qSource == "manual_official" {
 							// 尚未消耗（remaining_fraction == 1 且无 reset_time）或网页手填未指定重置时间：
-							// 窗口回退常规 7d/5h，同时展示官方剩余百分比并在已用≥1%时反推实时计算额度。
+							// 窗口回退常规 7d/5h，同时展示官方剩余百分比并在已用≥5%时反推实时计算额度。
 							pw.officialAvail = true
 							pw.remainingFrac = rf
 							pw.usedFrac = 1.0 - rf
@@ -289,6 +304,23 @@ func (s *Server) handleDashboard(w http.ResponseWriter, r *http.Request, auth *A
 				}
 			}
 		}
+
+		// 仅对 7d 窗口按池应用站长手动校准的起算时间（5h / today / 30d 保持完整历史不受影响）。
+		// 仅当 baseStart < override <= now（且若有有效 reset_time 则 override < reset_time）时生效，进入下个自然周期自动失效。
+		if window == "7d" {
+			if rawOverride := strings.TrimSpace(poolSettings[pKey].CycleStartOverride); rawOverride != "" {
+				if ovTime, ovErr := parseDashboardRFC3339(rawOverride); ovErr == nil {
+					ovUTC := ovTime.UTC()
+					baseStart := pw.start
+					if ovUTC.After(baseStart) && !ovUTC.After(nowUTC) && (!pw.hasResetTime || ovUTC.Before(pw.resetTime)) {
+						pw.start = ovUTC
+						pw.cycleStartIsOverride = true
+						pw.aligned = true
+					}
+				}
+			}
+		}
+
 		poolWindows[pKey] = pw
 		if pw.start.Before(queryStart) {
 			queryStart = pw.start
@@ -349,15 +381,18 @@ func (s *Server) handleDashboard(w http.ResponseWriter, r *http.Request, auth *A
 		capVal := resolvePoolCapForWindow(ps, window)
 		pw := poolWindows[pKey]
 		summary := PoolSummary{
-			Pool:            pKey,
-			Label:           pricing.PoolDisplayName(pKey),
-			CapUSD:          round2(capVal),
-			ReferenceCapUSD: round2(capVal),
-			Cap5hUSD:        ps.Cap5hUSD,
-			Cap7dUSD:        ps.Cap7dUSD,
-			QuotaSource:     "static_reference",
-			WindowStart:     pw.start.UTC().Format(time.RFC3339),
-			WindowEnd:       pw.end.UTC().Format(time.RFC3339),
+			Pool:                 pKey,
+			Label:                pricing.PoolDisplayName(pKey),
+			CapUSD:               round2(capVal),
+			ReferenceCapUSD:      round2(capVal),
+			Cap5hUSD:             ps.Cap5hUSD,
+			Cap7dUSD:             ps.Cap7dUSD,
+			QuotaSource:          "static_reference",
+			WindowStart:          pw.start.UTC().Format(time.RFC3339),
+			WindowEnd:            pw.end.UTC().Format(time.RFC3339),
+			CycleStartOverride:   strings.TrimSpace(ps.CycleStartOverride),
+			EffectiveCycleStart:  pw.start.UTC().Format(time.RFC3339),
+			CycleStartIsOverride: pw.cycleStartIsOverride,
 		}
 		if pw.officialAvail {
 			remPct := round2(pw.remainingFrac * 100.0)
@@ -494,8 +529,11 @@ func (s *Server) handleDashboard(w http.ResponseWriter, r *http.Request, auth *A
 		ps.EffectiveCapUSD = ps.CapUSD
 		ps.CapSource = "reference"
 		if pw, ok := poolWindows[k]; ok && pw.officialAvail {
-			// 官方已消耗 >= 1% 且本周期全车已上报等效金额 > 0 时，反推满池实时计算额度。
-			if pw.usedFrac >= 0.01 && rawPoolCost > 0 {
+			// 官方已消耗 >= 5% 且本周期全车已上报等效金额 > 0 时，才启用反推满池实时计算额度；
+			// 已用不足 5%（剩余 > 95%）时分母极小易失真，自动回退静态参考池并向前端返回低样本标记。
+			if pw.usedFrac+1e-9 < minImpliedPoolUsedFrac {
+				ps.ImpliedPoolLowSample = true
+			} else if rawPoolCost > 0 {
 				implied := round2(rawPoolCost / pw.usedFrac)
 				ps.ImpliedPoolUSD = &implied
 				if implied > 0 {

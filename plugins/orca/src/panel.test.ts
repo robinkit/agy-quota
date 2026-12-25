@@ -6,6 +6,7 @@ import {
   formatConnectionBadge,
   formatHeartbeatLabel,
   formatPercent,
+  formatPoolFootLine,
   formatRelativeTime,
   formatSelfFocusTitle,
   formatTokensCompact,
@@ -191,4 +192,58 @@ test('formatOfficialQuotaSummary 正确格式化官方余量提示', () => {
     '已上传官方余量：Gemini 剩 82%'
   )
   assert.equal(formatOfficialQuotaSummary([]), '已上传官方余量')
+})
+
+test('formatPoolFootLine 兼容手动周期起算时间与 <5% 低样本防抖提示', () => {
+  const lowSampleLine = formatPoolFootLine(
+    {
+      pool: 'gemini',
+      label: 'Gemini 池',
+      cost_usd: 18.5,
+      cap_usd: 2400,
+      usage_pct_of_cap: 0.77,
+      event_count: 12,
+      cap_5h_usd: 600,
+      cap_7d_usd: 2400,
+      official_available: true,
+      official_remaining_pct: 98.4,
+      official_used_pct: 1.6,
+      cycle_start_override: '2026-12-25T00:00:00Z',
+      effective_cycle_start: '2026-12-25T00:00:00Z',
+      cycle_start_is_override: true,
+      implied_pool_low_sample: true
+    },
+    true,
+    18.5,
+    1.6,
+    2400
+  )
+  assert.ok(lowSampleLine.includes('起算'))
+  assert.ok(lowSampleLine.includes('已用不足 5%，暂按参考池均摊'))
+  assert.ok(lowSampleLine.includes('$18.50'))
+
+  const normalLine = formatPoolFootLine(
+    {
+      pool: 'claude_gpt',
+      label: 'Claude & GPT 池',
+      cost_usd: 20,
+      cap_usd: 50,
+      usage_pct_of_cap: 40,
+      event_count: 10,
+      cap_5h_usd: 25,
+      cap_7d_usd: 50,
+      official_available: true,
+      official_remaining_pct: 66.7,
+      official_used_pct: 33.3,
+      cycle_start_is_override: false,
+      implied_pool_low_sample: false
+    },
+    true,
+    20,
+    33.3,
+    50
+  )
+  assert.ok(!normalLine.includes('起算'))
+  assert.ok(!normalLine.includes('已用不足 5%'))
+  assert.ok(normalLine.includes('全车已报 $20.00'))
 })

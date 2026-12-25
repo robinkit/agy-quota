@@ -1341,4 +1341,37 @@ test('Magpie 成员卡片双比例口径：已校准优先显示实测均摊与�
   });
   assert.ok(htmlRef.includes('参考均摊 $612.50'));
   assert.ok(htmlRef.includes('个人参考额度进度'));
+
+  // 4. 池子元信息格式化：手动起算时间 + <5% 低样本防抖
+  assert.ok(typeof helpers.formatPoolMetaSummary === 'function');
+  const lowSampleMeta = helpers.formatPoolMetaSummary({
+    cost_usd: 18.5,
+    cap_usd: 2400,
+    official_available: true,
+    official_remaining_pct: 98.4,
+    official_used_pct: 1.6,
+    official_reset_at: '2026-12-30T10:51:49Z',
+    quota_source: 'official_agy_usage',
+    cycle_start_override: '2026-12-25T00:00:00Z',
+    effective_cycle_start: '2026-12-25T00:00:00Z',
+    cycle_start_is_override: true,
+    implied_pool_low_sample: true,
+  });
+  assert.ok(lowSampleMeta.includes('已用不足 5%，暂按参考池'));
+  assert.ok(lowSampleMeta.includes('起算'));
+  assert.ok(!lowSampleMeta.includes('计算 $'));
+
+  const calPoolMeta = helpers.formatPoolMetaSummary({
+    cost_usd: 20,
+    cap_usd: 50,
+    official_available: true,
+    official_remaining_pct: 66.7,
+    official_used_pct: 33.3,
+    implied_pool_usd: 60.06,
+    quota_source: 'official_agy_usage',
+    cycle_start_is_override: false,
+    implied_pool_low_sample: false,
+  });
+  assert.ok(calPoolMeta.includes('计算 $60.06'));
+  assert.ok(!calPoolMeta.includes('起算'));
 });

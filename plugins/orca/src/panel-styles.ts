@@ -801,7 +801,14 @@ button, input, select {
   gap: 8px;
   font-size: 11px;
   color: var(--aq-muted-fg);
-  flex-wrap: wrap;
+  min-width: 0;
+}
+
+.aq-hero-foot-text {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
 }
 
 /* Claude 独立紧凑副条 */
