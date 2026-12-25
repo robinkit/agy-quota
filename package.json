@@ -1,6 +1,6 @@
 {
   "name": "agy-quota",
-  "version": "0.6.1",
+  "version": "0.6.2",
   "description": "AGY Quota unified package: read-only local Antigravity log collector, on-demand official quota sync/manual calibration, and dual-ratio carpool dashboard for Magpie.",
   "author": "robinkit",
   "homepage": "https://github.com/robinkit/agy-quota#readme",
