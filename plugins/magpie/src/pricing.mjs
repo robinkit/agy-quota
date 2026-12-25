@@ -8,7 +8,14 @@ export const POOL_CLAUDE_GPT = 'claude_gpt';
 export const POOL_UNKNOWN = 'unknown';
 
 export const DEFAULT_PRICES = [
-  { modelPattern: 'gemini-4-carbon', pool: POOL_GEMINI, inputPrice: 4.0, cacheReadPrice: 0.2, outputPrice: 20.0 },
+  {
+    modelPattern: 'gemini-4-carbon',
+    pool: POOL_GEMINI,
+    inputPrice: 12.0,
+    cacheReadPrice: 0.6,
+    outputPrice: 60.0,
+    note: 'Gemini 旗舰高档，按 Antigravity 3× 权重计价（前缀匹配 -high/-medium/-low）',
+  },
   { modelPattern: 'gemini-4-neon', pool: POOL_GEMINI, inputPrice: 3.0, cacheReadPrice: 0.15, outputPrice: 15.0 },
   { modelPattern: 'gemini-4-hydrogen', pool: POOL_GEMINI, inputPrice: 1.5, cacheReadPrice: 0.075, outputPrice: 7.5 },
   { modelPattern: 'gemini-4-helium', pool: POOL_GEMINI, inputPrice: 1.5, cacheReadPrice: 0.075, outputPrice: 7.5 },

@@ -42,10 +42,10 @@ func DefaultPrices() []ModelPrice {
 		{
 			ModelPattern:   "gemini-4-carbon",
 			Pool:           PoolGemini,
-			InputPrice:     4.00,
-			CacheReadPrice: 0.20,
-			OutputPrice:    20.00,
-			Note:           "Gemini 旗舰高档（前缀匹配 -high/-medium/-low）",
+			InputPrice:     12.00,
+			CacheReadPrice: 0.60,
+			OutputPrice:    60.00,
+			Note:           "Gemini 旗舰高档，按 Antigravity 3× 权重计价（前缀匹配 -high/-medium/-low）",
 		},
 		{
 			ModelPattern:   "gemini-4-neon",

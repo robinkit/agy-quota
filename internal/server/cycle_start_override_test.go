@@ -60,7 +60,7 @@ func TestCycleStartOverrideDualPoolIsolationAutoExpireAndLowSampleGuard(t *testi
 	}
 
 	// 上报历史流水（12/24 12:00Z）与重置后新流水（12/25 00:30Z = 东八区 08:30）
-	// Gemini: gemini-4-carbon-high 输出单价 $20 / 1M tokens
+	// Gemini: gemini-4-carbon-high 输出单价 $60 / 1M tokens（Antigravity 3× 权重价）
 	// Claude: claude-sonnet-5-5-medium 输出单价 $10 / 1M tokens
 	resetTime := time.Date(2026, 12, 30, 10, 51, 49, 0, time.UTC)
 	ingA := mustJSONReq(t, http.MethodPost, ts.URL+"/api/ingest", tokA, map[string]any{
@@ -70,14 +70,14 @@ func TestCycleStartOverrideDualPoolIsolationAutoExpireAndLowSampleGuard(t *testi
 				StepIndex:    1,
 				CreatedAt:    time.Date(2026, 12, 24, 12, 0, 0, 0, time.UTC).Format(time.RFC3339),
 				Model:        "gemini-4-carbon-high",
-				OutputTokens: 5_000_000, // $100 (12/24 旧流水)
+				OutputTokens: 5_000_000, // $300 (12/24 旧流水)
 			},
 			{
 				SessionHash:  "gem-new-1225",
 				StepIndex:    1,
 				CreatedAt:    time.Date(2026, 12, 25, 0, 30, 0, 0, time.UTC).Format(time.RFC3339),
 				Model:        "gemini-4-carbon-high",
-				OutputTokens: 1_000_000, // $20 (12/25 08:30 新流水)
+				OutputTokens: 1_000_000, // $60 (12/25 08:30 新流水)
 			},
 			{
 				SessionHash:  "cld-old-1224",
@@ -133,8 +133,8 @@ func TestCycleStartOverrideDualPoolIsolationAutoExpireAndLowSampleGuard(t *testi
 	gem7 := dash7dAll.Team.Pools[pricing.PoolGemini]
 	cld7 := dash7dAll.Team.Pools[pricing.PoolClaudeGPT]
 
-	if math.Abs(gem7.CostUSD-20.0) > 1e-4 {
-		t.Fatalf("gemini 7d cost with override want $20 (excluding 12/24 $100), got %v", gem7.CostUSD)
+	if math.Abs(gem7.CostUSD-60.0) > 1e-4 {
+		t.Fatalf("gemini 7d cost with override want $60 (excluding 12/24 $300), got %v", gem7.CostUSD)
 	}
 	if !gem7.CycleStartIsOverride || gem7.CycleStartOverride != "2026-12-25T00:00:00Z" || gem7.EffectiveCycleStart != "2026-12-25T00:00:00Z" {
 		t.Fatalf("gemini 7d override metadata mismatch: %+v", gem7)
@@ -153,22 +153,22 @@ func TestCycleStartOverrideDualPoolIsolationAutoExpireAndLowSampleGuard(t *testi
 	if cld7.ImpliedPoolLowSample || cld7.ImpliedPoolUSD == nil || cld7.CapSource != "calibrated" || math.Abs(*cld7.ImpliedPoolUSD-60.06) > 0.05 {
 		t.Fatalf("claude used=33.3%% (>=5%%) should calibrate implied pool ~$60.06, got %+v", cld7)
 	}
-	if math.Abs(dash7dAll.Team.TotalCostUSD-40.0) > 1e-4 {
-		t.Fatalf("pool=all 7d team total want $40 ($20+$20), got %v", dash7dAll.Team.TotalCostUSD)
+	if math.Abs(dash7dAll.Team.TotalCostUSD-80.0) > 1e-4 {
+		t.Fatalf("pool=all 7d team total want $80 ($60+$20), got %v", dash7dAll.Team.TotalCostUSD)
 	}
 
 	// 2. 验证 5h / today / 30d 不受 cycle_start_override 影响，历史数据完整保留
 	dash30d := fetchDashboard(t, ts.URL+"/api/dashboard?window=30d&pool=all", tokA)
 	gem30 := dash30d.Team.Pools[pricing.PoolGemini]
-	if math.Abs(gem30.CostUSD-120.0) > 1e-4 || gem30.CycleStartIsOverride {
-		t.Fatalf("30d must preserve full history ($120) and not apply override, got %+v", gem30)
+	if math.Abs(gem30.CostUSD-360.0) > 1e-4 || gem30.CycleStartIsOverride {
+		t.Fatalf("30d must preserve full history ($360) and not apply override, got %+v", gem30)
 	}
 	dashToday := fetchDashboard(t, ts.URL+"/api/dashboard?window=today&pool=all", tokA)
-	if dashToday.Team.Pools[pricing.PoolGemini].CycleStartIsOverride || math.Abs(dashToday.Team.Pools[pricing.PoolGemini].CostUSD-20.0) > 1e-4 {
+	if dashToday.Team.Pools[pricing.PoolGemini].CycleStartIsOverride || math.Abs(dashToday.Team.Pools[pricing.PoolGemini].CostUSD-60.0) > 1e-4 {
 		t.Fatalf("today window must not apply override, got %+v", dashToday.Team.Pools[pricing.PoolGemini])
 	}
 	dash5h := fetchDashboard(t, ts.URL+"/api/dashboard?window=5h&pool=all", tokA)
-	if dash5h.Team.Pools[pricing.PoolGemini].CycleStartIsOverride || math.Abs(dash5h.Team.Pools[pricing.PoolGemini].CostUSD-20.0) > 1e-4 {
+	if dash5h.Team.Pools[pricing.PoolGemini].CycleStartIsOverride || math.Abs(dash5h.Team.Pools[pricing.PoolGemini].CostUSD-60.0) > 1e-4 {
 		t.Fatalf("5h window must not apply override, got %+v", dash5h.Team.Pools[pricing.PoolGemini])
 	}
 
@@ -195,12 +195,12 @@ func TestCycleStartOverrideDualPoolIsolationAutoExpireAndLowSampleGuard(t *testi
 	if !g49.ImpliedPoolLowSample || g49.ImpliedPoolUSD != nil || g49.CapSource != "reference" || dashLow49.Team.ImpliedPoolUSD != nil || dashLow49.Team.EffectiveCapSource != "reference" {
 		t.Fatalf("4.9%% used must stay low_sample without implied_pool_usd, got pool=%+v team=%+v", g49, dashLow49.Team)
 	}
-	// 剩余 95.0% -> 已用 5.0% >= 5% -> 启用实测满池 = $20 / 0.05 = $400
+	// 剩余 95.0% -> 已用 5.0% >= 5% -> 启用实测满池 = $60 / 0.05 = $1200
 	updateGemSnap(0.950, fixedNow.Add(-1*time.Minute), resetTime)
 	dashOk50 := fetchDashboard(t, ts.URL+"/api/dashboard?window=7d&pool=gemini", tokA)
 	g50 := dashOk50.Team.Pools[pricing.PoolGemini]
-	if g50.ImpliedPoolLowSample || g50.ImpliedPoolUSD == nil || math.Abs(*g50.ImpliedPoolUSD-400.0) > 1e-2 || g50.CapSource != "calibrated" || math.Abs(g50.EffectiveCapUSD-400.0) > 1e-2 {
-		t.Fatalf("5.0%% used must activate calibrated implied pool $400, got %+v", g50)
+	if g50.ImpliedPoolLowSample || g50.ImpliedPoolUSD == nil || math.Abs(*g50.ImpliedPoolUSD-1200.0) > 1e-2 || g50.CapSource != "calibrated" || math.Abs(g50.EffectiveCapUSD-1200.0) > 1e-2 {
+		t.Fatalf("5.0%% used must activate calibrated implied pool $1200, got %+v", g50)
 	}
 
 	// 4. 验证进入下个自然周期（reset_time - 7d >= cycle_start_override）后自动无痕失效

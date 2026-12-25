@@ -58,7 +58,7 @@ func TestPureCarpoolCodeIdentityPickerAndCrossCarpoolIDOR(t *testing.T) {
 				StepIndex:    1,
 				CreatedAt:    fixedNow.Add(-1 * time.Hour).Format(time.RFC3339),
 				Model:        "gemini-4-carbon-high",
-				OutputTokens: 1_000_000, // $20
+				OutputTokens: 1_000_000, // $60
 			},
 		},
 	})
@@ -202,14 +202,14 @@ func TestOfficialQuotaSnapshotsWindowAlignmentAndImpliedPool(t *testing.T) {
 				StepIndex:    1,
 				CreatedAt:    time.Date(2026, 12, 22, 9, 0, 0, 0, time.UTC).Format(time.RFC3339),
 				Model:        "gemini-4-carbon-high",
-				OutputTokens: 5_000_000, // $100 (不应计入对齐后的官方周期！)
+				OutputTokens: 5_000_000, // $300 (不应计入对齐后的官方周期！)
 			},
 			{
 				SessionHash:  "inside-official-win",
 				StepIndex:    1,
 				CreatedAt:    time.Date(2026, 12, 23, 15, 0, 0, 0, time.UTC).Format(time.RFC3339),
 				Model:        "gemini-4-carbon-high",
-				OutputTokens: 12_000_000, // $240 (在官方周期内)
+				OutputTokens: 4_000_000, // $240 (在官方周期内，@ $60/1M)
 			},
 		},
 		"official_quotas": []storage.OfficialQuotaSnapshot{
@@ -270,14 +270,14 @@ func TestOfficialQuotaSnapshotsWindowAlignmentAndImpliedPool(t *testing.T) {
 		t.Fatalf("older observed_at snapshot must be ignored, got updated=%d", staleBody.OfficialQuotasUpdated)
 	}
 
-	// 1. 验证 7d 看板：Gemini 精确对齐官方周期（仅计入 $240，排除 $100），remaining=90%，implied=$2400；Claude remaining=100% 无 reset_time
+	// 1. 验证 7d 看板：Gemini 精确对齐官方周期（仅计入 $240，排除 $300），remaining=90%，implied=$2400；Claude remaining=100% 无 reset_time
 	dash7d := fetchDashboard(t, ts.URL+"/api/dashboard?window=7d&pool=all", tok)
 	gem7 := dash7d.Team.Pools[pricing.PoolGemini]
 	if !gem7.OfficialAvailable || gem7.QuotaSource != "official_agy_usage" {
 		t.Fatalf("expected gemini 7d official_available=true, got %+v", gem7)
 	}
 	if math.Abs(gem7.CostUSD-240.0) > 1e-4 {
-		t.Fatalf("expected official-aligned gemini cost $240 (excluding pre-reset $100), got %v", gem7.CostUSD)
+		t.Fatalf("expected official-aligned gemini cost $240 (excluding pre-reset $300), got %v", gem7.CostUSD)
 	}
 	if gem7.OfficialRemainingPct == nil || math.Abs(*gem7.OfficialRemainingPct-90.0) > 1e-4 {
 		t.Fatalf("expected gemini official_remaining_pct=90, got %v", gem7.OfficialRemainingPct)
@@ -334,7 +334,7 @@ func TestManualOfficialQuotaEndpointAndCSRF(t *testing.T) {
 				StepIndex:    1,
 				CreatedAt:    fixedNow.Add(-2 * time.Hour).Format(time.RFC3339),
 				Model:        "gemini-4-carbon-high",
-				OutputTokens: 6_000_000, // $120
+				OutputTokens: 2_000_000, // $120 (@ $60/1M)
 			},
 		},
 	})
@@ -433,7 +433,7 @@ func TestEffectivePersonalCapCalibratedAndReferenceFallback(t *testing.T) {
 	}
 
 	// 上报 4 位成员的 Gemini 用量：
-	// Alice=$370 (output 18.5M @ $20/M), Bob=$300 (15M), Carol=$100 (5M), Dave=$30 (1.5M) => 合计 $800
+	// Alice=$390 (output 6.5M @ $60/M), Bob=$315 (5.25M), Carol=$105 (1.75M), Dave=$30 (0.5M) => 合计 $840
 	// 再给 Alice 报一点 Claude 用量 $10 (claude-sonnet-5-5 output 1M @ $10/M)
 	ingestCost := func(tok, sess, model string, outTok int64) {
 		r := mustJSONReq(t, http.MethodPost, ts.URL+"/api/ingest", tok, map[string]any{
@@ -451,11 +451,11 @@ func TestEffectivePersonalCapCalibratedAndReferenceFallback(t *testing.T) {
 			t.Fatalf("ingest %s want 200, got %d", sess, r.StatusCode)
 		}
 	}
-	ingestCost(tokA, "eff-a-gem", "gemini-4-carbon-high", 18_500_000) // $370
+	ingestCost(tokA, "eff-a-gem", "gemini-4-carbon-high", 6_500_000)     // $390
 	ingestCost(tokA, "eff-a-cld", "claude-sonnet-5-5-medium", 1_000_000) // $10
-	ingestCost(tokB, "eff-b-gem", "gemini-4-carbon-high", 15_000_000) // $300
-	ingestCost(tokC, "eff-c-gem", "gemini-4-carbon-high", 5_000_000)  // $100
-	ingestCost(tokD, "eff-d-gem", "gemini-4-carbon-high", 1_500_000)  // $30
+	ingestCost(tokB, "eff-b-gem", "gemini-4-carbon-high", 5_250_000)     // $315
+	ingestCost(tokC, "eff-c-gem", "gemini-4-carbon-high", 1_750_000)     // $105
+	ingestCost(tokD, "eff-d-gem", "gemini-4-carbon-high", 500_000)       // $30
 
 	// 1. 未校准状态：全部回退静态参考均摊（$2450/4 = $612.50），status 按 effective_used_pct 判断
 	dashRef := fetchDashboard(t, ts.URL+"/api/dashboard?window=7d&pool=all", tokA)
@@ -475,12 +475,12 @@ func TestEffectivePersonalCapCalibratedAndReferenceFallback(t *testing.T) {
 		math.Abs(aliceRef.EffectiveCapUSD-612.50) > 1e-2 ||
 		math.Abs(aliceRef.ReferenceCapUSD-612.50) > 1e-2 ||
 		math.Abs(aliceRef.QuotaCapUSD-612.50) > 1e-2 ||
-		math.Abs(aliceRef.EffectiveUsedPct-62.04) > 0.05 ||
+		math.Abs(aliceRef.EffectiveUsedPct-65.31) > 0.05 ||
 		aliceRef.QuotaStatus != "ok" {
 		t.Fatalf("uncalibrated Alice mismatch: %+v", aliceRef)
 	}
 
-	// 2. 上报 Gemini 官方剩余 50%（已用 50%）-> Gemini 实测满池 = $800 / 0.50 = $1600
+	// 2. 上报 Gemini 官方剩余 50%（已用 50%）-> Gemini 实测满池 = $840 / 0.50 = $1680
 	// Claude 未校准 -> 回退静态参考 $50
 	gemReset := fixedNow.Add(5 * 24 * time.Hour)
 	calResp := mustJSONReq(t, http.MethodPost, ts.URL+"/api/ingest", tokA, map[string]any{
@@ -497,24 +497,24 @@ func TestEffectivePersonalCapCalibratedAndReferenceFallback(t *testing.T) {
 		t.Fatalf("official ingest want 200, got %d", calResp.StatusCode)
 	}
 
-	// 2a. 筛选 pool=gemini：有效满池 = $1600，每人实测均摊 = $400（参考均摊 = $600）
-	// Alice=$370 => 370/400 = 92.5% (warn, 75~95%)
-	// Bob=$300 => 300/400 = 75.0% (warn, >=75%)
-	// Carol=$100 => 100/400 = 25.0% (ok, <75%)
+	// 2a. 筛选 pool=gemini：有效满池 = $1680，每人实测均摊 = $420（参考均摊 = $600）
+	// Alice=$390 => 390/420 = 92.86% (warn, 75~95%)
+	// Bob=$315 => 315/420 = 75.0% (warn, >=75%)
+	// Carol=$105 => 105/420 = 25.0% (ok, <75%)
 	dashGem := fetchDashboard(t, ts.URL+"/api/dashboard?window=7d&pool=gemini", tokA)
 	gemPool := dashGem.Team.Pools[pricing.PoolGemini]
-	if gemPool.CapSource != "calibrated" || math.Abs(gemPool.EffectiveCapUSD-1600.0) > 1e-2 {
+	if gemPool.CapSource != "calibrated" || math.Abs(gemPool.EffectiveCapUSD-1680.0) > 1e-2 {
 		t.Fatalf("calibrated gemini pool mismatch: %+v", gemPool)
 	}
-	if dashGem.Team.EffectiveCapSource != "calibrated" || math.Abs(dashGem.Team.EffectivePoolCapUSD-1600.0) > 1e-2 {
+	if dashGem.Team.EffectiveCapSource != "calibrated" || math.Abs(dashGem.Team.EffectivePoolCapUSD-1680.0) > 1e-2 {
 		t.Fatalf("calibrated gemini team summary mismatch: cap=%v source=%s", dashGem.Team.EffectivePoolCapUSD, dashGem.Team.EffectiveCapSource)
 	}
 	gemMembers := byName(dashGem.Members)
 	if m := gemMembers["Alice"]; m.EffectiveCapSource != "calibrated" ||
-		math.Abs(m.EffectiveCapUSD-400.0) > 1e-2 ||
+		math.Abs(m.EffectiveCapUSD-420.0) > 1e-2 ||
 		math.Abs(m.ReferenceCapUSD-600.0) > 1e-2 ||
 		math.Abs(m.QuotaCapUSD-600.0) > 1e-2 ||
-		math.Abs(m.EffectiveUsedPct-92.5) > 0.05 ||
+		math.Abs(m.EffectiveUsedPct-92.86) > 0.05 ||
 		m.QuotaStatus != "warn" {
 		t.Fatalf("calibrated gemini Alice mismatch: %+v", m)
 	}
@@ -525,19 +525,19 @@ func TestEffectivePersonalCapCalibratedAndReferenceFallback(t *testing.T) {
 		t.Fatalf("calibrated gemini Carol (25%%) should be ok: %+v", m)
 	}
 
-	// 2b. 筛选 pool=all：有效满池 = $1600(实测) + $50(参考) = $1650，每人有效额度 = $412.50，参考额度 = $612.50
-	// Alice 总计 $380 => 380 / 412.50 = 92.12% (warn)，同时保留 legacy quota_cap_usd=$612.50 & quota_usage_pct=62.04%
+	// 2b. 筛选 pool=all：有效满池 = $1680(实测) + $50(参考) = $1730，每人有效额度 = $432.50，参考额度 = $612.50
+	// Alice 总计 $400 => 400 / 432.50 = 92.49% (warn)，同时保留 legacy quota_cap_usd=$612.50 & quota_usage_pct=65.31%
 	dashAll := fetchDashboard(t, ts.URL+"/api/dashboard?window=7d&pool=all", tokA)
-	if dashAll.Team.EffectiveCapSource != "calibrated" || math.Abs(dashAll.Team.EffectivePoolCapUSD-1650.0) > 1e-2 {
+	if dashAll.Team.EffectiveCapSource != "calibrated" || math.Abs(dashAll.Team.EffectivePoolCapUSD-1730.0) > 1e-2 {
 		t.Fatalf("calibrated all team summary mismatch: cap=%v source=%s", dashAll.Team.EffectivePoolCapUSD, dashAll.Team.EffectiveCapSource)
 	}
 	allMembers := byName(dashAll.Members)
 	if m := allMembers["Alice"]; m.EffectiveCapSource != "calibrated" ||
-		math.Abs(m.EffectiveCapUSD-412.50) > 1e-2 ||
+		math.Abs(m.EffectiveCapUSD-432.50) > 1e-2 ||
 		math.Abs(m.ReferenceCapUSD-612.50) > 1e-2 ||
 		math.Abs(m.QuotaCapUSD-612.50) > 1e-2 ||
-		math.Abs(m.QuotaUsagePct-62.04) > 0.05 ||
-		math.Abs(m.EffectiveUsedPct-92.12) > 0.05 ||
+		math.Abs(m.QuotaUsagePct-65.31) > 0.05 ||
+		math.Abs(m.EffectiveUsedPct-92.49) > 0.05 ||
 		m.QuotaStatus != "warn" {
 		t.Fatalf("calibrated all Alice mismatch: %+v", m)
 	}
@@ -555,8 +555,8 @@ func TestEffectivePersonalCapCalibratedAndReferenceFallback(t *testing.T) {
 		t.Fatalf("claude Alice mismatch: %+v", m)
 	}
 
-	// 3. 验证 >=95% 触发 over 状态：给 Alice 再补 $20 Gemini 用量 -> Gemini 总计 $820 (implied $1640, 人均 $410), Alice=$390 => 390/410 = 95.12% -> over
-	ingestCost(tokA, "eff-a-gem-over", "gemini-4-carbon-high", 1_000_000) // +$20
+	// 3. 验证 >=95% 触发 over 状态：给 Alice 再补 $30 Gemini 用量 -> Gemini 总计 $870 (implied $1740, 人均 $435), Alice=$420 => 420/435 = 96.55% -> over
+	ingestCost(tokA, "eff-a-gem-over", "gemini-4-carbon-high", 500_000) // +$30
 	dashOver := fetchDashboard(t, ts.URL+"/api/dashboard?window=7d&pool=gemini", tokA)
 	overMembers := byName(dashOver.Members)
 	if m := overMembers["Alice"]; m.EffectiveUsedPct < 95.0 || m.QuotaStatus != "over" {

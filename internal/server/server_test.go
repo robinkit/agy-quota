@@ -254,7 +254,7 @@ func TestCarpoolEmailBoardingUnlimitedSeatsManualLockAndProfileEdit(t *testing.T
 				StepIndex:    1,
 				CreatedAt:    fixedNow.Add(-2 * time.Hour).Format(time.RFC3339),
 				Model:        "gemini-4-carbon-high",
-				OutputTokens: 1_000_000, // $20
+				OutputTokens: 1_000_000, // $60
 			},
 		},
 		"rate_limits": []map[string]any{
@@ -281,7 +281,7 @@ func TestCarpoolEmailBoardingUnlimitedSeatsManualLockAndProfileEdit(t *testing.T
 	if rViewProf := mustCookieReq(t, http.MethodPut, ts.URL+"/api/member/profile", viewerCookie, ts.URL, "agy-quota", map[string]any{"name": "黑客"}); rViewProf.StatusCode != http.StatusForbidden {
 		t.Fatalf("viewer update profile want 403, got %d", rViewProf.StatusCode)
 	}
-	// 改完昵称后重复上报同一条记录仍幂等去重，历史额度保持 $20 且显示新备注「三哥」
+	// 改完昵称后重复上报同一条记录仍幂等去重，历史额度保持 $60 且显示新备注「三哥」
 	_ = mustJSONReq(t, http.MethodPost, ts.URL+"/api/ingest", memberTokens["zhangsan@gmail.com"], map[string]any{
 		"usage": []scanner.UsageRecord{
 			{
@@ -298,7 +298,7 @@ func TestCarpoolEmailBoardingUnlimitedSeatsManualLockAndProfileEdit(t *testing.T
 	for _, mc := range dashZhang.Members {
 		if mc.ID == memberIDs["zhangsan@gmail.com"] {
 			foundZhang = true
-			if mc.Name != "三哥" || mc.Email != "zhangsan@gmail.com" || math.Abs(mc.CostUSD-20.0) > 1e-6 || mc.EventCount != 1 {
+			if mc.Name != "三哥" || mc.Email != "zhangsan@gmail.com" || math.Abs(mc.CostUSD-60.0) > 1e-6 || mc.EventCount != 1 {
 				t.Fatalf("renamed member card mismatch: %+v", mc)
 			}
 		}
@@ -345,8 +345,8 @@ func TestCarpoolEmailBoardingUnlimitedSeatsManualLockAndProfileEdit(t *testing.T
 	reprice := mustCookieReq(t, http.MethodPost, ts.URL+"/api/admin/pricing", ownerCookie, ts.URL, "agy-quota", map[string]any{
 		"model_pattern":    "gemini-4-carbon",
 		"pool":             pricing.PoolGemini,
-		"input_price":      4.0,
-		"cache_read_price": 0.2,
+		"input_price":      12.0,
+		"cache_read_price": 0.6,
 		"output_price":     30.0,
 	})
 	if reprice.StatusCode != http.StatusOK {
@@ -471,7 +471,7 @@ func TestMultiDeviceConcurrentIngestLegacyCompatAndRevocation(t *testing.T) {
 				StepIndex:    1,
 				CreatedAt:    fixedNow.Add(-30 * time.Minute).Format(time.RFC3339),
 				Model:        "gemini-4-carbon-high",
-				OutputTokens: 1_000_000, // $20
+				OutputTokens: 1_000_000, // $60
 			},
 		},
 	})
@@ -503,8 +503,8 @@ func TestMultiDeviceConcurrentIngestLegacyCompatAndRevocation(t *testing.T) {
 	if len(dashMerged.Members) != 1 || dashMerged.Members[0].Name != "小李" || dashMerged.Members[0].DeviceCount != 2 {
 		t.Fatalf("expected single merged member 小李 with 2 active devices, got %+v", dashMerged.Members)
 	}
-	if math.Abs(dashMerged.Members[0].CostUSD-35.0) > 1e-6 || dashMerged.Members[0].EventCount != 2 {
-		t.Fatalf("expected merged cost=$35.0 and event_count=2, got cost=%v events=%d", dashMerged.Members[0].CostUSD, dashMerged.Members[0].EventCount)
+	if math.Abs(dashMerged.Members[0].CostUSD-75.0) > 1e-6 || dashMerged.Members[0].EventCount != 2 {
+		t.Fatalf("expected merged cost=$75.0 and event_count=2, got cost=%v events=%d", dashMerged.Members[0].CostUSD, dashMerged.Members[0].EventCount)
 	}
 
 	// 4. 模拟存量数据库仅有 members.device_token_hash（删除其 member_tokens 行）的老成员

@@ -2,11 +2,13 @@ package pricing
 
 import (
 	"math"
+	"strings"
 	"testing"
 )
 
 func TestCatalogResolveAndCost(t *testing.T) {
-	cat := NewCatalog(DefaultPrices())
+	defaults := DefaultPrices()
+	cat := NewCatalog(defaults)
 
 	cases := []struct {
 		model        string
@@ -16,7 +18,10 @@ func TestCatalogResolveAndCost(t *testing.T) {
 		wantOut      float64
 		unconfigured bool
 	}{
-		{"gemini-4-carbon-high", PoolGemini, 4.00, 0.20, 20.00, false},
+		{"gemini-4-carbon", PoolGemini, 12.00, 0.60, 60.00, false},
+		{"gemini-4-carbon-high", PoolGemini, 12.00, 0.60, 60.00, false},
+		{"gemini-4-carbon-medium", PoolGemini, 12.00, 0.60, 60.00, false},
+		{"gemini-4-carbon-low", PoolGemini, 12.00, 0.60, 60.00, false},
 		{"gemini-4-neon-medium", PoolGemini, 3.00, 0.15, 15.00, false},
 		{"gemini-4-hydrogen-tiered-high", PoolGemini, 1.50, 0.075, 7.50, false},
 		{"gemini-helium-low", PoolGemini, 1.50, 0.075, 7.50, false},
@@ -41,10 +46,23 @@ func TestCatalogResolveAndCost(t *testing.T) {
 		}
 	}
 
-	// 验证计费公式：(1M * 4.0 + 2M * 0.20 + 0.5M * 20.0) / 1M = 4 + 0.4 + 10 = 14.4
+	foundCarbonNote := false
+	for _, p := range defaults {
+		if p.ModelPattern == "gemini-4-carbon" {
+			foundCarbonNote = true
+			if !strings.Contains(p.Note, "Antigravity 3×") || !strings.Contains(p.Note, "-high/-medium/-low") {
+				t.Fatalf("gemini-4-carbon note missing 3x weight / prefix info: %q", p.Note)
+			}
+		}
+	}
+	if !foundCarbonNote {
+		t.Fatal("gemini-4-carbon missing from DefaultPrices")
+	}
+
+	// 验证计费公式：(1M * 12.0 + 2M * 0.60 + 0.5M * 60.0) / 1M = 12 + 1.2 + 30 = 43.2
 	rp := cat.Resolve("gemini-4-carbon-high")
 	cost := CalcCostUSD(1_000_000, 2_000_000, 500_000, rp)
-	if math.Abs(cost-14.4) > 1e-9 {
-		t.Fatalf("got cost=%v, want 14.4", cost)
+	if math.Abs(cost-43.2) > 1e-9 {
+		t.Fatalf("got cost=%v, want 43.2", cost)
 	}
 }
