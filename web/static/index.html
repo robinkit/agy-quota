@@ -336,71 +336,75 @@
             <h3 class="section-title">双池官方参考额度（20x）</h3>
             <span class="card-subtitle">默认：Gemini 5h $600 / 7d $2,400 · Claude &amp; GPT 5h $25 / 7d $50</span>
           </div>
-          <div class="form-grid-2">
-            <form id="pool-form-gemini" class="card">
-              <div class="card-header" style="margin-bottom:12px">
-                <span class="badge badge-gemini">Gemini 池</span>
-                <span class="card-subtitle">Gemini 系列模型共享池</span>
-              </div>
-              <div class="form-grid-2">
-                <div class="field">
-                  <label for="cap-gemini-5h">5 小时参考额度 (USD)</label>
-                  <input id="cap-gemini-5h" class="input num" type="number" step="0.5" min="1" required />
+          <form id="pools-settings-form" novalidate>
+            <div class="form-grid-2">
+              <article class="card pool-config-card">
+                <div class="card-header" style="margin-bottom:12px">
+                  <span class="badge badge-gemini">Gemini 池</span>
+                  <span class="card-subtitle">Gemini 系列模型共享池</span>
                 </div>
-                <div class="field">
-                  <label for="cap-gemini-7d">7 天周参考额度 (USD)</label>
-                  <input id="cap-gemini-7d" class="input num" type="number" step="1" min="1" required />
-                </div>
-              </div>
-              <div class="pool-override-box">
-                <div class="pool-override-head">
-                  <label for="override-gemini-input">本周期起算时间（官方中途重置手动校准）</label>
-                  <span id="override-status-gemini" class="badge badge-neutral">默认跟随官方重置日 - 7天</span>
-                </div>
-                <div class="pool-override-controls">
-                  <input id="override-gemini-input" class="input num" type="datetime-local" aria-label="Gemini 池本周期起算时间" />
-                  <div class="pool-override-quick-btns">
-                    <button class="btn btn-sm" type="button" data-override-now="gemini">设为当前</button>
-                    <button id="btn-override-clear-gemini" class="btn btn-sm" type="button" data-override-clear="gemini">恢复默认</button>
+                <div class="form-grid-2">
+                  <div class="field">
+                    <label for="cap-gemini-5h">5 小时参考额度 (USD)</label>
+                    <input id="cap-gemini-5h" class="input num" type="number" step="0.5" min="1" required />
+                  </div>
+                  <div class="field">
+                    <label for="cap-gemini-7d">7 天周参考额度 (USD)</label>
+                    <input id="cap-gemini-7d" class="input num" type="number" step="1" min="1" required />
                   </div>
                 </div>
-                <div class="hint" style="margin-top:6px">仅作用于「7 天滚动」Gemini 池统计，历史流水完整保留；进入下周官方周期后自动失效。</div>
-              </div>
-              <button class="btn btn-primary" type="submit">保存 Gemini 池配置</button>
-            </form>
+                <div class="pool-override-box">
+                  <div class="pool-override-head">
+                    <label for="override-gemini-input">本周期起算时间（官方中途重置手动校准）</label>
+                    <span id="override-status-gemini" class="badge badge-neutral">默认跟随官方重置日 - 7天</span>
+                  </div>
+                  <div class="pool-override-controls">
+                    <input id="override-gemini-input" class="input num" type="datetime-local" aria-label="Gemini 池本周期起算时间" />
+                    <div class="pool-override-quick-btns">
+                      <button class="btn btn-sm" type="button" data-override-now="gemini">设为当前</button>
+                      <button id="btn-override-clear-gemini" class="btn btn-sm" type="button" data-override-clear="gemini">恢复默认</button>
+                    </div>
+                  </div>
+                  <div class="hint" style="margin-top:6px">仅作用于「7 天滚动」Gemini 池统计，历史流水完整保留；进入下周官方周期后自动失效。</div>
+                </div>
+              </article>
 
-            <form id="pool-form-claude" class="card">
-              <div class="card-header" style="margin-bottom:12px">
-                <span class="badge badge-claude">Claude &amp; GPT 池</span>
-                <span class="card-subtitle">Claude / OpenAI 第三方共享池</span>
-              </div>
-              <div class="form-grid-2">
-                <div class="field">
-                  <label for="cap-claude-5h">5 小时参考额度 (USD)</label>
-                  <input id="cap-claude-5h" class="input num" type="number" step="0.5" min="1" required />
+              <article class="card pool-config-card">
+                <div class="card-header" style="margin-bottom:12px">
+                  <span class="badge badge-claude">Claude &amp; GPT 池</span>
+                  <span class="card-subtitle">Claude / OpenAI 第三方共享池</span>
                 </div>
-                <div class="field">
-                  <label for="cap-claude-7d">7 天周参考额度 (USD)</label>
-                  <input id="cap-claude-7d" class="input num" type="number" step="1" min="1" required />
-                </div>
-              </div>
-              <div class="pool-override-box">
-                <div class="pool-override-head">
-                  <label for="override-claude-input">本周期起算时间（官方中途重置手动校准）</label>
-                  <span id="override-status-claude" class="badge badge-neutral">默认跟随官方重置日 - 7天</span>
-                </div>
-                <div class="pool-override-controls">
-                  <input id="override-claude-input" class="input num" type="datetime-local" aria-label="Claude 与 GPT 池本周期起算时间" />
-                  <div class="pool-override-quick-btns">
-                    <button class="btn btn-sm" type="button" data-override-now="claude_gpt">设为当前</button>
-                    <button id="btn-override-clear-claude" class="btn btn-sm" type="button" data-override-clear="claude_gpt">恢复默认</button>
+                <div class="form-grid-2">
+                  <div class="field">
+                    <label for="cap-claude-5h">5 小时参考额度 (USD)</label>
+                    <input id="cap-claude-5h" class="input num" type="number" step="0.5" min="1" required />
+                  </div>
+                  <div class="field">
+                    <label for="cap-claude-7d">7 天周参考额度 (USD)</label>
+                    <input id="cap-claude-7d" class="input num" type="number" step="1" min="1" required />
                   </div>
                 </div>
-                <div class="hint" style="margin-top:6px">仅作用于「7 天滚动」Claude &amp; GPT 池统计，历史流水完整保留；进入下周官方周期后自动失效。</div>
-              </div>
-              <button class="btn btn-primary" type="submit">保存 Claude &amp; GPT 池配置</button>
-            </form>
-          </div>
+                <div class="pool-override-box">
+                  <div class="pool-override-head">
+                    <label for="override-claude-input">本周期起算时间（官方中途重置手动校准）</label>
+                    <span id="override-status-claude" class="badge badge-neutral">默认跟随官方重置日 - 7天</span>
+                  </div>
+                  <div class="pool-override-controls">
+                    <input id="override-claude-input" class="input num" type="datetime-local" aria-label="Claude 与 GPT 池本周期起算时间" />
+                    <div class="pool-override-quick-btns">
+                      <button class="btn btn-sm" type="button" data-override-now="claude_gpt">设为当前</button>
+                      <button id="btn-override-clear-claude" class="btn btn-sm" type="button" data-override-clear="claude_gpt">恢复默认</button>
+                    </div>
+                  </div>
+                  <div class="hint" style="margin-top:6px">仅作用于「7 天滚动」Claude &amp; GPT 池统计，历史流水完整保留；进入下周官方周期后自动失效。</div>
+                </div>
+              </article>
+            </div>
+            <div class="pools-save-bar">
+              <span class="card-subtitle">修改任一池的参考额度或起算时间后，点击「保存双池配置」统一生效</span>
+              <button id="btn-save-pools" class="btn btn-primary" type="submit">保存双池配置</button>
+            </div>
+          </form>
         </section>
 
         <section class="card section-card">

@@ -1844,13 +1844,31 @@ tr:last-child td {
   padding: 2px 8px;
 }
 
-/* 池子与费率 Tab：本周期起算时间手动校准区 */
+/* 池子与费率 Tab：双池配置卡片与统一保存栏 */
+.pool-config-card {
+  display: flex;
+  flex-direction: column;
+}
+
 .pool-override-box {
-  margin: 4px 0 14px;
+  margin: 4px 0 0;
   padding: 12px 13px;
   background: var(--surface-subtle);
   border: 1px solid var(--border);
   border-radius: var(--radius-sm);
+}
+
+.pools-save-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  margin-top: 12px;
+}
+
+.pools-save-bar .btn-primary {
+  padding: 9px 18px;
 }
 
 .pool-override-head {
@@ -2024,6 +2042,14 @@ tr:last-child td {
   }
   .pool-override-quick-btns .btn {
     flex: 1 1 0;
+  }
+  .pools-save-bar {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 8px;
+  }
+  .pools-save-bar .btn-primary {
+    width: 100%;
   }
   .btn-official-manual {
     margin-left: 0;

@@ -16,6 +16,11 @@ import {
 
 const OWNER_PAGES = ['dashboard', 'members', 'pricing', 'carpool'];
 
+const POOL_FORM_CONFIGS = [
+  { pool: 'gemini', prefix: 'gemini', label: 'Gemini 池' },
+  { pool: 'claude_gpt', prefix: 'claude', label: 'Claude & GPT 池' },
+];
+
 const state = {
   role: '',
   isOwner: false,
@@ -823,8 +828,12 @@ function bindEvents() {
   });
 
   // === 池子与费率 Tab 事件 ===
-  on('pool-form-gemini', 'submit', (e) => savePoolSetting(e, 'gemini'));
-  on('pool-form-claude', 'submit', (e) => savePoolSetting(e, 'claude_gpt'));
+  on('pools-settings-form', 'submit', saveAllPoolSettings);
+
+  for (const { prefix } of POOL_FORM_CONFIGS) {
+    on(`override-${prefix}-input`, 'input', () => syncPoolOverrideClearBtn(prefix));
+    on(`override-${prefix}-input`, 'change', () => syncPoolOverrideClearBtn(prefix));
+  }
 
   document.querySelectorAll('button[data-override-now]').forEach((btn) => {
     btn.addEventListener('click', () => {
@@ -833,14 +842,21 @@ function bindEvents() {
       const input = byId(`override-${prefix}-input`);
       if (!input) return;
       input.value = nowToDatetimeLocal();
+      syncPoolOverrideClearBtn(prefix);
       input.focus();
-      showToast(`已填入当前本地时间，点击「保存 ${poolLabel(pool)}配置」生效`);
+      showToast(`已为 ${poolLabel(pool)}填入当前本地时间，点击「保存双池配置」生效`);
     });
   });
 
   document.querySelectorAll('button[data-override-clear]').forEach((btn) => {
     btn.addEventListener('click', () => {
-      clearPoolCycleStartOverride(btn.dataset.overrideClear);
+      const pool = btn.dataset.overrideClear;
+      const prefix = pool === 'gemini' ? 'gemini' : 'claude';
+      const input = byId(`override-${prefix}-input`);
+      if (!input) return;
+      input.value = '';
+      syncPoolOverrideClearBtn(prefix);
+      showToast(`已清空 ${poolLabel(pool)}本周期起算时间，点击「保存双池配置」恢复默认`);
     });
   });
 
@@ -1101,64 +1117,157 @@ async function loadAdminPoolsData() {
   }
 }
 
-async function savePoolSetting(e, pool) {
-  e.preventDefault();
-  const prefix = pool === 'gemini' ? 'gemini' : 'claude';
-  const rawOverride = (byId(`override-${prefix}-input`)?.value || '').trim();
-  const overrideISO = rawOverride ? datetimeLocalToISO(rawOverride) : '';
-  if (rawOverride && !overrideISO) {
-    showToast('本周期起算时间格式无效，请重新选择', true);
-    return;
-  }
-  try {
-    const res = await apiFetch(`/api/admin/pools/${pool}`, {
-      method: 'PUT',
-      body: JSON.stringify({
-        cap_5h_usd: Number(byId(`cap-${prefix}-5h`)?.value),
-        cap_7d_usd: Number(byId(`cap-${prefix}-7d`)?.value),
-        cycle_start_override: overrideISO,
-      }),
-    });
-    if (res.pool_settings) {
-      state.adminPools = res.pool_settings;
-      if (state.dashboard) {
-        state.dashboard.pool_settings = res.pool_settings;
-      }
-    }
-    await Promise.all([loadDashboard(false), loadAdminPoolsData()]);
-    loadAdminPools();
-    if (overrideISO) {
-      showToast(`已保存 ${poolLabel(pool)}配置（本周期自 ${fmtMonthDayTime(overrideISO)} 起算）`);
-    } else {
-      showToast(`已保存 ${poolLabel(pool)}配置（默认跟随官方重置日 - 7 天）`);
-    }
-  } catch (err) {
-    showToast(err.message, true);
-  }
+function syncPoolOverrideClearBtn(prefix) {
+  const input = byId(`override-${prefix}-input`);
+  const clearBtn = byId(`btn-override-clear-${prefix}`);
+  if (!clearBtn) return;
+  const hasVal = Boolean((input?.value || '').trim() || input?.validity?.badInput);
+  clearBtn.disabled = !hasVal;
 }
 
-async function clearPoolCycleStartOverride(pool) {
-  const prefix = pool === 'gemini' ? 'gemini' : 'claude';
-  const input = byId(`override-${prefix}-input`);
+function validatePoolDraft({ pool, prefix, label }) {
+  const cap5hEl = byId(`cap-${prefix}-5h`);
+  const cap7dEl = byId(`cap-${prefix}-7d`);
+  const overrideEl = byId(`override-${prefix}-input`);
+
+  const raw5h = (cap5hEl?.value || '').trim();
+  const cap5h = Number(raw5h);
+  if (raw5h === '' || !Number.isFinite(cap5h) || cap5h < 1) {
+    return {
+      error: `${label} 5 小时参考额度必须为不小于 1 的有效数字`,
+      focusEl: cap5hEl,
+    };
+  }
+
+  const raw7d = (cap7dEl?.value || '').trim();
+  const cap7d = Number(raw7d);
+  if (raw7d === '' || !Number.isFinite(cap7d) || cap7d < 1) {
+    return {
+      error: `${label} 7 天周参考额度必须为不小于 1 的有效数字`,
+      focusEl: cap7dEl,
+    };
+  }
+
+  if (overrideEl?.validity?.badInput) {
+    return {
+      error: `${label}本周期起算时间格式无效，请重新选择`,
+      focusEl: overrideEl,
+    };
+  }
+
+  const rawOverride = (overrideEl?.value || '').trim();
+  let overrideISO = '';
+  if (rawOverride) {
+    overrideISO = datetimeLocalToISO(rawOverride);
+    if (!overrideISO) {
+      return {
+        error: `${label}本周期起算时间格式无效，请重新选择`,
+        focusEl: overrideEl,
+      };
+    }
+    const ovTime = Date.parse(overrideISO);
+    if (Number.isNaN(ovTime) || ovTime > Date.now() + 5 * 60 * 1000) {
+      return {
+        error: `${label}本周期起算时间不能晚于当前时间`,
+        focusEl: overrideEl,
+      };
+    }
+  }
+
+  return {
+    pool,
+    prefix,
+    label,
+    payload: {
+      cap_5h_usd: cap5h,
+      cap_7d_usd: cap7d,
+      cycle_start_override: overrideISO,
+    },
+  };
+}
+
+async function saveAllPoolSettings(e) {
+  e.preventDefault();
+
+  const drafts = [];
+  for (const cfg of POOL_FORM_CONFIGS) {
+    const result = validatePoolDraft(cfg);
+    if (result.error) {
+      showToast(result.error, true);
+      result.focusEl?.focus();
+      return;
+    }
+    drafts.push(result);
+  }
+
+  const saveBtn = byId('btn-save-pools');
+  const origText = saveBtn ? saveBtn.textContent : '保存双池配置';
+  if (saveBtn) {
+    saveBtn.disabled = true;
+    saveBtn.textContent = '保存中...';
+  }
+
+  const succeeded = [];
+  const failed = [];
+  let latestPoolSettings = null;
+
   try {
-    const res = await apiFetch(`/api/admin/pools/${pool}`, {
-      method: 'PUT',
-      body: JSON.stringify({
-        cycle_start_override: '',
-      }),
-    });
-    if (input) input.value = '';
-    if (res.pool_settings) {
-      state.adminPools = res.pool_settings;
-      if (state.dashboard) {
-        state.dashboard.pool_settings = res.pool_settings;
+    for (const draft of drafts) {
+      try {
+        const res = await apiFetch(`/api/admin/pools/${draft.pool}`, {
+          method: 'PUT',
+          body: JSON.stringify(draft.payload),
+        });
+        if (res.pool_settings) {
+          latestPoolSettings = res.pool_settings;
+        }
+        succeeded.push(draft);
+      } catch (err) {
+        failed.push({
+          draft,
+          message: err?.message || '保存失败',
+        });
       }
     }
+
+    if (latestPoolSettings) {
+      state.adminPools = latestPoolSettings;
+      if (state.dashboard) {
+        state.dashboard.pool_settings = latestPoolSettings;
+      }
+    }
+
+    if (failed.length > 0) {
+      if (succeeded.length > 0) {
+        await loadDashboard(false);
+        const okNames = succeeded.map((d) => d.label).join('、');
+        const errDetail = failed.map((f) => `${f.draft.label}：${f.message}`).join('；');
+        showToast(`${okNames}已保存，但 ${errDetail}（已保留当前输入）`, true);
+      } else {
+        const errDetail = failed.map((f) => `${f.draft.label}：${f.message}`).join('；');
+        showToast(`双池配置保存失败：${errDetail}`, true);
+      }
+      return;
+    }
+
     await Promise.all([loadDashboard(false), loadAdminPoolsData()]);
     loadAdminPools();
-    showToast(`已恢复 ${poolLabel(pool)}默认周期起算时间`);
-  } catch (err) {
-    showToast(err.message, true);
+
+    const anyOverride = drafts.some((d) => Boolean(d.payload.cycle_start_override));
+    if (anyOverride) {
+      const parts = drafts.map((d) => {
+        const ov = d.payload.cycle_start_override;
+        return ov ? `${d.label}自 ${fmtMonthDayTime(ov)} 起算` : `${d.label}默认周期`;
+      });
+      showToast(`已保存双池配置（${parts.join(' · ')}）`);
+    } else {
+      showToast('已保存双池配置（均默认跟随官方重置日 - 7 天）');
+    }
+  } finally {
+    if (saveBtn) {
+      saveBtn.disabled = false;
+      saveBtn.textContent = origText;
+    }
   }
 }
 
