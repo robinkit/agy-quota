@@ -193,8 +193,11 @@ test('PANEL_CSS 包含 Orca 双主题变量、极简顶栏、共享池主卡、�
   assert.ok(PANEL_CSS.includes('repeat(2, minmax(0, 1fr))'))
   assert.ok(PANEL_CSS.includes('@media (min-width: 460px)'))
   assert.ok(PANEL_CSS.includes('.aq-toggle-card'))
-  assert.ok(PANEL_CSS.includes('.aq-mode-pill'))
-  assert.ok(PANEL_CSS.includes('.aq-mode-btn'))
+  assert.ok(PANEL_CSS.includes('.aq-seg'))
+  assert.ok(PANEL_CSS.includes('.aq-seg-btn'))
+  assert.ok(PANEL_CSS.includes('.aq-seg-2'))
+  assert.ok(!PANEL_CSS.includes('.aq-mode-pill'))
+  assert.ok(!PANEL_CSS.includes('.aq-mode-btn'))
 })
 
 test('formatOfficialQuotaSummary 正确格式化官方余量提示', () => {

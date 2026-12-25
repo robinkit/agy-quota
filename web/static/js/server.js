@@ -49,7 +49,7 @@ const state = {
 function syncDisplayModeUI() {
   const mode = normalizeDisplayMode(state.displayMode);
   state.displayMode = mode;
-  document.querySelectorAll('#display-mode-toggle .mode-pill-btn').forEach((btn) => {
+  document.querySelectorAll('#display-mode-toggle button[data-display-mode]').forEach((btn) => {
     const active = btn.dataset.displayMode === mode;
     btn.classList.toggle('active', active);
     btn.setAttribute('aria-selected', active ? 'true' : 'false');

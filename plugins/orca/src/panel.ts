@@ -888,12 +888,12 @@ function renderDashboardArea(snap: WorkerStatusSnapshot): string {
           `
           ).join('')}
         </div>
-        <div class="aq-mode-pill" role="tablist" aria-label="配额显示方式">
+        <div class="aq-seg aq-seg-2" role="tablist" aria-label="配额显示方式">
           ${DISPLAY_MODE_OPTIONS.map(
             (opt) => `
             <button
               type="button"
-              class="aq-mode-btn ${displayMode === opt.value ? 'is-active' : ''}"
+              class="aq-seg-btn ${displayMode === opt.value ? 'is-active' : ''}"
               role="tab"
               aria-selected="${displayMode === opt.value ? 'true' : 'false'}"
               data-display-mode="${opt.value}"
