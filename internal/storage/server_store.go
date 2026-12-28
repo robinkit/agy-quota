@@ -451,8 +451,15 @@ CREATE TABLE IF NOT EXISTS carpool_quota_snapshots (
 		return fmt.Errorf("创建 members 邮箱唯一索引失败: %w", err)
 	}
 	// 无损补齐新增默认模型费率（仅对已有车队按 INSERT OR IGNORE 补录，绝不覆盖站长已自定义单价）。
-	if err := ensureDefaultModelPrice(s.db, "gemini-3.5-flash-lite"); err != nil {
-		return fmt.Errorf("补齐默认模型费率失败: %w", err)
+	for _, pattern := range []string{
+		"gemini-3.5-flash-lite",
+		"gemini-pro-orchestrator-neon",
+		"gemini-flash-worker-agy",
+		"gemini-pro-orchestrator",
+	} {
+		if err := ensureDefaultModelPrice(s.db, pattern); err != nil {
+			return fmt.Errorf("补齐默认模型费率(%s)失败: %w", pattern, err)
+		}
 	}
 	return nil
 }

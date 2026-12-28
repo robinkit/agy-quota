@@ -579,6 +579,94 @@ func TestMigrateBackfillsGemini35FlashLiteWithoutOverwritingCustom(t *testing.T)
 	}
 }
 
+func TestMigrateBackfillsOrchestratorPricingWithoutOverwritingCustom(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "orchestrator-pricing-backfill.db")
+	store1, err := OpenServerStore(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	boot, err := store1.EnsureBootstrap("agy_own_orch_backfill_key")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cp1 := boot.DefaultCarpool
+	cp2, _, err := store1.CreateCarpool("自定义编排费率车队", 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 模拟存量老库：cp1 缺失 3 条 Orchestrator 规则；cp2 自定义了 gemini-pro-orchestrator-neon 并缺失其余 2 条。
+	if _, err := store1.db.Exec(`DELETE FROM model_pricing WHERE carpool_id=? AND model_pattern IN ('gemini-pro-orchestrator-neon', 'gemini-flash-worker-agy', 'gemini-pro-orchestrator')`, cp1.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store1.db.Exec(`DELETE FROM model_pricing WHERE carpool_id=? AND model_pattern IN ('gemini-flash-worker-agy', 'gemini-pro-orchestrator')`, cp2.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store1.UpsertPricing(cp2.ID, pricing.ModelPrice{
+		ModelPattern:   "gemini-pro-orchestrator-neon",
+		Pool:           pricing.PoolGemini,
+		InputPrice:     4.44,
+		CacheReadPrice: 0.44,
+		OutputPrice:    22.22,
+		Note:           "站长自定义 Orchestrator Neon",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	_ = store1.Close()
+
+	store2, err := OpenServerStore(dbPath)
+	if err != nil {
+		t.Fatalf("reopen db failed: %v", err)
+	}
+	defer store2.Close()
+
+	prices1, err := store2.ListPricing(cp1.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	map1 := make(map[string]pricing.ModelPrice, len(prices1))
+	for _, p := range prices1 {
+		map1[p.ModelPattern] = p
+	}
+	for _, want := range []struct {
+		pattern string
+		in      float64
+		cache   float64
+		out     float64
+	}{
+		{"gemini-pro-orchestrator-neon", 3.00, 0.15, 15.00},
+		{"gemini-flash-worker-agy", 1.50, 0.075, 7.50},
+		{"gemini-pro-orchestrator", 12.00, 0.60, 60.00},
+	} {
+		got, ok := map1[want.pattern]
+		if !ok {
+			t.Fatalf("cp1 missing backfilled %s", want.pattern)
+		}
+		if got.Pool != pricing.PoolGemini || got.InputPrice != want.in || got.CacheReadPrice != want.cache || got.OutputPrice != want.out {
+			t.Fatalf("cp1 backfilled %s mismatch: %+v", want.pattern, got)
+		}
+	}
+
+	prices2, err := store2.ListPricing(cp2.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	map2 := make(map[string]pricing.ModelPrice, len(prices2))
+	for _, p := range prices2 {
+		map2[p.ModelPattern] = p
+	}
+	customNeon, ok := map2["gemini-pro-orchestrator-neon"]
+	if !ok || customNeon.InputPrice != 4.44 || customNeon.CacheReadPrice != 0.44 || customNeon.OutputPrice != 22.22 || customNeon.Note != "站长自定义 Orchestrator Neon" {
+		t.Fatalf("cp2 custom gemini-pro-orchestrator-neon must not be overwritten: %+v", customNeon)
+	}
+	if _, ok := map2["gemini-flash-worker-agy"]; !ok {
+		t.Fatal("cp2 missing backfilled gemini-flash-worker-agy")
+	}
+	if _, ok := map2["gemini-pro-orchestrator"]; !ok {
+		t.Fatal("cp2 missing backfilled gemini-pro-orchestrator")
+	}
+}
+
 func TestMigratePoolSettingsCycleStartOverrideAndPreserveOnPartialUpdate(t *testing.T) {
 	dbPath := filepath.Join(t.TempDir(), "legacy-pool-override.db")
 	// 1. 直接构造不含 cycle_start_override 列的老库（保留 usage_events 历史流水）
