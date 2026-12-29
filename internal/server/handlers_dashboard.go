@@ -621,7 +621,7 @@ func (s *Server) handleDashboard(w http.ResponseWriter, r *http.Request, auth *A
 			}
 		}
 		gp := report.AllPoolSummaries[k][window]
-		if gp.EffectiveCapUSD > 0 && (gp.CycleResetAt != "" || gp.CapSource == "estimated" && gp.LearnedCapUSD > 0) {
+		if gp.EffectiveCapUSD > 0 && (gp.CycleResetAt != "" || (gp.CapSource == "estimated" && gp.LearnedCapUSD > 0) || (window == "today" && (gp.CapSource == "calibrated" || gp.CapSource == "estimated"))) {
 			ps.EffectiveCapUSD = gp.EffectiveCapUSD
 			ps.CapSource = gp.CapSource
 		}
@@ -671,6 +671,8 @@ func (s *Server) handleDashboard(w http.ResponseWriter, r *http.Request, auth *A
 		selectedEffectiveCapUSD = round2(g.EffectiveCapUSD + c.EffectiveCapUSD)
 		if g.CapSource == "calibrated" || c.CapSource == "calibrated" {
 			selectedEffectiveCapSource = "calibrated"
+		} else if g.CapSource == "estimated" || c.CapSource == "estimated" {
+			selectedEffectiveCapSource = "estimated"
 		}
 		teamOfficialAvail = g.OfficialAvailable || c.OfficialAvailable
 		if teamOfficialAvail {
@@ -731,10 +733,12 @@ func (s *Server) handleDashboard(w http.ResponseWriter, r *http.Request, auth *A
 			effectiveUsedPct = acc.cost / effectiveCap * 100.0
 		}
 		status := "ok"
-		if effectiveUsedPct >= 95.0 {
-			status = "over"
-		} else if effectiveUsedPct >= 75.0 {
-			status = "warn"
+		if window != "today" {
+			if effectiveUsedPct >= 95.0 {
+				status = "over"
+			} else if effectiveUsedPct >= 75.0 {
+				status = "warn"
+			}
 		}
 
 		teamSharePct := 0.0
@@ -902,7 +906,7 @@ func (s *Server) resolveWindowRange(window string, nowUTC time.Time) (startUTC, 
 	case "today":
 		localNow := nowUTC.In(s.loc)
 		dayStart := time.Date(localNow.Year(), localNow.Month(), localNow.Day(), 0, 0, 0, 0, s.loc)
-		return dayStart.UTC(), endUTC, "今日参考配额（周容量 ÷ 7）"
+		return dayStart.UTC(), endUTC, "今日消费（对照 7d 周配额）"
 	case "30d":
 		return nowUTC.Add(-30 * 24 * time.Hour), endUTC, "近 30 天参考容量（周容量 × 30/7）"
 	default:
@@ -915,7 +919,7 @@ func resolvePoolCapForWindow(ps storage.PoolSetting, window string) float64 {
 	case "5h":
 		return ps.Cap5hUSD
 	case "today":
-		return ps.Cap7dUSD / 7.0
+		return ps.Cap7dUSD
 	case "30d":
 		if ps.Cap30dUSD > 0 {
 			return ps.Cap30dUSD

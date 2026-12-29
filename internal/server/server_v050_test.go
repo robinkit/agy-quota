@@ -563,3 +563,161 @@ func TestEffectivePersonalCapCalibratedAndReferenceFallback(t *testing.T) {
 		t.Fatalf("Alice >=95%% should have status=over, got pct=%v status=%s", m.EffectiveUsedPct, m.QuotaStatus)
 	}
 }
+
+func TestDashboardTodayWindowUsesWeeklyCapAndNeverWarns(t *testing.T) {
+	store, err := storage.OpenServerStore(filepath.Join(t.TempDir(), "today_dashboard.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	const ownerKey = "agy_own_today_dashboard_key"
+	boot, err := store.EnsureBootstrap(ownerKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	srv := New(store)
+	// 2026-12-25 20:00 UTC+8 (12:00 UTC)
+	fixedNow := time.Date(2026, 12, 25, 12, 0, 0, 0, time.UTC)
+	srv.nowFunc = func() time.Time { return fixedNow }
+	ts := httptest.NewServer(srv)
+	defer ts.Close()
+
+	_, tokA, _, err := store.JoinCarpoolByEmail(boot.DefaultCarpool.ID, "alice@gmail.com", "Alice", "agent")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _, _, err = store.JoinCarpoolByEmail(boot.DefaultCarpool.ID, "bob@gmail.com", "Bob", "agent")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _, _, err = store.JoinCarpoolByEmail(boot.DefaultCarpool.ID, "carol@gmail.com", "Carol", "agent")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _, _, err = store.JoinCarpoolByEmail(boot.DefaultCarpool.ID, "dave@gmail.com", "Dave", "agent")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Alice 今日消费 Gemini $240（上午 09:00 $180 + 下午 18:00 $60，超过 7d/7 = $85.71，但占 7d 个人参考额 $600 仅 40%）
+	ingResp := mustJSONReq(t, http.MethodPost, ts.URL+"/api/ingest", tokA, map[string]any{
+		"usage": []scanner.UsageRecord{
+			{
+				SessionHash:  "today-dash-am",
+				StepIndex:    1,
+				CreatedAt:    fixedNow.Add(-11 * time.Hour).Format(time.RFC3339),
+				Model:        "gemini-4-carbon-high",
+				OutputTokens: 3_000_000, // $180
+			},
+			{
+				SessionHash:  "today-dash-pm",
+				StepIndex:    1,
+				CreatedAt:    fixedNow.Add(-2 * time.Hour).Format(time.RFC3339),
+				Model:        "gemini-4-carbon-high",
+				OutputTokens: 1_000_000, // $60
+			},
+		},
+	})
+	if ingResp.StatusCode != http.StatusOK {
+		t.Fatalf("ingest want 200, got %d", ingResp.StatusCode)
+	}
+
+	findAlice := func(cards []MemberCard) MemberCard {
+		t.Helper()
+		for _, c := range cards {
+			if c.Name == "Alice" {
+				return c
+			}
+		}
+		t.Fatalf("Alice card not found")
+		return MemberCard{}
+	}
+
+	// 1. 未校准：today 窗口对照 7d 参考容量 $2400（人均 $600），CapLabel 准确，Alice 占 40% 且 QuotaStatus == "ok"
+	dashRef := fetchDashboard(t, ts.URL+"/api/dashboard?window=today&pool=gemini", tokA)
+	if dashRef.Team.CapLabel != "今日消费（对照 7d 周配额）" {
+		t.Fatalf("unexpected today cap_label: %q", dashRef.Team.CapLabel)
+	}
+	if math.Abs(dashRef.Team.PoolCapUSD-2400.0) > 1e-2 || math.Abs(dashRef.Team.EffectivePoolCapUSD-2400.0) > 1e-2 {
+		t.Fatalf("today team cap must reference 7d $2400, got cap=%v eff=%v", dashRef.Team.PoolCapUSD, dashRef.Team.EffectivePoolCapUSD)
+	}
+	gemRef := dashRef.Team.Pools[pricing.PoolGemini]
+	if math.Abs(gemRef.CapUSD-2400.0) > 1e-2 || math.Abs(gemRef.EffectiveCapUSD-2400.0) > 1e-2 {
+		t.Fatalf("today gemini pool cap must reference 7d $2400, got %+v", gemRef)
+	}
+	aliceRef := findAlice(dashRef.Members)
+	if math.Abs(aliceRef.QuotaCapUSD-600.0) > 1e-2 ||
+		math.Abs(aliceRef.EffectiveCapUSD-600.0) > 1e-2 ||
+		math.Abs(aliceRef.EffectiveUsedPct-40.0) > 0.05 ||
+		aliceRef.QuotaStatus != "ok" {
+		t.Fatalf("today uncalibrated Alice mismatch: %+v", aliceRef)
+	}
+
+	// 2. 7d 官方校准为 $1200（剩余 80%，已用 20% => $240/0.20 = $1200，人均 $300，Alice 占 80%）：
+	// today 窗口继承 7d 校准容量 $1200（不除以 7），且即使 80% >= 75% 仍保持 QuotaStatus == "ok"
+	gemReset := fixedNow.Add(5 * 24 * time.Hour)
+	calResp := mustJSONReq(t, http.MethodPost, ts.URL+"/api/ingest", tokA, map[string]any{
+		"official_quotas": []storage.OfficialQuotaSnapshot{
+			{
+				BucketID:          "gemini-weekly",
+				RemainingFraction: 0.80,
+				ResetTime:         gemReset.Format(time.RFC3339),
+				ObservedAt:        fixedNow.Add(-2 * time.Minute).Format(time.RFC3339),
+			},
+		},
+	})
+	if calResp.StatusCode != http.StatusOK {
+		t.Fatalf("official ingest want 200, got %d", calResp.StatusCode)
+	}
+
+	dashCal := fetchDashboard(t, ts.URL+"/api/dashboard?window=today&pool=gemini", tokA)
+	if dashCal.Team.EffectiveCapSource != "calibrated" || math.Abs(dashCal.Team.EffectivePoolCapUSD-1200.0) > 1e-2 {
+		t.Fatalf("today calibrated team cap must match 7d $1200, got source=%s cap=%v", dashCal.Team.EffectiveCapSource, dashCal.Team.EffectivePoolCapUSD)
+	}
+	aliceCal := findAlice(dashCal.Members)
+	if math.Abs(aliceCal.EffectiveCapUSD-300.0) > 1e-2 ||
+		math.Abs(aliceCal.EffectiveUsedPct-80.0) > 0.05 ||
+		aliceCal.QuotaStatus != "ok" {
+		t.Fatalf("today calibrated Alice (80%%) must keep quota_status=ok, got %+v", aliceCal)
+	}
+
+	// pool=all 同样对照 7d 有效容量（$1200 + $50 = $1250）
+	dashAll := fetchDashboard(t, ts.URL+"/api/dashboard?window=today&pool=all", tokA)
+	if dashAll.Team.EffectiveCapSource != "calibrated" || math.Abs(dashAll.Team.EffectivePoolCapUSD-1250.0) > 1e-2 {
+		t.Fatalf("today pool=all effective cap want $1250, got source=%s cap=%v", dashAll.Team.EffectiveCapSource, dashAll.Team.EffectivePoolCapUSD)
+	}
+	if aliceAll := findAlice(dashAll.Members); aliceAll.QuotaStatus != "ok" {
+		t.Fatalf("today pool=all Alice must keep quota_status=ok, got %+v", aliceAll)
+	}
+
+	// 3. 即使单日消费达到 7d 个人有效额度的 120%（>= 95%），today 窗口成员卡片 QuotaStatus 依然恒为 "ok"
+	overResp := mustJSONReq(t, http.MethodPost, ts.URL+"/api/ingest", tokA, map[string]any{
+		"usage": []scanner.UsageRecord{
+			{
+				SessionHash:  "today-dash-eve",
+				StepIndex:    1,
+				CreatedAt:    fixedNow.Add(-30 * time.Minute).Format(time.RFC3339),
+				Model:        "gemini-4-carbon-high",
+				OutputTokens: 2_000_000, // +$120 => total $360
+			},
+		},
+		"official_quotas": []storage.OfficialQuotaSnapshot{
+			{
+				BucketID:          "gemini-weekly",
+				RemainingFraction: 0.70, // $360 / 0.30 = $1200 => per-member $300 => Alice 120%
+				ResetTime:         gemReset.Format(time.RFC3339),
+				ObservedAt:        fixedNow.Add(-1 * time.Minute).Format(time.RFC3339),
+			},
+		},
+	})
+	if overResp.StatusCode != http.StatusOK {
+		t.Fatalf("over ingest want 200, got %d", overResp.StatusCode)
+	}
+	dashOver := fetchDashboard(t, ts.URL+"/api/dashboard?window=today&pool=gemini", tokA)
+	aliceOver := findAlice(dashOver.Members)
+	if aliceOver.EffectiveUsedPct < 100.0 || aliceOver.QuotaStatus != "ok" {
+		t.Fatalf("today Alice at >=100%% of 7d cap must still have quota_status=ok, got pct=%v status=%s", aliceOver.EffectiveUsedPct, aliceOver.QuotaStatus)
+	}
+}

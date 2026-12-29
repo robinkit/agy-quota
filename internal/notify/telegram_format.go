@@ -338,6 +338,9 @@ func tgPoolRemainHint(remPct float64) string {
 func tgPoolWorstStatusMeta(quotas []guard.MemberQuotaSummary) (emoji, label string) {
 	hasWarn := false
 	for _, q := range quotas {
+		if strings.EqualFold(strings.TrimSpace(q.WindowKey), "today") {
+			continue
+		}
 		switch strings.ToLower(strings.TrimSpace(q.Status)) {
 		case "critical":
 			return "🔴", "触限"
@@ -493,6 +496,30 @@ func tgRenderSpendCard(title string, total, gemini, claude float64, topModels []
 	return b.String()
 }
 
+func tgFormatMemberQuotaLine(q guard.MemberQuotaSummary, idle bool) string {
+	if strings.EqualFold(strings.TrimSpace(q.WindowKey), "today") {
+		if idle || math.IsNaN(q.SpentUSD) || math.IsInf(q.SpentUSD, 0) || q.SpentUSD <= 0.0001 {
+			return fmt.Sprintf("⚪ %s $0.00", tgWindowTag(q.WindowKey))
+		}
+		if !math.IsNaN(q.CapUSD) && !math.IsInf(q.CapUSD, 0) && q.CapUSD > 0 {
+			pct := q.UsedPct
+			if math.IsNaN(pct) || math.IsInf(pct, 0) || pct < 0 {
+				pct = 0
+			}
+			return fmt.Sprintf("🔹 %s <b>%s</b> · 占 7d <b>%.1f%%</b>",
+				tgWindowTag(q.WindowKey), tgFormatUSD(q.SpentUSD), pct)
+		}
+		return fmt.Sprintf("🔹 %s <b>%s</b>", tgWindowTag(q.WindowKey), tgFormatUSD(q.SpentUSD))
+	}
+	dot := "⚪"
+	if !idle {
+		dot = tgQuotaStatusDot(q.Status, q.UsedPct)
+	}
+	return fmt.Sprintf("%s %s %s <b>%.1f%%</b> · %s/%s",
+		dot, tgWindowTag(q.WindowKey), tgProgressBar(q.UsedPct, 8),
+		q.UsedPct, tgFormatUSD(q.SpentUSD), tgFormatUSD(q.CapUSD))
+}
+
 // tgRenderMemberQuotaAndRules 渲染成员额度看板与规则，返回（正常看板、风控预警、可折叠明细）。
 func tgRenderMemberQuotaAndRules(eval *guard.MemberEvaluation) (activeBlock, alertRulesBlock, expandableBlock string) {
 	if eval == nil {
@@ -518,7 +545,8 @@ func tgRenderMemberQuotaAndRules(eval *guard.MemberEvaluation) (activeBlock, ale
 		active := false
 		for _, q := range qs {
 			st := strings.ToLower(strings.TrimSpace(q.Status))
-			if q.SpentUSD > 0.0001 || st == "warn" || st == "critical" {
+			isToday := strings.EqualFold(strings.TrimSpace(q.WindowKey), "today")
+			if q.SpentUSD > 0.0001 || (!isToday && (st == "warn" || st == "critical")) {
 				active = true
 				break
 			}
@@ -545,9 +573,7 @@ func tgRenderMemberQuotaAndRules(eval *guard.MemberEvaluation) (activeBlock, ale
 				if qi > 0 {
 					b.WriteString("\n")
 				}
-				b.WriteString(fmt.Sprintf("%s %s %s <b>%.1f%%</b> · %s/%s",
-					tgQuotaStatusDot(q.Status, q.UsedPct), tgWindowTag(q.WindowKey), tgProgressBar(q.UsedPct, 8),
-					q.UsedPct, tgFormatUSD(q.SpentUSD), tgFormatUSD(q.CapUSD)))
+				b.WriteString(tgFormatMemberQuotaLine(q, false))
 			}
 		}
 		b.WriteString("</blockquote>")
@@ -595,9 +621,7 @@ func tgRenderMemberQuotaAndRules(eval *guard.MemberEvaluation) (activeBlock, ale
 		for _, g := range idleGroups {
 			b.WriteString(fmt.Sprintf("\n%s <b>%s限额</b>", tgPoolIcon(g.key), tgEsc(pricing.PoolDisplayName(g.key))))
 			for _, q := range g.quotas {
-				b.WriteString(fmt.Sprintf("\n⚪ %s %s <b>%.1f%%</b> · %s/%s",
-					tgWindowTag(q.WindowKey), tgProgressBar(q.UsedPct, 8), q.UsedPct,
-					tgFormatUSD(q.SpentUSD), tgFormatUSD(q.CapUSD)))
+				b.WriteString("\n" + tgFormatMemberQuotaLine(q, true))
 			}
 		}
 		if len(okStatuses) > 0 {

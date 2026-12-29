@@ -971,17 +971,17 @@ func (e *Engine) EvaluateCarpoolContext(ctx context.Context, carpoolID int64, wi
 					}
 				}
 			case "today":
-				refCap = ps.Cap7dUSD / 7.0
+				refCap = ps.Cap7dUSD
 				effCap = refCap
 				if weekSum, ok := allPoolSummaries[pool]["7d"]; ok &&
 					(weekSum.CapSource == "calibrated" || weekSum.CapSource == "estimated") &&
 					weekSum.rawEffectiveCapUSD > 0 {
-					effCap = weekSum.rawEffectiveCapUSD / 7.0
+					effCap = weekSum.rawEffectiveCapUSD
 					capSource = weekSum.CapSource
 					capConfidence = weekSum.CapConfidence
 					calibratedSamplePct = weekSum.CalibratedSamplePct
 					if weekSum.LearnedCapUSD > 0 {
-						learnedCapUSD = round2(weekSum.LearnedCapUSD / 7.0)
+						learnedCapUSD = weekSum.LearnedCapUSD
 					}
 				}
 			}
@@ -1309,10 +1309,12 @@ func (e *Engine) EvaluateCarpoolContext(ctx context.Context, carpoolID int64, wi
 				pct, src, capUSD := resolveMemberQuota(m, pool, wk)
 				usedPct := safePct(mSpent, capUSD)
 				status := "ok"
-				if capUSD > 0 && usedPct >= 100 {
-					status = "critical"
-				} else if capUSD > 0 && usedPct >= 80 {
-					status = "warn"
+				if wk != "today" {
+					if capUSD > 0 && usedPct >= 100 {
+						status = "critical"
+					} else if capUSD > 0 && usedPct >= 80 {
+						status = "warn"
+					}
 				}
 				quotas = append(quotas, MemberQuotaSummary{
 					Pool:        pool,

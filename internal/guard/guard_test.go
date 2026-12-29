@@ -484,8 +484,10 @@ func TestTodayDailyQuotaOneSeventhOfWeekly(t *testing.T) {
 	if gemToday.HasOfficialSnapshot {
 		t.Fatalf("expected gemini today HasOfficialSnapshot=false, got true")
 	}
-	if gemToday.CapSource != "reference" || math.Abs(gemToday.rawEffectiveCapUSD-gem7d.rawEffectiveCapUSD/7.0) > 0.01 {
-		t.Fatalf("expected uncalibrated gemini today cap = 7d/7, got today=%+v 7d=%+v", gemToday, gem7d)
+	if gemToday.CapSource != "reference" ||
+		math.Abs(gemToday.ReferenceCapUSD-gem7d.ReferenceCapUSD) > 0.01 ||
+		math.Abs(gemToday.rawEffectiveCapUSD-gem7d.rawEffectiveCapUSD) > 0.01 {
+		t.Fatalf("expected uncalibrated gemini today cap = 7d cap, got today=%+v 7d=%+v", gemToday, gem7d)
 	}
 
 	claToday := rep.AllPoolSummaries[pricing.PoolClaudeGPT]["today"]
@@ -493,8 +495,10 @@ func TestTodayDailyQuotaOneSeventhOfWeekly(t *testing.T) {
 	if claToday.HasOfficialSnapshot {
 		t.Fatalf("expected claude today HasOfficialSnapshot=false, got true")
 	}
-	if claToday.CapSource != "calibrated" || math.Abs(claToday.rawEffectiveCapUSD-cla7d.rawEffectiveCapUSD/7.0) > 0.01 {
-		t.Fatalf("expected calibrated claude today cap = 7d/7, got today=%+v 7d=%+v", claToday, cla7d)
+	if claToday.CapSource != "calibrated" ||
+		math.Abs(claToday.ReferenceCapUSD-cla7d.ReferenceCapUSD) > 0.01 ||
+		math.Abs(claToday.rawEffectiveCapUSD-cla7d.rawEffectiveCapUSD) > 0.01 {
+		t.Fatalf("expected calibrated claude today cap = 7d cap, got today=%+v 7d=%+v", claToday, cla7d)
 	}
 
 	var foundToday bool
@@ -509,13 +513,43 @@ func TestTodayDailyQuotaOneSeventhOfWeekly(t *testing.T) {
 			if q.QuotaSource != "override" || math.Abs(q.QuotaPct-50.0) > 0.01 {
 				t.Fatalf("expected today to inherit 7d override 50%%, got %+v", q)
 			}
-			if q.SpentUSD <= 0 || q.CapUSD <= 0 || q.UsedPct <= 0 || q.Status != "critical" {
-				t.Fatalf("expected non-zero critical today quota, got %+v", q)
+			if q.SpentUSD <= 0 || q.CapUSD <= 0 || math.Abs(q.UsedPct-40.0) > 0.1 || q.Status != "ok" {
+				t.Fatalf("expected today quota to reference 7d cap (40%%) with status ok, got %+v", q)
 			}
 		}
 	}
-	if !foundToday || math.Abs(capToday-cap7d/7.0) > 0.05 {
-		t.Fatalf("expected member today cap = 7d cap / 7 (found=%v capToday=%.2f cap7d=%.2f)", foundToday, capToday, cap7d)
+	if !foundToday || math.Abs(capToday-cap7d) > 0.05 {
+		t.Fatalf("expected member today cap = 7d cap (found=%v capToday=%.2f cap7d=%.2f)", foundToday, capToday, cap7d)
+	}
+
+	// 即使单日消费超过 7d 配额 100%，today 的 Status 也必须恒为 ok（绝不标 warn/critical）
+	if err := store.SetMemberQuotaOverrides(cp.ID, m.ID, []storage.MemberQuotaOverride{
+		{Pool: pricing.PoolClaudeGPT, WindowKey: "7d", QuotaPct: 50},
+		{Pool: pricing.PoolGemini, WindowKey: "7d", QuotaPct: 1}, // 1% of $2400 = $24
+	}); err != nil {
+		t.Fatalf("SetMemberQuotaOverrides gemini 1%%: %v", err)
+	}
+	if _, err := store.InsertUsageEvents(cp.ID, m.ID, []scanner.UsageRecord{
+		{
+			SessionHash:  "todaytest00000002",
+			StepIndex:    1,
+			CreatedAt:    eventAt.Format(time.RFC3339),
+			Model:        "gemini-4-carbon-high",
+			OutputTokens: 500_000, // $30 > $24 (125% of member 7d cap)
+		},
+	}, now); err != nil {
+		t.Fatalf("InsertUsageEvents gemini over 100%%: %v", err)
+	}
+	repOver, err := eng.EvaluateCarpool(cp.ID, "today")
+	if err != nil {
+		t.Fatalf("EvaluateCarpool today over: %v", err)
+	}
+	for _, q := range repOver.Members[0].Quotas {
+		if q.Pool == pricing.PoolGemini && q.WindowKey == "today" {
+			if q.UsedPct < 100 || q.Status != "ok" {
+				t.Fatalf("expected today quota status always ok even at >=100%% of 7d cap, got %+v", q)
+			}
+		}
 	}
 
 	rules, err := store.ListLimitRules(cp.ID)
@@ -1736,7 +1770,7 @@ func TestDynamicCapacityEstimatorBlendingCouplingAndSnapshotBeforeReset(t *testi
 	eng := New(store, DefaultLocation(), nil)
 	eng.SetNowFunc(func() time.Time { return now })
 
-	// 1. Cold start at 3.2% => estimated / early, today (/7) and 30d (*30/7) coupled, EvaluateCarpool strictly read-only.
+	// 1. Cold start at 3.2% => estimated / early, today (same as 7d) and 30d (*30/7) coupled, EvaluateCarpool strictly read-only.
 	preRows, err := store.ListPoolSettings(cp.ID)
 	if err != nil || len(preRows) != 2 {
 		t.Fatalf("expected 2 seeded pool_settings rows before EvaluateCarpool, got len=%d err=%v rows=%+v", len(preRows), err, preRows)
@@ -1751,8 +1785,8 @@ func TestDynamicCapacityEstimatorBlendingCouplingAndSnapshotBeforeReset(t *testi
 	if p7.CapSource != "estimated" || p7.CapConfidence != "early" || math.Abs(p7.EffectiveCapUSD-1000) > 0.1 || math.Abs(p7.CalibratedSamplePct-3.2) > 0.01 {
 		t.Fatalf("expected cold start early estimate $1000 (3.2%%), got %+v", p7)
 	}
-	if pToday.CapSource != "estimated" || math.Abs(pToday.EffectiveCapUSD-(1000.0/7.0)) > 0.1 {
-		t.Fatalf("expected today coupled /7, got %+v", pToday)
+	if pToday.CapSource != "estimated" || math.Abs(pToday.EffectiveCapUSD-1000.0) > 0.1 {
+		t.Fatalf("expected today coupled to 7d cap $1000, got %+v", pToday)
 	}
 	if p30.CapSource != "estimated" || math.Abs(p30.EffectiveCapUSD-(1000.0*30.0/7.0)) > 0.2 {
 		t.Fatalf("expected 30d coupled *30/7, got %+v", p30)
@@ -1785,10 +1819,14 @@ func TestDynamicCapacityEstimatorBlendingCouplingAndSnapshotBeforeReset(t *testi
 	}
 	rep2, _ := eng.EvaluateCarpool(cp.ID, "7d")
 	p7Blend := rep2.AllPoolSummaries[pricing.PoolClaudeGPT]["7d"]
+	pTodayBlend := rep2.AllPoolSummaries[pricing.PoolClaudeGPT]["today"]
 	w32 := 0.032 / (0.032 + 0.05)
 	wantBlend := (1-w32)*2000 + w32*1000
 	if p7Blend.CapSource != "estimated" || p7Blend.CapConfidence != "blended" || math.Abs(p7Blend.EffectiveCapUSD-wantBlend) > 0.5 || math.Abs(p7Blend.LearnedCapUSD-2000) > 0.01 {
 		t.Fatalf("expected blended %.2f with learned 2000, got %+v", wantBlend, p7Blend)
+	}
+	if pTodayBlend.CapSource != "estimated" || math.Abs(pTodayBlend.EffectiveCapUSD-wantBlend) > 0.5 || math.Abs(pTodayBlend.LearnedCapUSD-2000) > 0.01 {
+		t.Fatalf("expected today to inherit 7d blended cap %.2f and learned cap 2000, got %+v", wantBlend, pTodayBlend)
 	}
 
 	// 3. Extreme spike at 3.2% is clamped to [0.2x, 5.0x] of historical baseline ($2000 -> max $10000).

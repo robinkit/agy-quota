@@ -1191,3 +1191,107 @@ func TestFormatAlertHTMLPoolOfficialResetIcon(t *testing.T) {
 		t.Fatalf("expected reset title in output, got:\n%s", out)
 	}
 }
+
+func TestTelegramTodayQuotaNoFalseCriticalAndNeutralDisplay(t *testing.T) {
+	store, err := storage.OpenServerStore(":memory:")
+	if err != nil {
+		t.Fatalf("OpenServerStore: %v", err)
+	}
+	defer store.Close()
+
+	cp, _, err := store.CreateCarpool("今日统计回归车队", 4)
+	if err != nil {
+		t.Fatalf("CreateCarpool: %v", err)
+	}
+	m1, _, _ := store.CreateMember(cp.ID, "alice@example.com", "Alice", "", "951", storage.RoleAdmin, 1, -1, -1)
+	_, _, _ = store.CreateMember(cp.ID, "bob@example.com", "Bob", "", "952", storage.RoleMember, 1, -1, -1)
+	_, _, _ = store.CreateMember(cp.ID, "carol@example.com", "Carol", "", "953", storage.RoleMember, 1, -1, -1)
+	_, _, _ = store.CreateMember(cp.ID, "dave@example.com", "Dave", "", "954", storage.RoleMember, 1, -1, -1)
+	_, _ = store.UpdateTelegramConfig(cp.ID, storage.TelegramConfig{
+		Enabled:     true,
+		BotToken:    "951:TODAYTOK",
+		AdminChatID: "951",
+	})
+
+	// 固定时钟在 Asia/Shanghai 当日 20:00（UTC 12:00）：
+	// Alice 今日分两次消费 Gemini：上午 09:00 $180 + 下午 18:00 $60 = $240（占 7d 个人额度 $600 的 40%，远超 7d/7 的 $85.71），
+	// 同时 5h 仅消费 $60 / $150 = 40%，7d = 40%，30d = 10%，全部真实限额窗口均为正常。
+	loc := guard.DefaultLocation()
+	fixedNow := time.Date(2026, 12, 27, 12, 0, 0, 0, time.UTC)
+	if _, err := store.InsertUsageEvents(cp.ID, m1.ID, []scanner.UsageRecord{
+		{
+			SessionHash:  "todayme000000001",
+			StepIndex:    1,
+			CreatedAt:    fixedNow.Add(-11 * time.Hour).Format(time.RFC3339),
+			Model:        "gemini-4-carbon-high",
+			OutputTokens: 3_000_000, // $180
+		},
+		{
+			SessionHash:  "todayme000000002",
+			StepIndex:    1,
+			CreatedAt:    fixedNow.Add(-2 * time.Hour).Format(time.RFC3339),
+			Model:        "gemini-4-carbon-high",
+			OutputTokens: 1_000_000, // $60
+		},
+	}, fixedNow); err != nil {
+		t.Fatalf("InsertUsageEvents: %v", err)
+	}
+
+	eng := guard.New(store, loc, nil)
+	eng.SetNowFunc(func() time.Time { return fixedNow })
+	n := New(store, eng, loc)
+	ctx := context.Background()
+
+	meReply := n.HandleCommandText(ctx, "951:TODAYTOK", "951", "private", "951", "/me")
+	if !strings.Contains(meReply, "🔵 <b>Gemini 池</b> · 🟢 正常") {
+		t.Fatalf("expected Gemini pool status 🟢 正常 in /me, got:\n%s", meReply)
+	}
+	if strings.Contains(meReply, "🔵 <b>Gemini 池</b> · 🔴 触限") || strings.Contains(meReply, "🔵 <b>Gemini 池</b> · 🟡 预警") {
+		t.Fatalf("Gemini pool must not be flagged critical/warn due to today spend, got:\n%s", meReply)
+	}
+	if !strings.Contains(meReply, "🔹 <code>今日</code> <b>$240.00</b> · 占 7d <b>40.0%</b>") {
+		t.Fatalf("expected neutral today row with 7d share in /me, got:\n%s", meReply)
+	}
+	if strings.Contains(meReply, "🔴 <code>今日</code>") || strings.Contains(meReply, "🟡 <code>今日</code>") || strings.Contains(meReply, "$85.71") {
+		t.Fatalf("today row must not show alert light or 7d/7 cap, got:\n%s", meReply)
+	}
+	if !strings.Contains(meReply, "⚪ <code>今日</code> $0.00") {
+		t.Fatalf("expected zero-spend Claude today row in expandable block, got:\n%s", meReply)
+	}
+
+	// 同步验证个人日报中的相同渲染口径
+	repToday, err := eng.EvaluateCarpoolContext(ctx, cp.ID, "today")
+	if err != nil {
+		t.Fatalf("EvaluateCarpoolContext: %v", err)
+	}
+	personalDigest := n.FormatPersonalDigestText(repToday, *m1, fixedNow)
+	if !strings.Contains(personalDigest, "🔵 <b>Gemini 池</b> · 🟢 正常") ||
+		!strings.Contains(personalDigest, "🔹 <code>今日</code> <b>$240.00</b> · 占 7d <b>40.0%</b>") {
+		t.Fatalf("unexpected personal digest today rendering:\n%s", personalDigest)
+	}
+
+	// 防御性边界：即使入参手工构造了 today=critical，tgPoolWorstStatusMeta 仍跳过 today
+	emoji, label := tgPoolWorstStatusMeta([]guard.MemberQuotaSummary{
+		{WindowKey: "today", Status: "critical", UsedPct: 280},
+		{WindowKey: "5h", Status: "ok", UsedPct: 10},
+		{WindowKey: "7d", Status: "ok", UsedPct: 40},
+		{WindowKey: "30d", Status: "ok", UsedPct: 10},
+	})
+	if emoji != "🟢" || label != "正常" {
+		t.Fatalf("tgPoolWorstStatusMeta must skip today, got %s %s", emoji, label)
+	}
+
+	// CapUSD <= 0 时仅显示今日金额；零消费时显示 ⚪ <code>今日</code> $0.00
+	noCapLine := tgFormatMemberQuotaLine(guard.MemberQuotaSummary{
+		WindowKey: "today", SpentUSD: 226.05, CapUSD: 0, UsedPct: 0, Status: "ok",
+	}, false)
+	if noCapLine != "🔹 <code>今日</code> <b>$226.05</b>" {
+		t.Fatalf("unexpected CapUSD<=0 today line: %q", noCapLine)
+	}
+	zeroLine := tgFormatMemberQuotaLine(guard.MemberQuotaSummary{
+		WindowKey: "today", SpentUSD: 0, CapUSD: 600, UsedPct: 0, Status: "ok",
+	}, false)
+	if zeroLine != "⚪ <code>今日</code> $0.00" {
+		t.Fatalf("unexpected zero-spend today line: %q", zeroLine)
+	}
+}
