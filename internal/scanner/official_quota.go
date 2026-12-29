@@ -32,6 +32,46 @@ type OfficialQuotaRecord struct {
 // OfficialQuotaRunner 定义执行 `agy usage --json` 的函数签名（便于测试注入）。
 type OfficialQuotaRunner func(ctx context.Context) ([]byte, error)
 
+func joinOSPath(goos string, elems ...string) string {
+	if goos == "windows" {
+		parts := make([]string, 0, len(elems))
+		for _, el := range elems {
+			s := strings.TrimSpace(el)
+			if s == "" {
+				continue
+			}
+			s = strings.ReplaceAll(s, "/", `\`)
+			if len(parts) > 0 {
+				s = strings.TrimLeft(s, `\`)
+			}
+			s = strings.TrimRight(s, `\`)
+			if s != "" {
+				parts = append(parts, s)
+			}
+		}
+		return strings.Join(parts, `\`)
+	}
+	return filepath.Join(elems...)
+}
+
+func cleanOSPath(goos, p string) string {
+	if goos == "windows" {
+		s := strings.ReplaceAll(strings.TrimSpace(p), "/", `\`)
+		if strings.HasPrefix(s, `\\`) {
+			rest := s[2:]
+			for strings.Contains(rest, `\\`) {
+				rest = strings.ReplaceAll(rest, `\\`, `\`)
+			}
+			return `\\` + strings.TrimRight(rest, `\`)
+		}
+		for strings.Contains(s, `\\`) {
+			s = strings.ReplaceAll(s, `\\`, `\`)
+		}
+		return strings.TrimRight(s, `\`)
+	}
+	return filepath.Clean(p)
+}
+
 // AgyFallbackCandidates 返回不同操作系统下 agy CLI 的常见安装路径（用于开机自启等缺少用户 PATH 的场景兜底）。
 func AgyFallbackCandidates(goos, homeDir string, getenv func(string) string) []string {
 	if getenv == nil {
@@ -47,18 +87,18 @@ func AgyFallbackCandidates(goos, homeDir string, getenv func(string) string) []s
 
 	if goos == "windows" {
 		if localAppData := strings.TrimSpace(getenv("LOCALAPPDATA")); localAppData != "" {
-			add(filepath.Join(localAppData, "agy", "bin", "agy.exe"))
+			add(joinOSPath(goos, localAppData, "agy", "bin", "agy.exe"))
 		}
 		if homeDir != "" {
-			add(filepath.Join(homeDir, "AppData", "Local", "agy", "bin", "agy.exe"))
-			add(filepath.Join(homeDir, ".local", "bin", "agy.exe"))
+			add(joinOSPath(goos, homeDir, "AppData", "Local", "agy", "bin", "agy.exe"))
+			add(joinOSPath(goos, homeDir, ".local", "bin", "agy.exe"))
 		}
 		if userProfile := strings.TrimSpace(getenv("USERPROFILE")); userProfile != "" && !strings.EqualFold(userProfile, homeDir) {
-			add(filepath.Join(userProfile, "AppData", "Local", "agy", "bin", "agy.exe"))
+			add(joinOSPath(goos, userProfile, "AppData", "Local", "agy", "bin", "agy.exe"))
 		}
 	} else {
 		if homeDir != "" {
-			add(filepath.Join(homeDir, ".local", "bin", "agy"))
+			add(joinOSPath(goos, homeDir, ".local", "bin", "agy"))
 		}
 		add("/usr/local/bin/agy")
 		add("/opt/homebrew/bin/agy")
@@ -69,7 +109,8 @@ func AgyFallbackCandidates(goos, homeDir string, getenv func(string) string) []s
 	out := make([]string, 0, len(cands))
 	seen := make(map[string]struct{}, len(cands))
 	for _, p := range cands {
-		key := filepath.Clean(p)
+		cleaned := cleanOSPath(goos, p)
+		key := cleaned
 		if goos == "windows" {
 			key = strings.ToLower(key)
 		}
@@ -77,7 +118,7 @@ func AgyFallbackCandidates(goos, homeDir string, getenv func(string) string) []s
 			continue
 		}
 		seen[key] = struct{}{}
-		out = append(out, filepath.Clean(p))
+		out = append(out, cleaned)
 	}
 	return out
 }

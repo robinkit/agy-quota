@@ -38,7 +38,7 @@ jobs:
       - name: Test Magpie plugin
         run: node --test plugins/magpie/test/*.test.mjs
       - name: Test Orca plugin
-        run: node --experimental-strip-types --test plugins/orca/src/*.test.ts
+        run: node --experimental-strip-types --import ./scripts/orca-ci-register.mjs --test plugins/orca/src/*.test.ts
 
   docker-verify:
     name: Docker Build Verify
@@ -52,5 +52,5 @@ jobs:
           push: false
           tags: agy-quota:ci
           build-args: |
-            VERSION=0.6.2-ci
+            VERSION=0.7.0-ci
             COMMIT=${{ github.sha }}

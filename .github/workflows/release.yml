@@ -1,0 +1,177 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "发布版本号（不含 v 前缀，例如 0.7.0）"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+  packages: write
+
+jobs:
+  verify:
+    name: Verify Go & Plugins
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: go vet
+        run: go vet ./...
+      - name: go test -race
+        run: go test -race -count=1 ./...
+      - name: Validate manifest JSON
+        run: |
+          node -e "JSON.parse(require('fs').readFileSync('orca-plugin.json','utf8')); console.log('orca-plugin.json OK')"
+          node -e "JSON.parse(require('fs').readFileSync('package.json','utf8')); console.log('package.json OK')"
+          node -e "JSON.parse(require('fs').readFileSync('plugins/orca/tsconfig.json','utf8')); console.log('tsconfig.json OK')"
+      - name: Test Magpie plugin
+        run: node --test plugins/magpie/test/*.test.mjs
+      - name: Test Orca plugin
+        run: node --experimental-strip-types --import ./scripts/orca-ci-register.mjs --test plugins/orca/src/*.test.ts
+
+  build-and-release:
+    name: Build Binaries, Plugins & GitHub Release
+    runs-on: ubuntu-latest
+    needs: verify
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      tag: ${{ steps.meta.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Resolve and validate version
+        id: meta
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          if [ "${GITHUB_EVENT_NAME}" = "workflow_dispatch" ]; then
+            RAW_VER="${INPUT_VERSION#v}"
+          else
+            RAW_VER="${GITHUB_REF_NAME#v}"
+          fi
+          if [ -z "${RAW_VER}" ]; then
+            echo "无法解析发布版本号" >&2
+            exit 1
+          fi
+          TAG="v${RAW_VER}"
+          echo "version=${RAW_VER}" >> "${GITHUB_OUTPUT}"
+          echo "tag=${TAG}" >> "${GITHUB_OUTPUT}"
+
+          node -e "
+            const fs = require('fs');
+            const expected = process.argv[1];
+            const orcaVer = JSON.parse(fs.readFileSync('orca-plugin.json', 'utf8')).version;
+            const pkgVer = JSON.parse(fs.readFileSync('package.json', 'utf8')).version;
+            const protoText = fs.readFileSync('plugins/orca/src/protocol.ts', 'utf8');
+            const protoMatch = protoText.match(/export const PLUGIN_VERSION\s*=\s*['\"]([^'\"]+)['\"]/);
+            const protoVer = protoMatch ? protoMatch[1] : '';
+            const goVerText = fs.readFileSync('internal/version/version.go', 'utf8');
+            const goMatch = goVerText.match(/Version\s*=\s*\"([^\"]+)\"/);
+            const goVer = goMatch ? goMatch[1] : '';
+            const checks = { 'orca-plugin.json': orcaVer, 'package.json': pkgVer, 'plugins/orca/src/protocol.ts': protoVer, 'internal/version/version.go': goVer };
+            let ok = true;
+            for (const [k, v] of Object.entries(checks)) {
+              if (v !== expected) {
+                console.error('版本号不一致:', k, '期望', expected, '实际', v);
+                ok = false;
+              }
+            }
+            if (!ok) process.exit(1);
+            console.log('版本一致性核验通过:', expected);
+          " "${RAW_VER}"
+
+      - name: Build 5-platform Go binaries
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+          OUT_DIR: dist
+        run: bash scripts/build-release.sh
+
+      - name: Package Orca and Magpie plugins
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          mkdir -p dist
+          zip -r "dist/agy-quota-orca-plugin-${VERSION}.zip" \
+            orca-plugin.json plugins/orca README.md LICENSE \
+            -x "plugins/orca/src/*.test.ts"
+          zip -r "dist/agy-quota-magpie-plugin-${VERSION}.zip" \
+            package.json plugins/magpie README.md LICENSE \
+            -x "plugins/magpie/test/*"
+          tar -czf "dist/agy-quota-magpie-plugin-${VERSION}.tar.gz" \
+            --exclude="plugins/magpie/test" \
+            package.json plugins/magpie README.md LICENSE
+
+      - name: Generate SHA256SUMS.txt
+        run: |
+          cd dist
+          sha256sum \
+            agy-quota-linux-amd64 \
+            agy-quota-linux-arm64 \
+            agy-quota-darwin-amd64 \
+            agy-quota-darwin-arm64 \
+            agy-quota-windows-amd64.exe \
+            agy-quota-orca-plugin-*.zip \
+            agy-quota-magpie-plugin-*.zip \
+            agy-quota-magpie-plugin-*.tar.gz \
+            > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            gh release upload "${TAG}" dist/* --clobber
+          else
+            gh release create "${TAG}" dist/* \
+              --title "${TAG}" \
+              --generate-notes
+          fi
+
+  docker-publish:
+    name: Publish Multi-Arch Docker Image to GHCR
+    runs-on: ubuntu-latest
+    needs: build-and-release
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-qemu-action@v3
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: |
+            ghcr.io/robinkit/agy-quota:${{ needs.build-and-release.outputs.version }}
+            ghcr.io/robinkit/agy-quota:latest
+          build-args: |
+            VERSION=${{ needs.build-and-release.outputs.version }}
+            COMMIT=${{ github.sha }}

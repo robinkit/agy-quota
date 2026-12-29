@@ -1,14 +1,16 @@
 # 多阶段极简构建（纯 Go SQLite，零 CGO，单二进制内嵌 Web UI，非 root 最小权限运行）
-FROM golang:1.27-alpine AS builder
+FROM --platform=$BUILDPLATFORM golang:1.27-alpine AS builder
 
 WORKDIR /src
 COPY go.mod go.sum ./
 RUN go mod download
 
 COPY . .
-ARG VERSION=0.6.2
+ARG TARGETOS=linux
+ARG TARGETARCH=amd64
+ARG VERSION=0.7.0
 ARG COMMIT=docker
-RUN CGO_ENABLED=0 GOOS=linux go build -trimpath \
+RUN CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} go build -trimpath \
     -ldflags="-s -w -X github.com/agy-quota/agy-quota/internal/version.Version=${VERSION} -X github.com/agy-quota/agy-quota/internal/version.Commit=${COMMIT}" \
     -o /out/agy-quota ./cmd/agy-quota
 

@@ -67,11 +67,15 @@ func TestAgyFallbackCandidatesCrossPlatform(t *testing.T) {
 		}
 	}
 	winCands := AgyFallbackCandidates("windows", `C:\Users\Tester`, winEnv)
-	if len(winCands) < 2 {
-		t.Fatalf("expected deduplicated windows fallback candidates, got %v", winCands)
+	if len(winCands) != 2 {
+		t.Fatalf("expected 2 deduplicated windows fallback candidates, got %v", winCands)
 	}
-	if !strings.HasSuffix(strings.ToLower(filepath.ToSlash(winCands[0])), "/appdata/local/agy/bin/agy.exe") {
+	winFirstSlash := strings.ToLower(strings.ReplaceAll(winCands[0], `\`, "/"))
+	if !strings.HasSuffix(winFirstSlash, "/appdata/local/agy/bin/agy.exe") {
 		t.Fatalf("expected LOCALAPPDATA agy.exe first on windows, got %v", winCands)
+	}
+	if strings.Contains(winCands[0], "/") {
+		t.Fatalf("expected windows fallback candidate to use backslashes consistently, got %v", winCands[0])
 	}
 
 	macCands := AgyFallbackCandidates("darwin", "/Users/tester", func(string) string { return "" })

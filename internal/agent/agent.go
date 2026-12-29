@@ -153,11 +153,49 @@ type StatusReport struct {
 	Sources                  []scanner.SourceStatus
 }
 
+func cloneBoolPtr(src *bool) *bool {
+	if src == nil {
+		return nil
+	}
+	v := *src
+	return &v
+}
+
+func cloneAgentConfig(src *config.AgentConfig) *config.AgentConfig {
+	if src == nil {
+		return config.DefaultAgentConfig()
+	}
+	cp := *src
+	if src.ExtraDirs != nil {
+		cp.ExtraDirs = append([]string(nil), src.ExtraDirs...)
+	}
+	if src.LocalBoundAccounts != nil {
+		cp.LocalBoundAccounts = append([]string(nil), src.LocalBoundAccounts...)
+	}
+	cp.LocalStrictAccountMatch = cloneBoolPtr(src.LocalStrictAccountMatch)
+	if src.RemoteBoundAccounts != nil {
+		cp.RemoteBoundAccounts = append([]string(nil), src.RemoteBoundAccounts...)
+	}
+	cp.RemoteStrictAccountMatch = cloneBoolPtr(src.RemoteStrictAccountMatch)
+	return &cp
+}
+
+func cloneAgentState(src *config.AgentState) *config.AgentState {
+	if src == nil {
+		return &config.AgentState{}
+	}
+	cp := *src
+	if src.RemoteBoundAccounts != nil {
+		cp.RemoteBoundAccounts = append([]string(nil), src.RemoteBoundAccounts...)
+	}
+	cp.RemoteStrictAccountMatch = cloneBoolPtr(src.RemoteStrictAccountMatch)
+	return &cp
+}
+
 // New 创建纯后台采集器实例（不绑定、不监听任何本地网络端口）。
 func New(cfg *config.AgentConfig, store *storage.AgentStore, opts Options) *Agent {
-	if cfg == nil {
-		cfg = config.DefaultAgentConfig()
-	}
+	// 深拷贝调用方配置，避免与外部并发读取/Normalize 发生数据竞态。
+	cfg = cloneAgentConfig(cfg)
 	cfg.Normalize()
 
 	roots := opts.DefaultRoots
@@ -590,12 +628,12 @@ func (a *Agent) JoinCarpool(serverURL, carpoolCode, email, nickname string) (*Jo
 	a.state = newState
 	a.remoteConnected = true
 	a.lastSyncError = ""
-	stateCopy := *a.state
+	stateCopy := cloneAgentState(a.state)
 	newBound, newStrict, _ := a.cfg.EffectiveAccountFilterWithState(a.state)
 	a.mu.Unlock()
 
 	if a.statePath != "" {
-		if err := config.SaveAgentState(a.statePath, &stateCopy); err != nil {
+		if err := config.SaveAgentState(a.statePath, stateCopy); err != nil {
 			return nil, http.StatusInternalServerError, fmt.Errorf("保存内部凭据文件 state.json 失败: %w", err)
 		}
 	}
@@ -817,8 +855,7 @@ func (a *Agent) pullRemoteConfig(serverURL, token string) error {
 
 	var stateToSave *config.AgentState
 	if remoteChanged && a.statePath != "" {
-		cp := *a.state
-		stateToSave = &cp
+		stateToSave = cloneAgentState(a.state)
 	}
 	a.mu.Unlock()
 
@@ -1022,18 +1059,15 @@ func (a *Agent) StateSnapshot() config.AgentState {
 	if a.state == nil {
 		return config.AgentState{}
 	}
-	return *a.state
+	return *cloneAgentState(a.state)
 }
 
 // InspectStatus 只读聚合当前配置文件、内部绑定状态、本机识别邮箱与本地数据库统计（供 `agy-quota status` 使用）。
 func InspectStatus(res config.ResolveConfigResult, cfg *config.AgentConfig, st *config.AgentState, store *storage.AgentStore, opts Options) StatusReport {
-	if cfg == nil {
-		cfg = config.DefaultAgentConfig()
-	}
+	// 深拷贝输入配置与状态，保持 InspectStatus 严格只读且不与后台采集协程竞态。
+	cfg = cloneAgentConfig(cfg)
 	cfg.Normalize()
-	if st == nil {
-		st = &config.AgentState{}
-	}
+	st = cloneAgentState(st)
 	st.Normalize()
 
 	roots := opts.DefaultRoots
@@ -1144,8 +1178,7 @@ func (a *Agent) recordOfficialQuotaOutcome(status, detail string, buckets int, a
 		a.state.LastOfficialQuotaDetail = detail
 		a.state.LastOfficialQuotaBuckets = buckets
 		if a.statePath != "" {
-			cp := *a.state
-			stateToSave = &cp
+			stateToSave = cloneAgentState(a.state)
 		}
 	}
 	a.mu.Unlock()
