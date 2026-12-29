@@ -429,6 +429,150 @@ func TestMemberTelegramEndpointsAndOwnerIssuance(t *testing.T) {
 	}
 }
 
+func TestAdminUpdateMemberTGPrefsAndListFields(t *testing.T) {
+	store, err := storage.OpenServerStore(":memory:")
+	if err != nil {
+		t.Fatalf("OpenServerStore: %v", err)
+	}
+	defer store.Close()
+
+	boot, err := store.EnsureBootstrap("owner-member-tg-prefs")
+	if err != nil {
+		t.Fatalf("EnsureBootstrap: %v", err)
+	}
+	cp1 := boot.DefaultCarpool
+	m1, tok1, err := store.CreateMember(cp1.ID, "alice@example.com", "Alice", "", "1630085924", storage.RoleMember, 1, -1, -1)
+	if err != nil {
+		t.Fatalf("CreateMember m1: %v", err)
+	}
+	cp2, _, err := store.CreateCarpool("二号车队", 0)
+	if err != nil {
+		t.Fatalf("CreateCarpool cp2: %v", err)
+	}
+	m2, _, err := store.CreateMember(cp2.ID, "bob@example.com", "Bob", "", "99887766", storage.RoleMember, 1, -1, -1)
+	if err != nil {
+		t.Fatalf("CreateMember m2: %v", err)
+	}
+
+	srv := New(store)
+	pathM1 := "/api/admin/carpools/" + strconv.FormatInt(cp1.ID, 10) + "/members/" + strconv.FormatInt(m1.ID, 10) + "/telegram/prefs"
+
+	// 1. 未认证 -> 401
+	if r := doJSONReq(srv, http.MethodPut, pathM1, map[string]any{"notify_alerts": false}, nil, ""); r.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 unauthenticated, got %d", r.Code)
+	}
+
+	// 2. 普通成员 Bearer -> 403
+	if r := doJSONReq(srv, http.MethodPut, pathM1, map[string]any{"notify_alerts": false}, nil, tok1); r.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for member bearer, got %d", r.Code)
+	}
+
+	// 3. 站长登录
+	rLogin := doJSONReq(srv, http.MethodPost, "/api/owner/login", map[string]any{"owner_key": "owner-member-tg-prefs"}, nil, "")
+	if rLogin.Code != http.StatusOK {
+		t.Fatalf("owner login failed: %d", rLogin.Code)
+	}
+	var ownerCookie *http.Cookie
+	for _, c := range rLogin.Result().Cookies() {
+		if c.Name == sessionCookieName {
+			ownerCookie = c
+		}
+	}
+	if ownerCookie == nil {
+		t.Fatalf("expected owner session cookie")
+	}
+
+	// 4. 跨站 Origin -> 403
+	crossReq := httptest.NewRequest(http.MethodPut, "http://quota.local"+pathM1, strings.NewReader(`{"notify_alerts":false}`))
+	crossReq.Header.Set("Content-Type", "application/json")
+	crossReq.Header.Set("Origin", "https://evil.example")
+	crossReq.Header.Set("X-Requested-With", "agy-quota")
+	crossReq.AddCookie(ownerCookie)
+	crossRec := httptest.NewRecorder()
+	srv.ServeHTTP(crossRec, crossReq)
+	if crossRec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 cross-origin, got %d", crossRec.Code)
+	}
+
+	// 5. 跨车队隔离：active=cp1 时修改 cp2 路径 -> 409；使用 cp1 路径修改 m2 -> 404
+	pathCp2M2 := "/api/admin/carpools/" + strconv.FormatInt(cp2.ID, 10) + "/members/" + strconv.FormatInt(m2.ID, 10) + "/telegram/prefs"
+	if r := doJSONReq(srv, http.MethodPut, pathCp2M2, map[string]any{"notify_alerts": false}, ownerCookie, ""); r.Code != http.StatusConflict {
+		t.Fatalf("expected 409 mismatched active carpool, got %d body=%s", r.Code, r.Body.String())
+	}
+	pathCp1M2 := "/api/admin/carpools/" + strconv.FormatInt(cp1.ID, 10) + "/members/" + strconv.FormatInt(m2.ID, 10) + "/telegram/prefs"
+	if r := doJSONReq(srv, http.MethodPut, pathCp1M2, map[string]any{"notify_alerts": false}, ownerCookie, ""); r.Code != http.StatusNotFound {
+		t.Fatalf("expected 404 cross-carpool member, got %d body=%s", r.Code, r.Body.String())
+	}
+
+	// 6. 非法静音时长 -> 400
+	if r := doJSONReq(srv, http.MethodPut, pathM1, map[string]any{"mute_duration": "99h"}, ownerCookie, ""); r.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 invalid mute_duration, got %d", r.Code)
+	}
+
+	// 7. 站长更新成员个人推送偏好与静音 -> 200 并持久化
+	rUpdate := doJSONReq(srv, http.MethodPut, pathM1, map[string]any{
+		"notify_alerts":   false,
+		"notify_digest":   false,
+		"notify_pool_low": false,
+		"mute_duration":   "2h",
+	}, ownerCookie, "")
+	if rUpdate.Code != http.StatusOK {
+		t.Fatalf("expected 200 update member tg prefs, got %d body=%s", rUpdate.Code, rUpdate.Body.String())
+	}
+	var updResp struct {
+		OK           bool           `json:"ok"`
+		Bound        bool           `json:"bound"`
+		TGUserIDMask string         `json:"tg_user_id_mask"`
+		Member       storage.Member `json:"member"`
+	}
+	if err := json.Unmarshal(rUpdate.Body.Bytes(), &updResp); err != nil {
+		t.Fatalf("decode update resp: %v", err)
+	}
+	if !updResp.OK || !updResp.Bound || updResp.TGUserIDMask != "16***24" {
+		t.Fatalf("unexpected update resp meta: %+v", updResp)
+	}
+	if updResp.Member.TGNotifyAlerts || updResp.Member.TGNotifyDigest || updResp.Member.TGNotifyPoolLow || updResp.Member.TGMutedUntil == "" {
+		t.Fatalf("expected all 3 notify flags false and muted_until set, got %+v", updResp.Member)
+	}
+
+	// 8. 局部更新（仅打开 notify_digest）保留其他字段与静音状态
+	rPartial := doJSONReq(srv, http.MethodPut, pathM1, map[string]any{
+		"notify_digest": true,
+	}, ownerCookie, "")
+	if rPartial.Code != http.StatusOK {
+		t.Fatalf("expected 200 partial update, got %d body=%s", rPartial.Code, rPartial.Body.String())
+	}
+
+	// 9. 验证 GET /api/admin/members 返回全部 5 个 tg_* 字段且值与持久化一致
+	rList := doJSONReq(srv, http.MethodGet, "/api/admin/members", nil, ownerCookie, "")
+	if rList.Code != http.StatusOK {
+		t.Fatalf("GET /api/admin/members expected 200, got %d", rList.Code)
+	}
+	var listResp struct {
+		Members []storage.Member `json:"members"`
+	}
+	if err := json.Unmarshal(rList.Body.Bytes(), &listResp); err != nil {
+		t.Fatalf("decode admin members: %v", err)
+	}
+	if len(listResp.Members) != 1 {
+		t.Fatalf("expected 1 member in cp1, got %d", len(listResp.Members))
+	}
+	got := listResp.Members[0]
+	if got.TGUserID != "1630085924" || got.TGNotifyAlerts || !got.TGNotifyDigest || got.TGNotifyPoolLow || got.TGMutedUntil == "" {
+		t.Fatalf("GET /api/admin/members tg_* mismatch: %+v", got)
+	}
+
+	// 10. 解除成员个人静音
+	rUnmute := doJSONReq(srv, http.MethodPut, pathM1, map[string]any{"mute_duration": "off"}, ownerCookie, "")
+	if rUnmute.Code != http.StatusOK {
+		t.Fatalf("expected 200 unmute, got %d body=%s", rUnmute.Code, rUnmute.Body.String())
+	}
+	mFinal, _ := store.GetMemberByIDInCarpool(cp1.ID, m1.ID)
+	if mFinal.TGMutedUntil != "" || mFinal.TGNotifyAlerts || !mFinal.TGNotifyDigest || mFinal.TGNotifyPoolLow {
+		t.Fatalf("unexpected final member state after unmute: %+v", mFinal)
+	}
+}
+
 func TestAdminUsageAdjustmentEndpointsAndDashboard(t *testing.T) {
 	store, err := storage.OpenServerStore(":memory:")
 	if err != nil {

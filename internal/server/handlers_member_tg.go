@@ -109,17 +109,18 @@ func (s *Server) handleMemberCreateTGBindToken(w http.ResponseWriter, r *http.Re
 	writeJSON(w, http.StatusCreated, payload)
 }
 
-// PUT /api/member/telegram/prefs
-func (s *Server) handleMemberUpdateTGPrefs(w http.ResponseWriter, r *http.Request, member *storage.Member, cp *storage.Carpool, _ int64) {
-	var req struct {
-		NotifyAlerts  *bool  `json:"notify_alerts"`
-		NotifyDigest  *bool  `json:"notify_digest"`
-		NotifyPoolLow *bool  `json:"notify_pool_low"`
-		MuteDuration  string `json:"mute_duration"`
-	}
+type memberTGPrefsRequest struct {
+	NotifyAlerts  *bool  `json:"notify_alerts"`
+	NotifyDigest  *bool  `json:"notify_digest"`
+	NotifyPoolLow *bool  `json:"notify_pool_low"`
+	MuteDuration  string `json:"mute_duration"`
+}
+
+func (s *Server) applyMemberTGPrefsUpdate(w http.ResponseWriter, r *http.Request, cpID int64, member *storage.Member) (*storage.Member, bool) {
+	var req memberTGPrefsRequest
 	if status, msg := decodeJSONWithLimit(w, r, maxJSONBodyBytes, &req); status != 0 {
 		writeError(w, status, msg)
-		return
+		return nil, false
 	}
 	alerts := member.TGNotifyAlerts
 	if req.NotifyAlerts != nil {
@@ -147,21 +148,33 @@ func (s *Server) handleMemberUpdateTGPrefs(w http.ResponseWriter, r *http.Reques
 		case "2h":
 			v := nowUTC.Add(2 * time.Hour).Format(time.RFC3339)
 			mutePtr = &v
+		case "12h":
+			v := nowUTC.Add(12 * time.Hour).Format(time.RFC3339)
+			mutePtr = &v
 		case "24h":
 			v := nowUTC.Add(24 * time.Hour).Format(time.RFC3339)
 			mutePtr = &v
 		default:
-			writeError(w, http.StatusBadRequest, "无效静音时长，仅支持：30m / 2h / 24h / off")
-			return
+			writeError(w, http.StatusBadRequest, "无效静音时长，仅支持：30m / 2h / 12h / 24h / off")
+			return nil, false
 		}
 	}
-	updated, err := s.store.UpdateMemberTGPrefsContext(r.Context(), cp.ID, member.ID, alerts, digest, poolLow, mutePtr)
+	updated, err := s.store.UpdateMemberTGPrefsContext(r.Context(), cpID, member.ID, alerts, digest, poolLow, mutePtr)
 	if err != nil {
 		status := http.StatusInternalServerError
 		if errors.Is(err, storage.ErrMemberNotFound) {
 			status = http.StatusNotFound
 		}
 		writeError(w, status, err.Error())
+		return nil, false
+	}
+	return updated, true
+}
+
+// PUT /api/member/telegram/prefs
+func (s *Server) handleMemberUpdateTGPrefs(w http.ResponseWriter, r *http.Request, member *storage.Member, cp *storage.Carpool, _ int64) {
+	updated, ok := s.applyMemberTGPrefsUpdate(w, r, cp.ID, member)
+	if !ok {
 		return
 	}
 	resp := s.buildMemberTGStatusPayload(r.Context(), cp.ID, updated)
@@ -199,4 +212,43 @@ func (s *Server) handleAdminCreateMemberTGBindToken(w http.ResponseWriter, r *ht
 		return
 	}
 	writeJSON(w, http.StatusCreated, payload)
+}
+
+// PUT /api/admin/carpools/{id}/members/{memberId}/telegram/prefs
+func (s *Server) handleAdminUpdateMemberTGPrefs(w http.ResponseWriter, r *http.Request, auth *AuthContext) {
+	cpID, ok1 := parsePathInt64(r, "id")
+	memberID, ok2 := parsePathInt64(r, "memberId")
+	if !ok1 || !ok2 {
+		writeError(w, http.StatusBadRequest, "无效的车队或成员 ID")
+		return
+	}
+	if cpID != auth.CarpoolID {
+		writeError(w, http.StatusConflict, "当前车队已切换，请刷新页面后重试")
+		return
+	}
+	member, err := s.store.GetMemberByIDInCarpoolContext(r.Context(), cpID, memberID)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "读取成员信息失败")
+		return
+	}
+	if member == nil {
+		writeError(w, http.StatusNotFound, "成员不存在或不属于当前车队")
+		return
+	}
+	updated, ok := s.applyMemberTGPrefsUpdate(w, r, cpID, member)
+	if !ok {
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":              true,
+		"member":          updated,
+		"bound":           strings.TrimSpace(updated.TGUserID) != "",
+		"tg_user_id_mask": maskTGUserID(updated.TGUserID),
+		"prefs": map[string]any{
+			"notify_alerts":   updated.TGNotifyAlerts,
+			"notify_digest":   updated.TGNotifyDigest,
+			"notify_pool_low": updated.TGNotifyPoolLow,
+			"muted_until":     updated.TGMutedUntil,
+		},
+	})
 }

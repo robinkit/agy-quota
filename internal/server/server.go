@@ -156,6 +156,7 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("GET /api/admin/members/{id}/devices", s.requireOwner(s.handleAdminListMemberDevices))
 	s.mux.HandleFunc("DELETE /api/admin/members/{id}/devices/{tokenId}", s.requireOwner(s.handleAdminDeleteMemberDevice))
 	s.mux.HandleFunc("POST /api/admin/members/{id}/tg-bind-token", s.requireOwner(s.handleAdminCreateMemberTGBindToken))
+	s.mux.HandleFunc("PUT /api/admin/carpools/{id}/members/{memberId}/telegram/prefs", s.requireOwner(s.handleAdminUpdateMemberTGPrefs))
 	s.mux.HandleFunc("GET /api/admin/members/{id}/quotas", s.requireOwner(s.handleAdminGetMemberQuotas))
 	s.mux.HandleFunc("PUT /api/admin/members/{id}/quotas", s.requireOwner(s.handleAdminUpdateMemberQuotas))
 	s.mux.HandleFunc("GET /api/admin/usage-adjustments", s.requireOwner(s.handleAdminListUsageAdjustments))

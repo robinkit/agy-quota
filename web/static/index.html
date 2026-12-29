@@ -596,109 +596,196 @@
         <div class="page-head">
           <div>
             <h2 class="page-title">通知与告警</h2>
-            <p class="page-desc">配置当前车队的 Telegram Bot 实时风控告警、每日简报、成员个人 DM 推送与静音时段（支持热重载，无需重启服务端）。</p>
+            <p class="page-desc">清晰区分「车队管理员/群组通道」与「成员个人私信通道」，配置 Bot 连接、告警路由、每日简报、静音时段与成员私信推送（保存后即时热重载）。</p>
           </div>
           <div class="page-head-meta">
-            <button id="btn-tg-test" class="btn btn-sm" type="button">测试发送</button>
-            <button id="btn-tg-digest" class="btn btn-sm btn-primary" type="button">立即发日报</button>
+            <span id="tg-head-enabled-badge" class="badge badge-neutral">Bot 未启用</span>
+            <span id="tg-head-bound-badge" class="badge badge-neutral num">个人绑定 0/0</span>
           </div>
         </div>
 
-        <section class="card section-card">
-          <div class="card-header">
-            <div>
-              <h3 class="card-title">Telegram Bot 配置</h3>
-              <div class="card-subtitle">支持多车队共享同一 Bot Token 自动去重轮询；即使未填群聊 Chat ID，成员也可通过私聊 Bot 接收个人告警与个人日报</div>
-            </div>
-            <span id="tg-enabled-badge" class="badge badge-neutral">未启用</span>
-          </div>
-
-          <form id="tg-config-form">
-            <div class="setting-toggle-box" style="margin-bottom:14px">
-              <label class="checkbox-row">
-                <input id="tg-enabled" type="checkbox" />
-                <span><strong>启用 Telegram 通知与 Bot 指令轮询</strong>（支持 <code>/status</code>、<code>/me</code>、<code>/members</code>、<code>/official</code>、<code>/digest</code>、<code>/bind</code>、<code>/notify</code>、<code>/mute</code>）</span>
-              </label>
-              <label class="checkbox-row" style="margin-top:8px">
-                <input id="tg-allow-code-bind" type="checkbox" checked />
-                <span>允许成员私聊使用「拼车码 + 邮箱」首次自助绑定个人推送</span>
-              </label>
-            </div>
-
-            <div class="form-grid-3">
-              <div class="field">
-                <label for="tg-bot-token">Bot Token（留空或保留 *** 则不修改）</label>
-                <input id="tg-bot-token" class="input" type="password" placeholder="123456:ABC...（也可用 AGY_QUOTA_TG_BOT_TOKEN）" autocomplete="off" />
-              </div>
-              <div class="field">
-                <label for="tg-group-chat-id">群组 Chat ID（选填）</label>
-                <input id="tg-group-chat-id" class="input num" type="text" placeholder="例如：-1001234567890" />
-              </div>
-              <div class="field">
-                <label for="tg-admin-chat-id">管理员 Chat ID（选填）</label>
-                <input id="tg-admin-chat-id" class="input num" type="text" placeholder="个人 Telegram 数字 ID" />
-              </div>
-            </div>
-
-            <div class="form-grid-3">
-              <div class="field">
-                <label for="tg-warn-target">预警通知目标</label>
-                <select id="tg-warn-target" class="select">
-                  <option value="none">不发</option>
-                  <option value="admin">仅管理员</option>
-                  <option value="group">仅群组</option>
-                  <option value="both">管理员 + 群组</option>
-                </select>
-              </div>
-              <div class="field">
-                <label for="tg-critical-target">触限/紧急通知目标</label>
-                <select id="tg-critical-target" class="select">
-                  <option value="none">不发</option>
-                  <option value="admin">仅管理员</option>
-                  <option value="group">仅群组</option>
-                  <option value="both">管理员 + 群组</option>
-                </select>
-              </div>
-              <div class="field">
-                <label for="tg-digest-target">每日汇总日报目标</label>
-                <select id="tg-digest-target" class="select">
-                  <option value="none">不发</option>
-                  <option value="admin">仅管理员</option>
-                  <option value="group">仅群组</option>
-                  <option value="both">管理员 + 群组</option>
-                </select>
-              </div>
-            </div>
-
-            <div class="form-grid-3">
-              <div class="field">
-                <label for="tg-digest-hour">每日简报小时（0–23，东八区）</label>
-                <div class="input-row">
-                  <input id="tg-digest-hour" class="input num" type="number" min="0" max="23" value="22" />
-                  <label class="checkbox-row" style="margin:0;white-space:nowrap">
-                    <input id="tg-digest-enabled" type="checkbox" />
-                    <span>开启日报</span>
-                  </label>
+        <form id="tg-config-form" class="tg-config-stack">
+          <!-- 分区 1：Bot 连接与总开关 -->
+          <section class="card tg-section-card" aria-labelledby="tg-sec-1-title">
+            <div class="card-header tg-section-header">
+              <div class="tg-section-title-group">
+                <span class="tg-step-pill num">01</span>
+                <div>
+                  <h3 id="tg-sec-1-title" class="card-title">Bot 连接与总开关</h3>
+                  <div class="card-subtitle">支持多车队共享同一 Bot Token 自动去重轮询；即使未填群聊 Chat ID，成员也可通过私聊 Bot 接收个人推送</div>
                 </div>
               </div>
+              <span id="tg-enabled-badge" class="badge badge-neutral">未启用</span>
+            </div>
+
+            <div class="tg-master-toggle-box">
+              <label class="tg-switch-row" for="tg-enabled">
+                <span class="tg-switch">
+                  <input id="tg-enabled" type="checkbox" role="switch" />
+                  <span class="tg-switch-track" aria-hidden="true"></span>
+                </span>
+                <span class="tg-switch-copy">
+                  <strong class="tg-switch-title">启用 Telegram 通知与 Bot 指令轮询</strong>
+                  <span class="tg-switch-desc tg-cmd-desc">
+                    <span>开启后支持私聊及群内指令：</span>
+                    <span class="tg-cmd-list"><code>/status</code> <code>/me</code> <code>/members</code> <code>/official</code> <code>/digest</code> <code>/bind</code> <code>/notify</code> <code>/mute</code></span>
+                  </span>
+                </span>
+              </label>
+            </div>
+
+            <div class="form-grid-3 tg-connect-grid">
               <div class="field">
-                <label for="tg-gap-pct">未上报差额告警阈值 (%)</label>
-                <input id="tg-gap-pct" class="input num" type="number" step="0.5" min="1" max="100" value="15" />
+                <div class="tg-field-label-row">
+                  <label for="tg-bot-token">Bot Token</label>
+                  <span id="tg-env-fallback-badge" class="badge badge-ok hidden">已继承全局环境变量</span>
+                </div>
+                <input id="tg-bot-token" class="input" type="password" placeholder="123456:ABC...（留空或保留 *** 不修改）" autocomplete="off" />
+                <div id="tg-bot-token-hint" class="hint">留空或保留 *** 不修改；也可通过服务端环境变量 AGY_QUOTA_TG_BOT_TOKEN 全局兜底。</div>
               </div>
               <div class="field">
-                <label for="tg-pool-thresholds">池低水位告警阈值（逗号分隔 %）</label>
-                <input id="tg-pool-thresholds" class="input num" type="text" placeholder="50,20,10" value="50,20,10" />
+                <div class="tg-field-label-row">
+                  <label for="tg-admin-chat-id">管理员 Chat ID</label>
+                </div>
+                <input id="tg-admin-chat-id" class="input num" type="text" placeholder="例如：1630085924（选填）" />
+                <div class="hint">接收管理员私信告警、每日汇总与测试消息。</div>
+              </div>
+              <div class="field">
+                <div class="tg-field-label-row">
+                  <label for="tg-group-chat-id">团队群组 Chat ID</label>
+                </div>
+                <input id="tg-group-chat-id" class="input num" type="text" placeholder="例如：-1001234567890（选填）" />
+                <div class="hint">将 Bot 拉入群组后填写，用于群内广播车队通知。</div>
+              </div>
+            </div>
+          </section>
+
+          <!-- 分区 2：车队通道通知（发给管理员 / 群组） -->
+          <section class="card tg-section-card" aria-labelledby="tg-sec-2-title">
+            <div class="card-header tg-section-header">
+              <div class="tg-section-title-group">
+                <span class="tg-step-pill num">02</span>
+                <div>
+                  <div class="tg-title-with-tag">
+                    <h3 id="tg-sec-2-title" class="card-title">车队通道通知</h3>
+                    <span class="badge badge-neutral">发给管理员 / 群组</span>
+                  </div>
+                  <div class="card-subtitle">控制全车队事件抄送给管理员或群组；与下方「成员个人私信推送」相互独立，互不影响</div>
+                </div>
+              </div>
+            </div>
+
+            <!-- 子块 2.1：推送目标路由 -->
+            <div class="tg-subblock">
+              <div class="tg-subblock-head">
+                <span class="tg-subblock-title">推送目标路由</span>
+                <span class="tg-subblock-desc">按事件级别分别指定发往管理员、团队群组或双端同步</span>
+              </div>
+              <div class="form-grid-3">
+                <div class="field">
+                  <label for="tg-warn-target">成员预警通知目标</label>
+                  <select id="tg-warn-target" class="select">
+                    <option value="none">不发</option>
+                    <option value="admin">仅管理员</option>
+                    <option value="group">仅群组</option>
+                    <option value="both">管理员 + 群组</option>
+                  </select>
+                </div>
+                <div class="field">
+                  <label for="tg-critical-target">紧急触限通知目标</label>
+                  <select id="tg-critical-target" class="select">
+                    <option value="none">不发</option>
+                    <option value="admin">仅管理员</option>
+                    <option value="group">仅群组</option>
+                    <option value="both">管理员 + 群组</option>
+                  </select>
+                </div>
+                <div class="field">
+                  <label for="tg-digest-target">车队每日汇总目标</label>
+                  <select id="tg-digest-target" class="select">
+                    <option value="none">不发</option>
+                    <option value="admin">仅管理员</option>
+                    <option value="group">仅群组</option>
+                    <option value="both">管理员 + 群组</option>
+                  </select>
+                </div>
+              </div>
+            </div>
+
+            <!-- 子块 2.2：定时每日简报 -->
+            <div class="tg-subblock">
+              <div class="tg-subblock-head">
+                <span class="tg-subblock-title">定时每日简报</span>
+                <span class="tg-subblock-desc">到点后同步触发车队汇总与已开启个人日报的成员私信简报</span>
+              </div>
+              <div class="tg-digest-row">
+                <label class="tg-switch-row tg-digest-toggle" for="tg-digest-enabled">
+                  <span class="tg-switch">
+                    <input id="tg-digest-enabled" type="checkbox" role="switch" />
+                    <span class="tg-switch-track" aria-hidden="true"></span>
+                  </span>
+                  <span class="tg-switch-copy">
+                    <strong class="tg-switch-title">开启定时每日简报</strong>
+                    <span class="tg-switch-desc">同步触发车队汇总与成员个人日报</span>
+                  </span>
+                </label>
+                <div class="field tg-digest-hour-field">
+                  <label for="tg-digest-hour">每日简报小时 (0–23，东八区)</label>
+                  <div class="tg-hour-input-wrap">
+                    <input id="tg-digest-hour" class="input num" type="number" min="0" max="23" value="22" />
+                    <span class="tg-hour-suffix">点整 (UTC+8)</span>
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <!-- 子块 2.3：告警触发阈值 -->
+            <div class="tg-subblock tg-subblock-last">
+              <div class="tg-subblock-head">
+                <span class="tg-subblock-title">告警触发阈值</span>
+                <span class="tg-subblock-desc">监测采集漏报差额与共享池剩余水位</span>
+              </div>
+              <div class="form-grid-2">
+                <div class="field">
+                  <label for="tg-gap-pct">未上报差额告警阈值 (%)</label>
+                  <input id="tg-gap-pct" class="input num" type="number" step="0.5" min="1" max="100" value="15" />
+                  <div class="hint">官方已用占比高于全车上报占比超过此百分比时触发提醒，用于排查离线或未接入设备。</div>
+                </div>
+                <div class="field">
+                  <label for="tg-pool-thresholds">共享池低水位阈值 (逗号分隔 %)</label>
+                  <input id="tg-pool-thresholds" class="input num" type="text" placeholder="50,20,10" value="50,20,10" />
+                  <div class="hint">按剩余水位从高到低填写（如 50,20,10），共享池依次跌破各档时发送预警。</div>
+                </div>
+              </div>
+            </div>
+          </section>
+
+          <!-- 分区 3：夜间静音与临时免打扰 -->
+          <section class="card tg-section-card" aria-labelledby="tg-sec-3-title">
+            <div class="card-header tg-section-header">
+              <div class="tg-section-title-group">
+                <span class="tg-step-pill num">03</span>
+                <div>
+                  <h3 id="tg-sec-3-title" class="card-title">夜间静音与临时免打扰</h3>
+                  <div class="card-subtitle">控制车队通道的固定夜间静默窗口与临时静音状态，避免非工作时间打扰</div>
+                </div>
+              </div>
+              <div class="tg-mute-status-group">
+                <span id="tg-muted-status" class="badge badge-neutral">当前未手动静音</span>
+                <button id="btn-clear-tg-mute" class="btn btn-sm hidden" type="button">解除静音</button>
               </div>
             </div>
 
             <div class="form-grid-3">
               <div class="field">
-                <label for="tg-silent-start">夜间静音开始小时（0–23）</label>
+                <label for="tg-silent-start">夜间静音开始小时 (0–23)</label>
                 <input id="tg-silent-start" class="input num" type="number" min="0" max="23" value="23" />
+                <div class="hint">东八区整点，支持跨夜时段（例如 23 至次日 8）。</div>
               </div>
               <div class="field">
-                <label for="tg-silent-end">夜间静音结束小时（0–23）</label>
+                <label for="tg-silent-end">夜间静音结束小时 (0–23)</label>
                 <input id="tg-silent-end" class="input num" type="number" min="0" max="23" value="8" />
+                <div class="hint">与开始小时相同时表示关闭夜间静音时段。</div>
               </div>
               <div class="field">
                 <label for="tg-mute-preset">临时静音快捷操作</label>
@@ -713,14 +800,77 @@
                   </select>
                   <button id="btn-apply-tg-mute" class="btn btn-sm" type="button">应用</button>
                 </div>
+                <div class="hint">点击「应用」立即生效，不依赖下方表单保存。</div>
               </div>
             </div>
 
-            <div class="carpool-actions-bar">
-              <button class="btn btn-primary" type="submit">保存 Telegram 配置</button>
-              <span id="tg-muted-status" class="card-subtitle">当前未手动静音</span>
+            <!-- 分区 1–3 共享保存与测试操作区 -->
+            <div class="tg-save-bar">
+              <div class="tg-save-bar-primary">
+                <button id="btn-save-tg-config" class="btn btn-primary" type="submit">保存 Telegram 配置</button>
+                <span class="card-subtitle">统一保存分区 01–03 配置并即时热重载</span>
+              </div>
+              <div class="tg-save-bar-tools">
+                <button id="btn-tg-test" class="btn btn-sm" type="button">发送测试消息</button>
+                <button id="btn-tg-digest" class="btn btn-sm" type="button">立即发送日报</button>
+              </div>
             </div>
-          </form>
+          </section>
+        </form>
+
+        <!-- 分区 4：成员个人私信推送（独立通道，成员可自助管理） -->
+        <section class="card section-card tg-section-card tg-personal-card" aria-labelledby="tg-sec-4-title">
+          <div class="card-header tg-section-header">
+            <div class="tg-section-title-group">
+              <span class="tg-step-pill tg-step-pill-personal num">04</span>
+              <div>
+                <div class="tg-title-with-tag">
+                  <h3 id="tg-sec-4-title" class="card-title">成员个人私信推送</h3>
+                  <span class="badge badge-gemini">独立通道 · 隐私隔离</span>
+                </div>
+                <div class="card-subtitle">成员绑定 Telegram 后仅接收本人数据（隐私隔离），可私聊 Bot 发送 <code>/notify</code> 或在 Orca / Magpie 插件里自助开关；站长可在此查看各成员状态并代为调整</div>
+              </div>
+            </div>
+            <span id="tg-members-bind-summary" class="badge badge-neutral num">已绑定 0 / 0 人</span>
+          </div>
+
+          <div class="tg-self-bind-strip">
+            <label class="tg-switch-row" for="tg-allow-code-bind">
+              <span class="tg-switch">
+                <input id="tg-allow-code-bind" type="checkbox" role="switch" checked />
+                <span class="tg-switch-track" aria-hidden="true"></span>
+              </span>
+              <span class="tg-switch-copy">
+                <strong class="tg-switch-title">允许成员私聊使用「拼车码 + 邮箱」首次自助绑定个人推送</strong>
+                <span class="tg-switch-desc">关闭后成员仍可通过站长或客户端生成的一次性 <code>/bind</code> 绑定码完成绑定</span>
+              </span>
+            </label>
+            <span id="tg-allow-code-bind-status" class="badge badge-neutral">切换即自动保存</span>
+          </div>
+
+          <div class="tg-member-table-head">
+            <span class="tg-subblock-title">车队成员个人推送一览表</span>
+            <span class="card-subtitle">已绑定成员的 3 项开关切换后即时持久化生效；未绑定成员可一键生成一次性绑定码</span>
+          </div>
+
+          <div class="table-wrap tg-member-table-wrap">
+            <table class="tg-member-table">
+              <thead>
+                <tr>
+                  <th>成员</th>
+                  <th>TG 绑定状态</th>
+                  <th class="text-center">个人配额告警</th>
+                  <th class="text-center">个人每日简报</th>
+                  <th class="text-center">共享池低水位提醒</th>
+                  <th>个人静音状态</th>
+                  <th class="text-right">快捷操作</th>
+                </tr>
+              </thead>
+              <tbody id="tg-members-tbody">
+                <tr><td colspan="7" class="empty-state">正在加载成员推送状态...</td></tr>
+              </tbody>
+            </table>
+          </div>
         </section>
 
         <section class="card section-card">

@@ -241,8 +241,8 @@ async function loadActivePage(showFeedback = false) {
     return;
   }
   if (state.activePage === 'telegram') {
-    await Promise.all([loadAdminTelegram(), loadAdminAlerts()]);
-    if (showFeedback) showToast('通知配置与告警流水已刷新');
+    await Promise.all([loadAdminTelegram(), loadAdminMembers(), loadAdminAlerts()]);
+    if (showFeedback) showToast('通知配置、成员推送与告警流水已刷新');
     return;
   }
   if (state.activePage === 'carpool') {
@@ -1242,7 +1242,11 @@ function bindEvents() {
 
   // === 通知与告警 Tab 事件 ===
   on('tg-config-form', 'submit', saveTelegramConfig);
-  on('btn-apply-tg-mute', 'click', applyTelegramMute);
+  on('btn-apply-tg-mute', 'click', () => applyTelegramMute());
+  on('btn-clear-tg-mute', 'click', () => applyTelegramMute('off'));
+  on('tg-allow-code-bind', 'change', saveAllowMemberCodeBindToggle);
+  on('tg-members-tbody', 'change', handleAdminMemberTGPrefToggle);
+  on('tg-members-tbody', 'click', handleAdminMemberTGActionClick);
   on('btn-tg-test', 'click', async () => {
     const btn = byId('btn-tg-test');
     if (btn) btn.disabled = true;
@@ -1989,6 +1993,7 @@ async function loadAdminMembers() {
     const res = await apiFetch('/api/admin/members');
     state.adminMembers = Array.isArray(res.members) ? res.members : [];
     renderAdminMembersList();
+    renderTelegramMembersTable();
   } catch (err) {
     showToast(err.message, true);
   }
@@ -2468,6 +2473,33 @@ function loadAdminPools() {
 }
 
 /* ===== 一级页面 4：通知与告警 ===== */
+function maskTGUserID(uid) {
+  const s = String(uid || '').trim();
+  if (!s) return '';
+  if (s.length <= 4) return `${s.slice(0, 1)}***`;
+  return `${s.slice(0, 2)}***${s.slice(-2)}`;
+}
+
+function isFutureISO(iso) {
+  const s = String(iso || '').trim();
+  if (!s) return false;
+  const ts = Date.parse(s);
+  return !Number.isNaN(ts) && ts > Date.now();
+}
+
+function syncTelegramMuteStatusUI(mutedUntil) {
+  const muteStatus = byId('tg-muted-status');
+  const clearBtn = byId('btn-clear-tg-mute');
+  const active = isFutureISO(mutedUntil);
+  if (muteStatus) {
+    muteStatus.className = active ? 'badge badge-warn num' : 'badge badge-neutral';
+    muteStatus.textContent = active ? `静音至 ${fmtTimeShort(mutedUntil)}` : '当前未手动静音';
+  }
+  if (clearBtn) {
+    clearBtn.classList.toggle('hidden', !active);
+  }
+}
+
 async function loadAdminTelegram() {
   try {
     const res = await apiFetch('/api/admin/telegram');
@@ -2487,22 +2519,59 @@ async function loadAdminTelegram() {
     if (byId('tg-pool-thresholds')) byId('tg-pool-thresholds').value = cfg.pool_low_thresholds || '50,20,10';
     if (byId('tg-silent-start')) byId('tg-silent-start').value = String(cfg.silent_start_hour ?? 23);
     if (byId('tg-silent-end')) byId('tg-silent-end').value = String(cfg.silent_end_hour ?? 8);
+
+    const enabled = Boolean(cfg.enabled);
     const badge = byId('tg-enabled-badge');
     if (badge) {
-      badge.className = cfg.enabled ? 'badge badge-ok' : 'badge badge-neutral';
-      badge.textContent = cfg.enabled ? '已启用' : '未启用';
+      badge.className = enabled ? 'badge badge-ok' : 'badge badge-neutral';
+      badge.textContent = enabled ? '已启用' : '未启用';
     }
-    const muteStatus = byId('tg-muted-status');
-    if (muteStatus) {
-      muteStatus.textContent = cfg.muted_until ? `当前静音至：${fmtTimeShort(cfg.muted_until)}` : '当前未手动静音';
+    const headBadge = byId('tg-head-enabled-badge');
+    if (headBadge) {
+      headBadge.className = enabled ? 'badge badge-ok' : 'badge badge-neutral';
+      headBadge.textContent = enabled ? 'Bot 已启用' : 'Bot 未启用';
     }
+
+    const hasEnv = Boolean(cfg.has_env_fallback);
+    const hasCustomTok = Boolean(String(cfg.bot_token || '').trim());
+    const envBadge = byId('tg-env-fallback-badge');
+    if (envBadge) {
+      envBadge.classList.toggle('hidden', !hasEnv);
+      envBadge.textContent = hasCustomTok ? '存在全局环境变量兜底' : '已继承全局环境变量';
+    }
+    const tokHint = byId('tg-bot-token-hint');
+    if (tokHint) {
+      if (hasEnv && !hasCustomTok) {
+        tokHint.textContent = '已自动继承服务端全局 AGY_QUOTA_TG_BOT_TOKEN，留空即继续沿用；如需为本车队配置独立 Bot 可直接填写覆盖。';
+      } else if (hasEnv && hasCustomTok) {
+        tokHint.textContent = '当前已配置车队独立 Token（已脱敏，留空或保留 *** 不修改）；服务端同时存在全局 AGY_QUOTA_TG_BOT_TOKEN 兜底。';
+      } else {
+        tokHint.textContent = '留空或保留 *** 不修改；也可通过服务端环境变量 AGY_QUOTA_TG_BOT_TOKEN 全局兜底。';
+      }
+    }
+
+    const bindStatus = byId('tg-allow-code-bind-status');
+    if (bindStatus) {
+      bindStatus.className = 'badge badge-neutral';
+      bindStatus.textContent = '切换即自动保存';
+    }
+    syncTelegramMuteStatusUI(cfg.muted_until);
   } catch (err) {
     showToast(err.message, true);
   }
 }
 
+function parseNumericInput(id, fallback) {
+  const raw = String(byId(id)?.value ?? '').trim();
+  if (raw === '') return fallback;
+  const n = Number(raw);
+  return Number.isFinite(n) ? n : fallback;
+}
+
 async function saveTelegramConfig(e) {
   e.preventDefault();
+  const submitBtn = byId('btn-save-tg-config');
+  if (submitBtn) submitBtn.disabled = true;
   try {
     const payload = {
       enabled: Boolean(byId('tg-enabled')?.checked),
@@ -2514,26 +2583,82 @@ async function saveTelegramConfig(e) {
       notify_critical_target: byId('tg-critical-target')?.value || 'both',
       notify_digest_target: byId('tg-digest-target')?.value || 'group',
       digest_enabled: Boolean(byId('tg-digest-enabled')?.checked),
-      digest_hour: Number(byId('tg-digest-hour')?.value || 22),
-      gap_alert_pct: Number(byId('tg-gap-pct')?.value || 15),
+      digest_hour: parseNumericInput('tg-digest-hour', 22),
+      gap_alert_pct: parseNumericInput('tg-gap-pct', 15),
       pool_low_thresholds: (byId('tg-pool-thresholds')?.value || '50,20,10').trim(),
-      silent_start_hour: Number(byId('tg-silent-start')?.value || 23),
-      silent_end_hour: Number(byId('tg-silent-end')?.value || 8),
+      silent_start_hour: parseNumericInput('tg-silent-start', 23),
+      silent_end_hour: parseNumericInput('tg-silent-end', 8),
     };
     await apiFetch('/api/admin/telegram', { method: 'PUT', body: JSON.stringify(payload) });
     showToast('Telegram 配置已保存并热重载');
     await loadAdminTelegram();
   } catch (err) {
     showToast(err.message, true);
+  } finally {
+    if (submitBtn) submitBtn.disabled = false;
   }
 }
 
-async function applyTelegramMute() {
-  const dur = byId('tg-mute-preset')?.value || '';
+async function saveAllowMemberCodeBindToggle(e) {
+  const input = e.target;
+  const nextVal = Boolean(input?.checked);
+  const statusEl = byId('tg-allow-code-bind-status');
+  const saved = state.adminTelegram || {};
+  input.disabled = true;
+  if (statusEl) {
+    statusEl.className = 'badge badge-neutral';
+    statusEl.textContent = '保存中...';
+  }
+  try {
+    const payload = {
+      enabled: Boolean(saved.enabled),
+      allow_member_code_bind: nextVal,
+      bot_token: '',
+      group_chat_id: saved.group_chat_id || '',
+      admin_chat_id: saved.admin_chat_id || '',
+      notify_warn_target: saved.notify_warn_target || 'admin',
+      notify_critical_target: saved.notify_critical_target || 'both',
+      notify_digest_target: saved.notify_digest_target || 'group',
+      digest_enabled: Boolean(saved.digest_enabled),
+      digest_hour: Number(saved.digest_hour ?? 22),
+      gap_alert_pct: Number(saved.gap_alert_pct ?? 15),
+      pool_low_thresholds: saved.pool_low_thresholds || '50,20,10',
+      silent_start_hour: Number(saved.silent_start_hour ?? 23),
+      silent_end_hour: Number(saved.silent_end_hour ?? 8),
+    };
+    const res = await apiFetch('/api/admin/telegram', { method: 'PUT', body: JSON.stringify(payload) });
+    if (res.telegram) {
+      state.adminTelegram = res.telegram;
+    } else {
+      state.adminTelegram = { ...saved, allow_member_code_bind: nextVal };
+    }
+    if (statusEl) {
+      statusEl.className = 'badge badge-ok';
+      statusEl.textContent = '已保存';
+    }
+    showToast(nextVal ? '已开启成员「拼车码 + 邮箱」自助绑定' : '已关闭成员「拼车码 + 邮箱」自助绑定');
+  } catch (err) {
+    input.checked = !nextVal;
+    if (statusEl) {
+      statusEl.className = 'badge badge-danger';
+      statusEl.textContent = '保存失败';
+    }
+    showToast(err.message, true);
+  } finally {
+    input.disabled = false;
+  }
+}
+
+async function applyTelegramMute(explicitDuration = '') {
+  const dur = explicitDuration || (byId('tg-mute-preset')?.value || '');
   if (!dur) {
     showToast('请先选择静音时长或解除静音', true);
     return;
   }
+  const applyBtn = byId('btn-apply-tg-mute');
+  const clearBtn = byId('btn-clear-tg-mute');
+  if (applyBtn) applyBtn.disabled = true;
+  if (clearBtn) clearBtn.disabled = true;
   try {
     await apiFetch('/api/admin/telegram/mute', {
       method: 'POST',
@@ -2544,6 +2669,163 @@ async function applyTelegramMute() {
     await loadAdminTelegram();
   } catch (err) {
     showToast(err.message, true);
+  } finally {
+    if (applyBtn) applyBtn.disabled = false;
+    if (clearBtn) clearBtn.disabled = false;
+  }
+}
+
+function renderTelegramMembersTable() {
+  const tbody = byId('tg-members-tbody');
+  if (!tbody) return;
+  const members = state.adminMembers || [];
+  const boundCount = members.filter((m) => Boolean(String(m.tg_user_id || '').trim())).length;
+
+  const summaryEl = byId('tg-members-bind-summary');
+  if (summaryEl) {
+    summaryEl.className = boundCount > 0 ? 'badge badge-ok num' : 'badge badge-neutral num';
+    summaryEl.textContent = `已绑定 ${boundCount} / ${members.length} 人`;
+  }
+  const headBound = byId('tg-head-bound-badge');
+  if (headBound) {
+    headBound.className = boundCount > 0 ? 'badge badge-gemini num' : 'badge badge-neutral num';
+    headBound.textContent = `个人绑定 ${boundCount}/${members.length}`;
+  }
+
+  if (!members.length) {
+    tbody.innerHTML = '<tr class="tg-empty-row"><td colspan="7" class="empty-state">当前车队暂无成员，可先在「成员管理」添加成员或分享拼车码上车</td></tr>';
+    return;
+  }
+
+  const renderSwitch = (m, prefKey, checked, label, bound) => `
+    <span class="tg-switch-cell-wrap" title="${bound ? escapeHTML(`切换 ${m.name} 的${label}`) : '成员绑定 Telegram 后可调整'}">
+      <label class="tg-switch tg-switch-sm">
+        <input
+          type="checkbox"
+          role="switch"
+          data-tg-pref="${prefKey}"
+          data-member-id="${m.id}"
+          aria-label="${escapeHTML(`${m.name} ${label}`)}"
+          ${checked ? 'checked' : ''}
+          ${bound ? '' : 'disabled'}
+        />
+        <span class="tg-switch-track" aria-hidden="true"></span>
+      </label>
+    </span>
+  `;
+
+  tbody.innerHTML = members.map((m) => {
+    const rawUID = String(m.tg_user_id || '').trim();
+    const bound = Boolean(rawUID);
+    const maskedUID = maskTGUserID(rawUID);
+    const alertsOn = m.tg_notify_alerts !== false;
+    const digestOn = m.tg_notify_digest !== false;
+    const poolLowOn = m.tg_notify_pool_low !== false;
+    const isMuted = bound && isFutureISO(m.tg_muted_until);
+
+    const bindCell = bound
+      ? `<span class="tg-bind-state-cell"><span class="badge badge-ok">已绑定</span><code class="account-email-code num">${escapeHTML(maskedUID)}</code></span>`
+      : '<span class="badge badge-neutral">未绑定</span>';
+
+    const muteCell = !bound
+      ? '<span class="card-subtitle">—</span>'
+      : isMuted
+        ? `<span class="tg-mute-cell"><span class="badge badge-warn num">静音至 ${escapeHTML(fmtTimeShort(m.tg_muted_until))}</span><button class="btn btn-sm" type="button" data-tg-unmute-member="${m.id}">解除</button></span>`
+        : '<span class="card-subtitle">正常接收</span>';
+
+    const actionCell = bound
+      ? `<button class="btn btn-sm" type="button" data-tg-gen-bind="${m.id}">重发绑定码</button>`
+      : `<button class="btn btn-sm btn-primary" type="button" data-tg-gen-bind="${m.id}">生成绑定码</button>`;
+
+    return `
+      <tr class="${bound ? '' : 'tg-member-row-unbound'}">
+        <td class="tg-member-col-ident">
+          <div class="tg-member-cell-name">
+            <span>${escapeHTML(m.name)}</span>
+            ${m.role === 'captain' ? '<span class="badge badge-gemini">车主</span>' : ''}
+            ${m.enabled === false ? '<span class="badge badge-danger">已禁用</span>' : ''}
+          </div>
+          <div class="tg-member-cell-email">${escapeHTML(m.email || '未填邮箱')}</div>
+        </td>
+        <td data-label="TG 绑定状态">${bindCell}</td>
+        <td class="text-center" data-label="个人配额告警">${renderSwitch(m, 'notify_alerts', alertsOn, '个人配额告警', bound)}</td>
+        <td class="text-center" data-label="个人每日简报">${renderSwitch(m, 'notify_digest', digestOn, '个人每日简报', bound)}</td>
+        <td class="text-center" data-label="共享池低水位提醒">${renderSwitch(m, 'notify_pool_low', poolLowOn, '共享池低水位提醒', bound)}</td>
+        <td data-label="个人静音状态">${muteCell}</td>
+        <td class="text-right" data-label="快捷操作">${actionCell}</td>
+      </tr>
+    `;
+  }).join('');
+}
+
+async function handleAdminMemberTGPrefToggle(e) {
+  const input = e.target.closest('input[data-tg-pref][data-member-id]');
+  if (!input) return;
+  const memberId = Number(input.dataset.memberId);
+  const prefKey = input.dataset.tgPref;
+  const nextVal = Boolean(input.checked);
+  const cpId = Number(state.carpool?.id || 0);
+  if (!memberId || !cpId || !prefKey) return;
+
+  const prefLabelMap = {
+    notify_alerts: '个人配额告警',
+    notify_digest: '个人每日简报',
+    notify_pool_low: '共享池低水位提醒',
+  };
+  const m = state.adminMembers.find((x) => Number(x.id) === memberId);
+  input.disabled = true;
+  try {
+    const res = await apiFetch(`/api/admin/carpools/${cpId}/members/${memberId}/telegram/prefs`, {
+      method: 'PUT',
+      body: JSON.stringify({ [prefKey]: nextVal }),
+    });
+    if (res.member) {
+      const idx = state.adminMembers.findIndex((x) => Number(x.id) === memberId);
+      if (idx >= 0) {
+        state.adminMembers[idx] = { ...state.adminMembers[idx], ...res.member };
+      }
+    }
+    renderTelegramMembersTable();
+    showToast(`已${nextVal ? '开启' : '关闭'}「${m?.name || '成员'}」的${prefLabelMap[prefKey] || '推送设置'}`);
+  } catch (err) {
+    input.checked = !nextVal;
+    input.disabled = false;
+    showToast(err.message, true);
+  }
+}
+
+async function handleAdminMemberTGActionClick(e) {
+  const bindBtn = e.target.closest('button[data-tg-gen-bind]');
+  if (bindBtn) {
+    const memberId = Number(bindBtn.dataset.tgGenBind);
+    const m = state.adminMembers.find((x) => Number(x.id) === memberId);
+    if (m) await openMemberTGBindModal(m);
+    return;
+  }
+  const unmuteBtn = e.target.closest('button[data-tg-unmute-member]');
+  if (unmuteBtn) {
+    const memberId = Number(unmuteBtn.dataset.tgUnmuteMember);
+    const cpId = Number(state.carpool?.id || 0);
+    const m = state.adminMembers.find((x) => Number(x.id) === memberId);
+    if (!memberId || !cpId) return;
+    unmuteBtn.disabled = true;
+    try {
+      const res = await apiFetch(`/api/admin/carpools/${cpId}/members/${memberId}/telegram/prefs`, {
+        method: 'PUT',
+        body: JSON.stringify({ mute_duration: 'off' }),
+      });
+      if (res.member) {
+        const idx = state.adminMembers.findIndex((x) => Number(x.id) === memberId);
+        if (idx >= 0) {
+          state.adminMembers[idx] = { ...state.adminMembers[idx], ...res.member };
+        }
+      }
+      renderTelegramMembersTable();
+      showToast(`已解除「${m?.name || '成员'}」的个人静音`);
+    } catch (err) {
+      unmuteBtn.disabled = false;
+      showToast(err.message, true);
+    }
   }
 }
 
