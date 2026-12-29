@@ -1,6 +1,7 @@
 package pricing
 
 import (
+	"encoding/json"
 	"math"
 	"sort"
 	"strings"
@@ -14,21 +15,31 @@ const (
 	PoolUnknown   = "unknown"
 )
 
+// 匹配类型常量。
+const (
+	MatchTypePrefix = "prefix"
+	MatchTypeExact  = "exact"
+)
+
 // ModelPrice 描述模型单价配置（单位：USD / 1M tokens）。
 type ModelPrice struct {
 	ID             int64   `json:"id"`
+	CarpoolID      int64   `json:"carpool_id,omitempty"`
 	ModelPattern   string  `json:"model_pattern"`
+	MatchType      string  `json:"match_type"`
 	Pool           string  `json:"pool"`
 	InputPrice     float64 `json:"input_price"`
 	CacheReadPrice float64 `json:"cache_read_price"`
 	OutputPrice    float64 `json:"output_price"`
 	Note           string  `json:"note"`
+	Enabled        *bool   `json:"enabled"`
 	UpdatedAt      string  `json:"updated_at"`
 }
 
 // ResolvedPrice 表示匹配某一模型后的最终计费参数。
 type ResolvedPrice struct {
 	ModelPattern   string  `json:"model_pattern"`
+	MatchType      string  `json:"match_type"`
 	Pool           string  `json:"pool"`
 	InputPrice     float64 `json:"input_price"`
 	CacheReadPrice float64 `json:"cache_read_price"`
@@ -154,7 +165,17 @@ func FallbackPrice(model string) ResolvedPrice {
 	}
 }
 
-// Catalog 持有当前生效的单价表，支持精确匹配与最长前缀匹配。
+// NormalizeMatchType 归一化匹配类型（exact 或 prefix，默认 prefix）。
+func NormalizeMatchType(mt string) string {
+	switch strings.ToLower(strings.TrimSpace(mt)) {
+	case MatchTypeExact:
+		return MatchTypeExact
+	default:
+		return MatchTypePrefix
+	}
+}
+
+// Catalog 持有当前生效的单价表，严格遵守：exact 精确匹配优先于最长 prefix 前缀匹配；禁用条目被忽略。
 type Catalog struct {
 	exact    map[string]ModelPrice
 	prefixes []ModelPrice
@@ -167,14 +188,21 @@ func NewCatalog(prices []ModelPrice) *Catalog {
 		prefixes: make([]ModelPrice, 0, len(prices)),
 	}
 	for _, p := range prices {
+		if !p.IsEnabled() {
+			continue
+		}
 		key := strings.ToLower(strings.TrimSpace(p.ModelPattern))
 		if key == "" {
 			continue
 		}
 		p.ModelPattern = key
 		p.Pool = NormalizePool(p.Pool)
-		c.exact[key] = p
-		c.prefixes = append(c.prefixes, p)
+		p.MatchType = NormalizeMatchType(p.MatchType)
+		if p.MatchType == MatchTypeExact {
+			c.exact[key] = p
+		} else {
+			c.prefixes = append(c.prefixes, p)
+		}
 	}
 	// 按模式长度从长到短排序，确保最长前缀优先命中。
 	sort.Slice(c.prefixes, func(i, j int) bool {
@@ -186,7 +214,7 @@ func NewCatalog(prices []ModelPrice) *Catalog {
 	return c
 }
 
-// Resolve 按“精确匹配 -> 最长前缀匹配 -> 兜底单价”顺序解析模型单价。
+// Resolve 按“精确匹配(exact) -> 最长前缀匹配(prefix) -> 兜底单价”顺序解析模型单价。
 func (c *Catalog) Resolve(model string) ResolvedPrice {
 	key := strings.ToLower(strings.TrimSpace(model))
 	if key == "" {
@@ -196,6 +224,7 @@ func (c *Catalog) Resolve(model string) ResolvedPrice {
 		if p, ok := c.exact[key]; ok {
 			return ResolvedPrice{
 				ModelPattern:   p.ModelPattern,
+				MatchType:      MatchTypeExact,
 				Pool:           p.Pool,
 				InputPrice:     p.InputPrice,
 				CacheReadPrice: p.CacheReadPrice,
@@ -207,6 +236,7 @@ func (c *Catalog) Resolve(model string) ResolvedPrice {
 			if strings.HasPrefix(key, p.ModelPattern) {
 				return ResolvedPrice{
 					ModelPattern:   p.ModelPattern,
+					MatchType:      MatchTypePrefix,
 					Pool:           p.Pool,
 					InputPrice:     p.InputPrice,
 					CacheReadPrice: p.CacheReadPrice,
@@ -219,8 +249,8 @@ func (c *Catalog) Resolve(model string) ResolvedPrice {
 	return FallbackPrice(key)
 }
 
-// CalcCostUSD 根据 Token 用量与单价计算等值美元费用。
-func CalcCostUSD(inputTokens, cacheReadTokens, outputTokens int64, p ResolvedPrice) float64 {
+// CalculateCostUSD 根据 Token 用量与单价计算等值美元费用。
+func CalculateCostUSD(inputTokens, cacheReadTokens, outputTokens int64, p ResolvedPrice) float64 {
 	if inputTokens < 0 {
 		inputTokens = 0
 	}
@@ -237,6 +267,11 @@ func CalcCostUSD(inputTokens, cacheReadTokens, outputTokens int64, p ResolvedPri
 		return 0
 	}
 	return cost
+}
+
+// CalcCostUSD 是 CalculateCostUSD 的兼容别名。
+func CalcCostUSD(inputTokens, cacheReadTokens, outputTokens int64, p ResolvedPrice) float64 {
+	return CalculateCostUSD(inputTokens, cacheReadTokens, outputTokens, p)
 }
 
 // InferPool 根据模型名称或错误关键词推断所属配额池。
@@ -265,7 +300,7 @@ func NormalizePool(pool string) string {
 	switch strings.ToLower(strings.TrimSpace(pool)) {
 	case PoolGemini:
 		return PoolGemini
-	case PoolClaudeGPT, "claude", "gpt", "claude-gpt":
+	case PoolClaudeGPT, "3p", "claude", "gpt", "claude-gpt":
 		return PoolClaudeGPT
 	default:
 		return PoolGemini
@@ -284,4 +319,14 @@ func PoolDisplayName(pool string) string {
 	default:
 		return "未识别池子"
 	}
+}
+
+// 未指定开关的旧调用默认启用。
+func (p ModelPrice) IsEnabled() bool { return p.Enabled == nil || *p.Enabled }
+func (p ModelPrice) MarshalJSON() ([]byte, error) {
+	type wire ModelPrice
+	enabled := p.IsEnabled()
+	p.Enabled = &enabled
+	p.MatchType = NormalizeMatchType(p.MatchType)
+	return json.Marshal(wire(p))
 }

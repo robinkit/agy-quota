@@ -14,11 +14,15 @@ type carpoolCodeRequest struct {
 }
 
 type carpoolJoinRequest struct {
-	Code     string `json:"code"`
-	Email    string `json:"email"`
-	Name     string `json:"name"`                // 可选显示昵称备注；兼容旧客户端仅传 name
-	Client   string `json:"client"`              // "web" 或 "agent"
-	DeviceID string `json:"device_id,omitempty"` // 匿名 16 位机器指纹（SHA-256 前 16 位）
+	ClientType   string `json:"client_type"`
+	AgentOS      string `json:"agent_os"`
+	AgentVersion string `json:"agent_version"`
+	Label        string `json:"label"`
+	Code         string `json:"code"`
+	Email        string `json:"email"`
+	Name         string `json:"name"`                // 可选显示昵称备注；兼容旧客户端仅传 name
+	Client       string `json:"client"`              // "web" 或 "agent"
+	DeviceID     string `json:"device_id,omitempty"` // 匿名 16 位机器指纹（SHA-256 前 16 位）
 }
 
 type ownerLoginRequest struct {
@@ -134,7 +138,16 @@ func (s *Server) handleCarpoolJoin(w http.ResponseWriter, r *http.Request) {
 	}
 
 	clientLabel := strings.ToLower(strings.TrimSpace(req.Client))
-	member, deviceToken, created, err := s.store.JoinCarpoolByEmail(cp.ID, email, nickname, clientLabel, req.DeviceID)
+	label := req.Label
+	if label == "" {
+		label = clientLabel
+	}
+	ct := req.ClientType
+	if ct == "" {
+		ct = clientLabel
+	}
+	ct = storage.NormalizeClientType(ct)
+	member, deviceToken, created, err := s.store.JoinWithDevice(cp.ID, email, nickname, label, req.DeviceID, ct, req.AgentOS, req.AgentVersion)
 	if err != nil {
 		switch {
 		case errors.Is(err, storage.ErrEmailTaken), errors.Is(err, storage.ErrNicknameTaken):
@@ -149,6 +162,11 @@ func (s *Server) handleCarpoolJoin(w http.ResponseWriter, r *http.Request) {
 	s.limiter.Clear(ip)
 
 	// 若来自 Web 浏览器端上车/认领座位，同时签发当前成员身份的 HttpOnly Session Cookie（SameSite=Strict）。
+	if created {
+		go s.engine.NotifyMemberJoined(cp.ID, *member, ct)
+	} else {
+		go s.engine.NotifyMemberDeviceBound(cp.ID, *member, ct)
+	}
 	if strings.EqualFold(clientLabel, "web") {
 		sessToken, exp, sessErr := s.store.CreateSession(storage.SessionTypeMember, cp.ID, member.ID, sessionTTL)
 		if sessErr != nil {
@@ -178,7 +196,7 @@ func (s *Server) handleCarpoolJoin(w http.ResponseWriter, r *http.Request) {
 			"remaining_seats":      updatedCP.RemainingSeats,
 			"strict_account_match": updatedCP.StrictAccountMatch,
 		},
-		"member":       member,
+		"member":       publicMember(member),
 		"device_token": deviceToken,
 		"token":        deviceToken,
 		"is_captain":   member.Role == storage.RoleCaptain,
@@ -239,7 +257,7 @@ func (s *Server) handleCarpoolBindSelf(w http.ResponseWriter, r *http.Request, a
 	writeJSON(w, statusCode, map[string]any{
 		"ok":         true,
 		"carpool":    updatedCP,
-		"member":     member,
+		"member":     publicMember(member),
 		"is_captain": member.Role == storage.RoleCaptain,
 		"reclaimed":  !created,
 	})
@@ -314,7 +332,7 @@ func (s *Server) handleSelectIdentity(w http.ResponseWriter, r *http.Request, au
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":     true,
 		"role":   member.Role,
-		"member": member,
+		"member": publicMember(member),
 	})
 }
 
@@ -341,11 +359,15 @@ func (s *Server) handleMemberUpdateProfile(w http.ResponseWriter, r *http.Reques
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":     true,
-		"member": updated,
+		"member": publicMember(updated),
 	})
 }
 
 func (s *Server) handleCarpoolEnter(w http.ResponseWriter, r *http.Request) {
+	if (len(r.Header.Values("Origin"))+len(r.Header.Values("Referer")) > 0) && !s.verifySameOrigin(r) {
+		writeError(w, http.StatusForbidden, "请求来源不匹配")
+		return
+	}
 	ip := s.clientIP(r)
 	now := s.nowFunc()
 	if ok, retry := s.limiter.Check(ip, now); !ok {
@@ -393,6 +415,10 @@ func (s *Server) handleCarpoolEnter(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleOwnerLogin(w http.ResponseWriter, r *http.Request) {
+	if (len(r.Header.Values("Origin"))+len(r.Header.Values("Referer")) > 0) && !s.verifySameOrigin(r) {
+		writeError(w, http.StatusForbidden, "请求来源不匹配")
+		return
+	}
 	ip := s.clientIP(r)
 	now := s.nowFunc()
 	if ok, retry := s.limiter.Check(ip, now); !ok {
@@ -465,7 +491,7 @@ func (s *Server) handleOwnerLogin(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
 	if cookie, err := r.Cookie(sessionCookieName); err == nil && cookie.Value != "" {
-		if !verifyCSRF(r) {
+		if !s.verifyCSRF(r) {
 			writeError(w, http.StatusForbidden, "跨站请求校验失败")
 			return
 		}
@@ -501,7 +527,7 @@ func (s *Server) handleMe(w http.ResponseWriter, r *http.Request) {
 		"is_owner":           auth.IsOwner,
 		"is_captain":         auth.IsCaptain,
 		"can_manage_carpool": auth.CanManageCarpool,
-		"member":             auth.Member,
+		"member":             publicMember(auth.Member),
 		"carpool":            sanitizeCarpoolForRole(auth.Carpool, auth.CanManageCarpool),
 	}
 	if members, listErr := s.store.ListMembersByCarpool(auth.CarpoolID); listErr == nil {
@@ -534,4 +560,13 @@ func sanitizeCarpoolForRole(cp *storage.Carpool, canManage bool) *storage.Carpoo
 	cpCopy := *cp
 	_ = canManage
 	return &cpCopy
+}
+
+func publicMember(m *storage.Member) *storage.Member {
+	if m == nil {
+		return nil
+	}
+	out := *m
+	out.TGUserID = ""
+	return &out
 }

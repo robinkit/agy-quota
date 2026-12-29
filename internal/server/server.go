@@ -2,6 +2,8 @@ package server
 
 import (
 	"encoding/json"
+	"github.com/agy-quota/agy-quota/internal/guard"
+	"github.com/agy-quota/agy-quota/internal/notify"
 	"io/fs"
 	"net/http"
 	"strings"
@@ -20,6 +22,8 @@ const (
 // Options 用于定制服务端安全与运行参数。
 type Options struct {
 	TrustProxy string
+	Engine     *guard.Engine
+	Notifier   *notify.Notifier
 }
 
 // AuthContext 描述单次请求的认证身份与所属车队权限边界。
@@ -37,6 +41,8 @@ type AuthContext struct {
 
 // Server 封装服务端 HTTP 路由、鉴权、防暴破限流、CSRF/安全头与业务逻辑。
 type Server struct {
+	engine         *guard.Engine
+	notifier       *notify.Notifier
 	store          *storage.ServerStore
 	mux            *http.ServeMux
 	handler        http.Handler
@@ -70,6 +76,12 @@ func NewWithOptions(store *storage.ServerStore, opts Options) *Server {
 		loc:            loc,
 		nowFunc:        func() time.Time { return time.Now().UTC() },
 		staticFS:       http.FS(sub),
+	}
+	s.engine = opts.Engine
+	s.notifier = opts.Notifier
+	if s.engine == nil {
+		s.engine = guard.New(store, loc, nil)
+		s.engine.SetNowFunc(func() time.Time { return s.nowFunc() })
 	}
 	s.registerRoutes()
 	s.handler = securityHeadersMiddleware(s.mux)
@@ -136,10 +148,48 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("POST /api/owner/switch-carpool", s.requireOwner(s.handleOwnerSwitchCarpool))
 	s.mux.HandleFunc("DELETE /api/owner/carpools/{id}", s.requireOwner(s.handleOwnerDeleteCarpool))
 
+	s.mux.HandleFunc("GET /api/member/telegram", s.requireBearer(s.handleMemberGetTelegram))
+	s.mux.HandleFunc("POST /api/member/telegram/bind-token", s.requireBearer(s.handleMemberCreateTGBindToken))
+	s.mux.HandleFunc("PUT /api/member/telegram/prefs", s.requireBearer(s.handleMemberUpdateTGPrefs))
+	s.mux.HandleFunc("DELETE /api/member/telegram", s.requireBearer(s.handleMemberUnbindTG))
+	s.mux.HandleFunc("POST /api/carpool/reveal-code", s.requireOwner(s.handleCarpoolRevealCode))
+	s.mux.HandleFunc("GET /api/admin/members/{id}/devices", s.requireOwner(s.handleAdminListMemberDevices))
+	s.mux.HandleFunc("DELETE /api/admin/members/{id}/devices/{tokenId}", s.requireOwner(s.handleAdminDeleteMemberDevice))
+	s.mux.HandleFunc("POST /api/admin/members/{id}/tg-bind-token", s.requireOwner(s.handleAdminCreateMemberTGBindToken))
+	s.mux.HandleFunc("GET /api/admin/members/{id}/quotas", s.requireOwner(s.handleAdminGetMemberQuotas))
+	s.mux.HandleFunc("PUT /api/admin/members/{id}/quotas", s.requireOwner(s.handleAdminUpdateMemberQuotas))
+	s.mux.HandleFunc("GET /api/admin/usage-adjustments", s.requireOwner(s.handleAdminListUsageAdjustments))
+	s.mux.HandleFunc("GET /api/admin/members/{id}/usage-adjustments", s.requireOwner(s.handleAdminGetMemberUsageAdjustments))
+	s.mux.HandleFunc("POST /api/admin/members/{id}/usage-adjustments", s.requireOwner(s.handleAdminCreateMemberUsageAdjustment))
+	s.mux.HandleFunc("DELETE /api/admin/usage-adjustments/{id}", s.requireOwner(s.handleAdminDeleteUsageAdjustment))
+	s.mux.HandleFunc("DELETE /api/admin/pools/{pool}/calibrated-cap", s.requireOwner(s.handleAdminClearPoolCalibratedCap))
+	s.mux.HandleFunc("POST /api/admin/pools/{pool}/reset-cycle", s.requireOwner(s.handleAdminResetPoolCycle))
+	s.mux.HandleFunc("DELETE /api/admin/pools/{pool}/reset-cycle", s.requireOwner(s.handleAdminClearPoolCycleReset))
+	s.mux.HandleFunc("GET /api/admin/rules", s.requireOwner(s.handleAdminListRules))
+	s.mux.HandleFunc("POST /api/admin/rules", s.requireOwner(s.handleAdminCreateRule))
+	s.mux.HandleFunc("PUT /api/admin/rules/{id}", s.requireOwner(s.handleAdminUpdateRule))
+	s.mux.HandleFunc("DELETE /api/admin/rules/{id}", s.requireOwner(s.handleAdminDeleteRule))
+	s.mux.HandleFunc("PUT /api/admin/pricing/{id}", s.requireOwner(s.handleAdminUpdatePricingByID))
+	s.mux.HandleFunc("GET /api/admin/pricing/unconfigured", s.requireOwner(s.handleAdminUnconfiguredModels))
+	s.mux.HandleFunc("GET /api/admin/telegram", s.requireOwner(s.handleAdminGetTelegram))
+	s.mux.HandleFunc("PUT /api/admin/telegram", s.requireOwner(s.handleAdminUpdateTelegram))
+	s.mux.HandleFunc("POST /api/admin/telegram/mute", s.requireOwner(s.handleAdminMuteTelegram))
+	s.mux.HandleFunc("POST /api/admin/telegram/test", s.requireOwner(s.handleAdminTestTelegram))
+	s.mux.HandleFunc("POST /api/admin/telegram/digest", s.requireOwner(s.handleAdminSendDigest))
+	s.mux.HandleFunc("GET /api/admin/alerts", s.requireOwner(s.handleAdminListAlerts))
 	// 内嵌前端静态资源（显式禁用 CDN 与浏览器缓存，防止升级后新 HTML 匹配旧版 JS/CSS 导致白屏）
 	s.mux.HandleFunc("GET /favicon.ico", func(w http.ResponseWriter, r *http.Request) {
-		w.WriteHeader(http.StatusNoContent)
+		setNoCacheHeaders(w)
+		w.Header().Set("Content-Type", "image/x-icon")
+		_, _ = w.Write(getFaviconICO())
 	})
+	serveAppleTouchIcon := func(w http.ResponseWriter, r *http.Request) {
+		setNoCacheHeaders(w)
+		w.Header().Set("Content-Type", "image/png")
+		_, _ = w.Write(getAppleTouchIconPNG())
+	}
+	s.mux.HandleFunc("GET /static/apple-touch-icon.png", serveAppleTouchIcon)
+	s.mux.HandleFunc("GET /apple-touch-icon.png", serveAppleTouchIcon)
 	fileServer := http.StripPrefix("/static/", http.FileServer(s.staticFS))
 	s.mux.HandleFunc("GET /static/", func(w http.ResponseWriter, r *http.Request) {
 		setNoCacheHeaders(w)
@@ -283,7 +333,7 @@ func (s *Server) requireAuth(next authedHandler) http.HandlerFunc {
 			writeError(w, http.StatusUnauthorized, "未登录或会话已失效，请重新输入拼车码")
 			return
 		}
-		if auth.ViaCookie && !verifyCSRF(r) {
+		if auth.ViaCookie && !s.verifyCSRF(r) {
 			writeError(w, http.StatusForbidden, "跨站请求校验失败")
 			return
 		}
@@ -365,6 +415,7 @@ func (s *Server) setSessionCookie(w http.ResponseWriter, r *http.Request, sessTo
 }
 
 func writeJSON(w http.ResponseWriter, status int, payload any) {
+	setNoCacheHeaders(w)
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	w.WriteHeader(status)
 	_ = json.NewEncoder(w).Encode(payload)
@@ -374,4 +425,11 @@ func writeError(w http.ResponseWriter, status int, msg string) {
 	writeJSON(w, status, map[string]any{
 		"error": msg,
 	})
+}
+
+func (s *Server) triggerAsyncCheck(carpoolID int64) {
+	if s.engine == nil || carpoolID <= 0 {
+		return
+	}
+	s.engine.TriggerAsyncCheck(carpoolID)
 }

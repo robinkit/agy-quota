@@ -1,0 +1,21 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64" fill="none">
+  <defs>
+    <linearGradient id="bg" x1="8" y1="6" x2="56" y2="58" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#131B2E"/>
+      <stop offset="100%" stop-color="#080B13"/>
+    </linearGradient>
+    <linearGradient id="gem" x1="12" y1="12" x2="26" y2="52" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#38BDF8"/>
+      <stop offset="100%" stop-color="#2DD4BF"/>
+    </linearGradient>
+    <linearGradient id="cla" x1="38" y1="12" x2="52" y2="52" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FBBF24"/>
+      <stop offset="100%" stop-color="#FB923C"/>
+    </linearGradient>
+  </defs>
+  <rect x="2" y="2" width="60" height="60" rx="15" fill="url(#bg)" stroke="#313B52" stroke-width="2.2"/>
+  <circle cx="32" cy="32" r="20" stroke="#1E2538" stroke-width="6.5"/>
+  <path d="M26.5 12.8 A20 20 0 0 0 26.5 51.2" stroke="url(#gem)" stroke-width="6.8" stroke-linecap="round"/>
+  <path d="M37.5 12.8 A20 20 0 0 1 37.5 51.2" stroke="url(#cla)" stroke-width="6.8" stroke-linecap="round"/>
+  <path d="M32 20.5 Q33.2 30.8 43.5 32 Q33.2 33.2 32 43.5 Q30.8 33.2 20.5 32 Q30.8 30.8 32 20.5 Z" fill="#F8FAFC"/>
+</svg>

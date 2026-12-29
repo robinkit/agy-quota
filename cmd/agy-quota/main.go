@@ -5,6 +5,8 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"github.com/agy-quota/agy-quota/internal/guard"
+	"github.com/agy-quota/agy-quota/internal/notify"
 	"log"
 	"net/http"
 	"os"
@@ -113,7 +115,34 @@ func runServe(args []string) {
 		fmt.Println("==================================================================")
 	}
 
-	srvHandler := server.New(store)
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	loc := guard.DefaultLocation()
+	eng := guard.New(store, loc, nil)
+	notifier := notify.New(store, eng, loc)
+	eng.SetDispatcher(notifier)
+	notifier.Start(ctx)
+
+	// 后台每 60 秒执行一次全车队风控告警评估
+	go func() {
+		ticker := time.NewTicker(60 * time.Second)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				eng.CheckAllCarpools()
+			}
+		}
+	}()
+
+	srvHandler := server.NewWithOptions(store, server.Options{
+		TrustProxy: envOrDefault("AGY_QUOTA_TRUST_PROXY", "127.0.0.1,::1"),
+		Engine:     eng,
+		Notifier:   notifier,
+	})
 	httpSrv := &http.Server{
 		Addr:              *addr,
 		Handler:           srvHandler,
@@ -122,9 +151,6 @@ func runServe(args []string) {
 		WriteTimeout:      30 * time.Second,
 		IdleTimeout:       60 * time.Second,
 	}
-
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
 
 	go func() {
 		<-ctx.Done()

@@ -164,7 +164,26 @@ func (s *Server) isHTTPS(r *http.Request) bool {
 }
 
 // verifyCSRF 对浏览器 Cookie 鉴权的写操作强制校验同源 Origin/Referer 与自定义头 X-Requested-With: agy-quota。
-func verifyCSRF(r *http.Request) bool {
+func (s *Server) requestScheme(r *http.Request) string {
+	if s.isHTTPS(r) {
+		return "https"
+	}
+	return "http"
+}
+func (s *Server) verifySameOrigin(r *http.Request) bool {
+	found := false
+	for _, name := range []string{"Origin", "Referer"} {
+		for _, value := range r.Header.Values(name) {
+			u, err := url.Parse(strings.TrimSpace(value))
+			if err != nil || u.Host == "" || u.User != nil || !strings.EqualFold(u.Host, r.Host) || !strings.EqualFold(u.Scheme, s.requestScheme(r)) {
+				return false
+			}
+			found = true
+		}
+	}
+	return found
+}
+func (s *Server) verifyCSRF(r *http.Request) bool {
 	switch r.Method {
 	case http.MethodGet, http.MethodHead, http.MethodOptions:
 		return true
@@ -172,27 +191,7 @@ func verifyCSRF(r *http.Request) bool {
 	if !strings.EqualFold(strings.TrimSpace(r.Header.Get("X-Requested-With")), "agy-quota") {
 		return false
 	}
-
-	host := strings.TrimSpace(r.Host)
-	if host == "" {
-		return false
-	}
-
-	if origin := strings.TrimSpace(r.Header.Get("Origin")); origin != "" {
-		u, err := url.Parse(origin)
-		if err != nil || u.Host == "" {
-			return false
-		}
-		return strings.EqualFold(u.Host, host)
-	}
-	if referer := strings.TrimSpace(r.Header.Get("Referer")); referer != "" {
-		u, err := url.Parse(referer)
-		if err != nil || u.Host == "" {
-			return false
-		}
-		return strings.EqualFold(u.Host, host)
-	}
-	return false
+	return s.verifySameOrigin(r)
 }
 
 // decodeJSONWithLimit 限制最大请求体并解码 JSON，不泄露内部解析错误细节。

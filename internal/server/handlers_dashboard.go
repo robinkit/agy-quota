@@ -1,6 +1,7 @@
 package server
 
 import (
+	"github.com/agy-quota/agy-quota/internal/guard"
 	"math"
 	"net/http"
 	"sort"
@@ -27,38 +28,48 @@ type ModelBreakdown struct {
 
 // MemberCard 描述看板中每位拼车成员的配额消耗进度、邮箱与设备状态。
 type MemberCard struct {
-	ID                 int64            `json:"id"`
-	Name               string           `json:"name"`
-	Email              string           `json:"email,omitempty"`
-	EmailMask          string           `json:"email_mask,omitempty"`
-	DeviceCount        int              `json:"device_count"`
-	IsSelf             bool             `json:"is_self"`
-	Role               string           `json:"role"`
-	Enabled            bool             `json:"enabled"`
-	ShareWeight        float64          `json:"share_weight"`
-	SharePct           float64          `json:"share_pct"`
-	QuotaCapUSD        float64          `json:"quota_cap_usd"`
-	EffectiveCapUSD    float64          `json:"effective_cap_usd"`
-	EffectiveCapSource string           `json:"effective_cap_source"`
-	EffectiveUsedPct   float64          `json:"effective_used_pct"`
-	ReferenceCapUSD    float64          `json:"reference_cap_usd"`
-	CostUSD            float64          `json:"cost_usd"`
-	TeamSharePct       float64          `json:"team_share_pct"`
-	QuotaUsagePct      float64          `json:"quota_usage_pct"`
-	QuotaStatus        string           `json:"quota_status"`
-	InputTokens        int64            `json:"input_tokens"`
-	CacheReadTokens    int64            `json:"cache_read_tokens"`
-	OutputTokens       int64            `json:"output_tokens"`
-	CacheHitRate       float64          `json:"cache_hit_rate"`
-	EventCount         int              `json:"event_count"`
-	HeartbeatStatus    string           `json:"heartbeat_status"`
-	LastHeartbeatAt    string           `json:"last_heartbeat_at"`
-	AgentVersion       string           `json:"agent_version"`
-	AgentOS            string           `json:"agent_os"`
-	AccountMatchStatus string           `json:"account_match_status"`
-	AccountMasked      string           `json:"account_masked"`
-	FilteredCount      int              `json:"filtered_count"`
-	Models             []ModelBreakdown `json:"models"`
+	ID                  int64                      `json:"id"`
+	Name                string                     `json:"name"`
+	Email               string                     `json:"email,omitempty"`
+	EmailMask           string                     `json:"email_mask,omitempty"`
+	DeviceCount         int                        `json:"device_count"`
+	IsSelf              bool                       `json:"is_self"`
+	Role                string                     `json:"role"`
+	Enabled             bool                       `json:"enabled"`
+	ShareWeight         float64                    `json:"share_weight"`
+	SharePct            float64                    `json:"share_pct"`
+	QuotaCapUSD         float64                    `json:"quota_cap_usd"`
+	EffectiveCapUSD     float64                    `json:"effective_cap_usd"`
+	EffectiveCapSource  string                     `json:"effective_cap_source"`
+	EffectiveUsedPct    float64                    `json:"effective_used_pct"`
+	ReferenceCapUSD     float64                    `json:"reference_cap_usd"`
+	CostUSD             float64                    `json:"cost_usd"`
+	TeamSharePct        float64                    `json:"team_share_pct"`
+	QuotaUsagePct       float64                    `json:"quota_usage_pct"`
+	QuotaStatus         string                     `json:"quota_status"`
+	InputTokens         int64                      `json:"input_tokens"`
+	CacheReadTokens     int64                      `json:"cache_read_tokens"`
+	OutputTokens        int64                      `json:"output_tokens"`
+	CacheHitRate        float64                    `json:"cache_hit_rate"`
+	EventCount          int                        `json:"event_count"`
+	HeartbeatStatus     string                     `json:"heartbeat_status"`
+	LastHeartbeatAt     string                     `json:"last_heartbeat_at"`
+	AgentVersion        string                     `json:"agent_version"`
+	AgentOS             string                     `json:"agent_os"`
+	AccountMatchStatus  string                     `json:"account_match_status"`
+	AccountMasked       string                     `json:"account_masked"`
+	FilteredCount       int                        `json:"filtered_count"`
+	Models              []ModelBreakdown           `json:"models"`
+	Note                string                     `json:"note"`
+	TGUserID            string                     `json:"tg_user_id,omitempty"`
+	TGBound             bool                       `json:"tg_bound"`
+	ShareGeminiPct      float64                    `json:"share_gemini_pct"`
+	Share3PPct          float64                    `json:"share_3p_pct"`
+	ManualAdjustmentUSD float64                    `json:"manual_adjustment_usd"`
+	GeminiAdjustmentUSD float64                    `json:"gemini_adjustment_usd"`
+	ClaudeAdjustmentUSD float64                    `json:"claude_adjustment_usd"`
+	Quotas              []guard.MemberQuotaSummary `json:"quotas"`
+	RuleStatuses        []guard.RuleStatus         `json:"rule_statuses"`
 }
 
 const (
@@ -93,6 +104,14 @@ type PoolSummary struct {
 	EffectiveCycleStart  string   `json:"effective_cycle_start"`
 	CycleStartIsOverride bool     `json:"cycle_start_is_override"`
 	ImpliedPoolLowSample bool     `json:"implied_pool_low_sample"`
+	Cap30dUSD            float64  `json:"cap_30d_usd"`
+	CapConfidence        string   `json:"cap_confidence"`
+	CalibratedSamplePct  float64  `json:"calibrated_sample_pct"`
+	LearnedCapUSD        float64  `json:"learned_cap_usd"`
+	ManualAdjustmentUSD  float64  `json:"manual_adjustment_usd"`
+	UnreportedGapPct     float64  `json:"unreported_gap_pct"`
+	CycleResetAt         string   `json:"cycle_reset_at"`
+	CycleResetReason     string   `json:"cycle_reset_reason"`
 }
 
 // CarpoolMemberOption 描述顶栏“我的身份”下拉菜单中的可选成员项。
@@ -134,6 +153,10 @@ type TeamSummary struct {
 	EventCount           int                    `json:"event_count"`
 	EnabledMembers       int                    `json:"enabled_members"`
 	Pools                map[string]PoolSummary `json:"pools"`
+	WarnRules            int                    `json:"warn_rules"`
+	CriticalRules        int                    `json:"critical_rules"`
+	OnlineMembers        int                    `json:"online_members"`
+	TotalDevices         int                    `json:"total_devices"`
 }
 
 // DashboardAccountFilter 描述展示在看板上的家庭组账号过滤策略（按各成员本人邮箱过滤 + 严格模式开关）。
@@ -162,6 +185,8 @@ type DashboardResponse struct {
 	UnconfiguredModels []string                       `json:"unconfigured_models"`
 	Trend              []TrendBucket                  `json:"trend"`
 	PoolSettings       map[string]storage.PoolSetting `json:"pool_settings"`
+	PlanName           string                         `json:"plan_name"`
+	PlanSource         string                         `json:"plan_source"`
 }
 
 func (s *Server) handleDashboard(w http.ResponseWriter, r *http.Request, auth *AuthContext) {
@@ -207,6 +232,30 @@ func (s *Server) handleDashboard(w http.ResponseWriter, r *http.Request, auth *A
 		poolFilter = pricing.PoolAll
 	}
 
+	report, err := s.engine.EvaluateCarpool(targetCarpoolID, window)
+	if err != nil {
+		writeError(w, 500, "评估车队额度失败")
+		return
+	}
+	evaluations := make(map[int64]guard.MemberEvaluation, len(report.Members))
+	var online, devices, warns, critical int
+	for _, me := range report.Members {
+		evaluations[me.Member.ID] = me
+		if me.Online {
+			online++
+		}
+		for _, r := range me.RuleStatuses {
+			if poolFilter != pricing.PoolAll && r.Pool != pricing.PoolAll && r.Pool != poolFilter {
+				continue
+			}
+			switch r.Status {
+			case "warn":
+				warns++
+			case "critical":
+				critical++
+			}
+		}
+	}
 	nowUTC := s.nowFunc()
 	startUTC, endUTC, capLabel := s.resolveWindowRange(window, nowUTC)
 
@@ -271,7 +320,7 @@ func (s *Server) handleDashboard(w http.ResponseWriter, r *http.Request, auth *A
 							rf = 1
 						}
 						qSource := "official_agy_usage"
-						if strings.EqualFold(strings.TrimSpace(snap.Source), "manual") {
+						if snap.Source == storage.QuotaSourceTG || strings.EqualFold(strings.TrimSpace(snap.Source), "manual") {
 							qSource = "manual_official"
 						}
 						if snap.ResetTime != "" {
@@ -321,6 +370,12 @@ func (s *Server) handleDashboard(w http.ResponseWriter, r *http.Request, auth *A
 			}
 		}
 
+		gp := report.AllPoolSummaries[pKey][window]
+		if at, e := parseDashboardRFC3339(gp.CycleResetAt); e == nil && at.After(pw.start) && !at.After(nowUTC) {
+			pw.start = at
+			pw.aligned = true
+			pw.cycleStartIsOverride = false
+		}
 		poolWindows[pKey] = pw
 		if pw.start.Before(queryStart) {
 			queryStart = pw.start
@@ -355,6 +410,7 @@ func (s *Server) handleDashboard(w http.ResponseWriter, r *http.Request, auth *A
 	memberByID := make(map[int64]storage.Member, len(members))
 	carpoolMemberOpts := make([]CarpoolMemberOption, 0, len(members))
 	for _, m := range members {
+		devices += m.DeviceCount
 		memberByID[m.ID] = m
 		if m.Enabled {
 			wgt := m.ShareWeight
@@ -380,7 +436,9 @@ func (s *Server) handleDashboard(w http.ResponseWriter, r *http.Request, auth *A
 		ps := poolSettings[pKey]
 		capVal := resolvePoolCapForWindow(ps, window)
 		pw := poolWindows[pKey]
+		gp := report.AllPoolSummaries[pKey][window]
 		summary := PoolSummary{
+			Cap30dUSD: ps.Cap30dUSD, CapConfidence: gp.CapConfidence, CalibratedSamplePct: gp.CalibratedSamplePct, LearnedCapUSD: gp.LearnedCapUSD, ManualAdjustmentUSD: gp.ManualAdjustmentUSD, UnreportedGapPct: gp.UnreportedGapPct, CycleResetAt: gp.CycleResetAt, CycleResetReason: gp.CycleResetReason,
 			Pool:                 pKey,
 			Label:                pricing.PoolDisplayName(pKey),
 			CapUSD:               round2(capVal),
@@ -412,6 +470,7 @@ func (s *Server) handleDashboard(w http.ResponseWriter, r *http.Request, auth *A
 	}
 
 	type memberAcc struct {
+		byPool     map[string]float64
 		cost       float64
 		inTok      int64
 		cacheTok   int64
@@ -421,7 +480,7 @@ func (s *Server) handleDashboard(w http.ResponseWriter, r *http.Request, auth *A
 	}
 	accByMember := make(map[int64]*memberAcc, len(members))
 	for _, m := range members {
-		accByMember[m.ID] = &memberAcc{
+		accByMember[m.ID] = &memberAcc{byPool: map[string]float64{},
 			modelStats: make(map[string]*ModelBreakdown),
 		}
 	}
@@ -452,6 +511,9 @@ func (s *Server) handleDashboard(w http.ResponseWriter, r *http.Request, auth *A
 		cost := pricing.CalcCostUSD(ev.InputTokens, ev.CacheReadTokens, ev.OutputTokens, rp)
 
 		if ps, ok := poolSummaries[rp.Pool]; ok {
+			if acc := accByMember[ev.MemberID]; acc != nil {
+				acc.byPool[rp.Pool] += cost
+			}
 			ps.CostUSD += cost
 			ps.EventCount++
 			poolSummaries[rp.Pool] = ps
@@ -520,6 +582,22 @@ func (s *Server) handleDashboard(w http.ResponseWriter, r *http.Request, auth *A
 		}
 	}
 
+	// 调整按成员和池分别归零，避免负调整抵消其他成员或另一个池的消费。
+	for id, acc := range accByMember {
+		me := evaluations[id]
+		for pool, adj := range map[string]float64{pricing.PoolGemini: me.GeminiAdjustmentUSD, pricing.PoolClaudeGPT: me.ClaudeAdjustmentUSD} {
+			delta := math.Max(-acc.byPool[pool], adj)
+			ps := poolSummaries[pool]
+			ps.CostUSD += delta
+			poolSummaries[pool] = ps
+			if poolFilter == pricing.PoolAll || poolFilter == pool {
+				acc.cost += delta
+				teamCost += delta
+			}
+		}
+		acc.cost = math.Max(0, acc.cost)
+	}
+	teamCost = math.Max(0, teamCost)
 	for k, ps := range poolSummaries {
 		rawPoolCost := ps.CostUSD
 		ps.CostUSD = round4(rawPoolCost)
@@ -541,6 +619,11 @@ func (s *Server) handleDashboard(w http.ResponseWriter, r *http.Request, auth *A
 					ps.CapSource = "calibrated"
 				}
 			}
+		}
+		gp := report.AllPoolSummaries[k][window]
+		if gp.EffectiveCapUSD > 0 && (gp.CycleResetAt != "" || gp.CapSource == "estimated" && gp.LearnedCapUSD > 0) {
+			ps.EffectiveCapUSD = gp.EffectiveCapUSD
+			ps.CapSource = gp.CapSource
 		}
 		poolSummaries[k] = ps
 	}
@@ -608,7 +691,7 @@ func (s *Server) handleDashboard(w http.ResponseWriter, r *http.Request, auth *A
 	cards := make([]MemberCard, 0, len(members))
 	for _, m := range members {
 		acc := accByMember[m.ID]
-		if !m.Enabled && acc.events == 0 {
+		if !m.Enabled && acc.events == 0 && acc.cost == 0 {
 			continue
 		}
 		shareRatio := 0.0
@@ -619,12 +702,30 @@ func (s *Server) handleDashboard(w http.ResponseWriter, r *http.Request, auth *A
 			}
 			shareRatio = wgt / totalWeight
 		}
-		quotaCap := selectedCapUSD * shareRatio
+		me := evaluations[m.ID]
+		quotaCap, effectiveCap := 0.0, 0.0
+		for pool, ps := range poolSummaries {
+			if poolFilter != pricing.PoolAll && pool != poolFilter {
+				continue
+			}
+			ratio := shareRatio
+			for _, q := range me.Quotas {
+				if q.Pool == pool && q.WindowKey == window && q.QuotaSource != "weight" {
+					ratio = q.QuotaPct / 100
+					break
+				}
+			}
+			quotaCap += ps.CapUSD * ratio
+			effectiveCap += ps.EffectiveCapUSD * ratio
+		}
+		if selectedCapUSD > 0 {
+			shareRatio = quotaCap / selectedCapUSD
+		}
 		var quotaPct float64
 		if quotaCap > 0 {
 			quotaPct = acc.cost / quotaCap * 100.0
 		}
-		effectiveCap := selectedEffectiveCapUSD * shareRatio
+
 		var effectiveUsedPct float64
 		if effectiveCap > 0 {
 			effectiveUsedPct = acc.cost / effectiveCap * 100.0
@@ -650,7 +751,18 @@ func (s *Server) handleDashboard(w http.ResponseWriter, r *http.Request, auth *A
 			visibleEmail = m.Email
 		}
 
+		uid := ""
+		if auth.IsOwner {
+			uid = m.TGUserID
+		}
+		adj := me.ManualAdjustmentUSD
+		if poolFilter == pricing.PoolGemini {
+			adj = me.GeminiAdjustmentUSD
+		} else if poolFilter == pricing.PoolClaudeGPT {
+			adj = me.ClaudeAdjustmentUSD
+		}
 		cards = append(cards, MemberCard{
+			Note: m.Note, TGUserID: uid, TGBound: m.TGUserID != "", ShareGeminiPct: m.ShareGeminiPct, Share3PPct: m.Share3PPct, ManualAdjustmentUSD: adj, GeminiAdjustmentUSD: me.GeminiAdjustmentUSD, ClaudeAdjustmentUSD: me.ClaudeAdjustmentUSD, Quotas: me.Quotas, RuleStatuses: me.RuleStatuses,
 			ID:                 m.ID,
 			Name:               m.Name,
 			Email:              visibleEmail,
@@ -719,13 +831,13 @@ func (s *Server) handleDashboard(w http.ResponseWriter, r *http.Request, auth *A
 		IsOwner:          auth.IsOwner,
 		CanManageCarpool: auth.CanManageCarpool,
 		Carpool:          sanitizeCarpoolForRole(targetCarpool, auth.CanManageCarpool),
-		CurrentMember:    auth.Member,
-		CarpoolMembers:   carpoolMemberOpts,
+		CurrentMember:    publicMember(auth.Member), PlanName: report.ResolvedPlanName, PlanSource: report.PlanSource,
+		CarpoolMembers: carpoolMemberOpts,
 		AccountFilter: DashboardAccountFilter{
 			StrictAccountMatch: accSettings.StrictAccountMatch,
 			UpdatedAt:          accSettings.UpdatedAt,
 		},
-		Team: TeamSummary{
+		Team: TeamSummary{OnlineMembers: online, TotalDevices: devices, WarnRules: warns, CriticalRules: critical,
 			TotalCostUSD:         round4(teamCost),
 			PoolCapUSD:           round2(selectedCapUSD),
 			EffectivePoolCapUSD:  round2(selectedEffectiveCapUSD),
@@ -805,6 +917,9 @@ func resolvePoolCapForWindow(ps storage.PoolSetting, window string) float64 {
 	case "today":
 		return ps.Cap7dUSD / 7.0
 	case "30d":
+		if ps.Cap30dUSD > 0 {
+			return ps.Cap30dUSD
+		}
 		return ps.Cap7dUSD * (30.0 / 7.0)
 	default:
 		return ps.Cap7dUSD

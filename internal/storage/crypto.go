@@ -1,9 +1,12 @@
 package storage
 
 import (
+	"crypto/aes"
+	"crypto/cipher"
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
+	"encoding/base64"
 	"encoding/hex"
 	"errors"
 	"strings"
@@ -112,4 +115,100 @@ func CarpoolCodeHint(normalized string) string {
 		return "AGY-****-" + n[len(n)-4:]
 	}
 	return "AGY-****"
+}
+
+// DeriveCodeEncKey 从外部密钥字符串派生 32 字节 AES-256 加密密钥。
+func DeriveCodeEncKey(secret string) []byte {
+	sum := sha256.Sum256([]byte("agy-quota:carpool-code:v1:" + strings.TrimSpace(secret)))
+	key := make([]byte, len(sum))
+	copy(key, sum[:])
+	return key
+}
+
+// EncryptCarpoolCode 使用 AES-256-GCM 加密归一化拼车码（绑定 codeHash 作为 AAD）。
+func EncryptCarpoolCode(key []byte, codeHash, plainCode string) (string, error) {
+	if len(key) != 32 {
+		return "", errors.New("拼车码加密密钥长度必须为 32 字节")
+	}
+	norm := NormalizeCarpoolCode(plainCode)
+	if err := ValidateCarpoolCodeFormat(norm); err != nil {
+		return "", err
+	}
+	block, err := aes.NewCipher(key)
+	if err != nil {
+		return "", err
+	}
+	gcm, err := cipher.NewGCM(block)
+	if err != nil {
+		return "", err
+	}
+	nonce := make([]byte, gcm.NonceSize())
+	if _, err := rand.Read(nonce); err != nil {
+		return "", err
+	}
+	aad := []byte("carpool:" + strings.TrimSpace(codeHash))
+	sealed := gcm.Seal(nonce, nonce, []byte(norm), aad)
+	return "v1:" + base64.StdEncoding.EncodeToString(sealed), nil
+}
+
+// DecryptCarpoolCode 使用 AES-256-GCM 解密拼车码并校验与 codeHash 一致。
+func DecryptCarpoolCode(key []byte, codeHash, encoded string) (string, error) {
+	if len(key) != 32 {
+		return "", errors.New("拼车码加密密钥长度必须为 32 字节")
+	}
+	if !strings.HasPrefix(encoded, "v1:") {
+		return "", errors.New("不支持的拼车码密文格式")
+	}
+	raw, err := base64.StdEncoding.DecodeString(strings.TrimPrefix(encoded, "v1:"))
+	if err != nil {
+		return "", err
+	}
+	block, err := aes.NewCipher(key)
+	if err != nil {
+		return "", err
+	}
+	gcm, err := cipher.NewGCM(block)
+	if err != nil {
+		return "", err
+	}
+	if len(raw) < gcm.NonceSize() {
+		return "", errors.New("拼车码密文长度无效")
+	}
+	nonce, ct := raw[:gcm.NonceSize()], raw[gcm.NonceSize():]
+	aad := []byte("carpool:" + strings.TrimSpace(codeHash))
+	pt, err := gcm.Open(nil, nonce, ct, aad)
+	if err != nil {
+		return "", err
+	}
+	plain := NormalizeCarpoolCode(string(pt))
+	if !ConstantTimeHashEqual(HashSecret(plain), codeHash) {
+		return "", errors.New("拼车码密文校验失败")
+	}
+	return plain, nil
+}
+
+// MaskBotToken 对 Telegram Bot Token 做脱敏展示（保留前缀与后 4 位，中间替换为 ***）。
+func MaskBotToken(token string) string {
+	t := strings.TrimSpace(token)
+	if t == "" {
+		return ""
+	}
+	if idx := strings.IndexByte(t, ':'); idx > 0 {
+		prefix := t[:idx]
+		rest := t[idx+1:]
+		if len(rest) <= 4 {
+			return prefix + ":***"
+		}
+		return prefix + ":***" + rest[len(rest)-4:]
+	}
+	if len(t) <= 8 {
+		return "***"
+	}
+	return t[:3] + "***" + t[len(t)-4:]
+}
+
+// IsMaskedPlaceholder 判断提交的 token 字符串是否为脱敏占位符（空或含 ***）。
+func IsMaskedPlaceholder(val string) bool {
+	v := strings.TrimSpace(val)
+	return v == "" || strings.Contains(v, "***")
 }

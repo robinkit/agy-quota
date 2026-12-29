@@ -1,6 +1,7 @@
 package server
 
 import (
+	"github.com/agy-quota/agy-quota/internal/guard"
 	"net/http"
 
 	"github.com/agy-quota/agy-quota/internal/scanner"
@@ -32,6 +33,19 @@ func resolveMemberFilterAccounts(member *storage.Member) []string {
 }
 
 func (s *Server) handleAgentConfig(w http.ResponseWriter, r *http.Request, member *storage.Member, cp *storage.Carpool, _ int64) {
+	var memberQuotas []guard.MemberQuotaSummary
+	var ruleStatuses []guard.RuleStatus
+	if s.engine != nil {
+		if rep, err := s.engine.EvaluateCarpool(cp.ID, "7d"); err == nil {
+			for _, me := range rep.Members {
+				if me.Member.ID == member.ID {
+					memberQuotas = me.Quotas
+					ruleStatuses = me.RuleStatuses
+					break
+				}
+			}
+		}
+	}
 	settings, err := s.store.GetCarpoolAccountFilter(cp.ID)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "读取车队配置失败")
@@ -41,7 +55,7 @@ func (s *Server) handleAgentConfig(w http.ResponseWriter, r *http.Request, membe
 	effectiveRaw := scanner.FormatBoundAccounts(effectiveAccounts)
 
 	writeJSON(w, http.StatusOK, map[string]any{
-		"carpool_id":                cp.ID,
+		"member_quotas": memberQuotas, "rule_statuses": ruleStatuses, "carpool_id": cp.ID,
 		"carpool_name":              cp.Name,
 		"member_name":               member.Name,
 		"member_email":              member.Email,
@@ -110,12 +124,19 @@ func (s *Server) handleIngest(w http.ResponseWriter, r *http.Request, member *st
 	)
 
 	officialUpdated := 0
-	if len(req.OfficialQuotas) > 0 {
-		if n, qErr := s.store.UpsertOfficialQuotaSnapshots(cp.ID, member.ID, req.OfficialQuotas, s.nowFunc()); qErr == nil {
-			officialUpdated = n
+
+	for _, q := range req.OfficialQuotas {
+		q.Source = storage.QuotaSourceCLI
+		res, err := s.store.UpsertOfficialQuotaSnapshotDetailed(cp.ID, member.ID, q, s.nowFunc(), storage.QuotaSnapshotUpsertOptions{})
+		if err != nil {
+			continue
+		}
+		officialUpdated++
+		if res.AutoResetTriggered {
+			go s.engine.NotifyPoolOfficialReset(cp.ID, q.BucketID, res.PrevRemainingFraction*100, res.NewRemainingFraction*100, res.DetectedResetAt)
 		}
 	}
-
+	s.triggerAsyncCheck(cp.ID)
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":                      true,
 		"carpool_name":            cp.Name,
