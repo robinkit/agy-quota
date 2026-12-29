@@ -1,0 +1,56 @@
+name: CI
+
+on:
+  push:
+    branches: ["**"]
+  pull_request:
+
+jobs:
+  go-verify:
+    name: Go Vet, Test & Cross-Compile
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: go vet
+        run: go vet ./...
+      - name: go test
+        run: go test -race -count=1 ./...
+      - name: Cross-compile 5 platforms
+        run: bash scripts/build-release.sh
+
+  plugins-verify:
+    name: Orca & Magpie Plugins Verify
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Validate manifest JSON
+        run: |
+          node -e "JSON.parse(require('fs').readFileSync('orca-plugin.json','utf8')); console.log('orca-plugin.json OK')"
+          node -e "JSON.parse(require('fs').readFileSync('package.json','utf8')); console.log('package.json OK')"
+          node -e "JSON.parse(require('fs').readFileSync('plugins/orca/tsconfig.json','utf8')); console.log('tsconfig.json OK')"
+      - name: Test Magpie plugin
+        run: node --test plugins/magpie/test/*.test.mjs
+      - name: Test Orca plugin
+        run: node --experimental-strip-types --test plugins/orca/src/*.test.ts
+
+  docker-verify:
+    name: Docker Build Verify
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: false
+          tags: agy-quota:ci
+          build-args: |
+            VERSION=0.6.2-ci
+            COMMIT=${{ github.sha }}
