@@ -29,6 +29,7 @@ import {
   validateCoreConfigForm
 } from './panel-state'
 import { PANEL_CSS } from './panel-styles'
+import { renderMemberTelegramCard } from './panel'
 import {
   DEFAULT_SETTINGS,
   formatOfficialQuotaSummary,
@@ -823,6 +824,164 @@ test('Orca Worker displayMode 切换按需持久化、重复点击零多余 stor
       assert.equal(storageSetCalls.filter((c) => c.key === STORAGE_PANEL_PREFS_KEY).length, 1)
     } finally {
       await w2.deactivate()
+    }
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('renderMemberTelegramCard 与 Worker 个人 Telegram RPC 完整链路与 Deep Link 白名单校验', async () => {
+  const safeHtml = renderMemberTelegramCard(
+    {
+      bot_enabled: true,
+      allow_code_bind: true,
+      bound: true,
+      tg_user_id_mask: '12***89',
+      prefs: { notify_alerts: true, notify_digest: false, notify_pool_low: true }
+    },
+    {
+      bind_token: 'tgbind_1234567890',
+      expires_at: '2026-12-30T00:00:00Z',
+      deep_link: 'https://t.me/agy_quota_bot?start=bind_tgbind_1234567890',
+      manual_command: '/bind tgbind_1234567890'
+    },
+    false
+  )
+  assert.ok(safeHtml.includes('已绑定 · 12***89'))
+  assert.ok(safeHtml.includes('/bind tgbind_1234567890'))
+  assert.ok(safeHtml.includes('https://t.me/agy_quota_bot?start=bind_tgbind_1234567890'))
+
+  // 非法 deep_link 必须被严格拦截，绝不渲染为可点击链接
+  const blockedHtml = renderMemberTelegramCard(
+    null,
+    {
+      bind_token: 'tgbind_1234567890',
+      expires_at: '2026-12-30T00:00:00Z',
+      deep_link: 'javascript:alert(1)',
+      manual_command: '/bind tgbind_1234567890'
+    },
+    false
+  )
+  assert.ok(!blockedHtml.includes('javascript:alert'))
+
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-orca-tg-'))
+  try {
+    const host = mockHost({
+      settings: {
+        serverUrl: 'https://quota.example.com',
+        carpoolCode: 'AGY-ABCD-2345-WXYZ',
+        email: 'alice@gmail.com',
+        syncIntervalSec: 30,
+        paused: false,
+        statusBarEnabled: false
+      }
+    })
+    const called: string[] = []
+    const transport: HttpTransport = async (req: HttpRequestSpec): Promise<HttpResponseData> => {
+      const u = new URL(req.url)
+      called.push(`${req.method} ${u.pathname}`)
+      if (u.pathname === '/api/carpool/join') {
+        return {
+          status: 201,
+          body: JSON.stringify({
+            carpool: { id: 1, name: '家庭组', strict_account_match: true },
+            member: { id: 1, email: 'alice@gmail.com', name: 'Alice', role: 'captain' },
+            device_token: 'agy_dev_orca_tg_tok',
+            reclaimed: false
+          })
+        }
+      }
+      if (u.pathname === '/api/agent/config') {
+        return {
+          status: 200,
+          body: JSON.stringify({
+            carpool_id: 1,
+            carpool_name: '家庭组',
+            member_name: 'Alice',
+            member_email: 'alice@gmail.com',
+            member_role: 'captain',
+            bound_accounts: ['alice@gmail.com'],
+            bound_accounts_raw: 'alice@gmail.com',
+            bound_accounts_configured: true,
+            strict_account_match: true,
+            updated_at: '2026-12-25T00:00:00Z'
+          })
+        }
+      }
+      if (u.pathname === '/api/member/telegram' && req.method === 'GET') {
+        return {
+          status: 200,
+          body: JSON.stringify({
+            bot_enabled: true,
+            allow_code_bind: true,
+            bound: false,
+            tg_user_id_mask: '',
+            prefs: { notify_alerts: true, notify_digest: true, notify_pool_low: true }
+          })
+        }
+      }
+      if (u.pathname === '/api/member/telegram/bind-token') {
+        return {
+          status: 201,
+          body: JSON.stringify({
+            ok: true,
+            bind_token: 'tgbind_orca_1234',
+            expires_at: '2026-12-30T00:00:00Z',
+            deep_link: 'https://t.me/agy_quota_bot?start=bind_tgbind_orca_1234',
+            manual_command: '/bind tgbind_orca_1234'
+          })
+        }
+      }
+      if (u.pathname === '/api/member/telegram/prefs') {
+        return {
+          status: 200,
+          body: JSON.stringify({
+            bot_enabled: true,
+            allow_code_bind: true,
+            bound: true,
+            tg_user_id_mask: '12***89',
+            prefs: { notify_alerts: false, notify_digest: true, notify_pool_low: true }
+          })
+        }
+      }
+      if (u.pathname === '/api/member/telegram' && req.method === 'DELETE') {
+        return { status: 200, body: JSON.stringify({ ok: true, bound: false }) }
+      }
+      return { status: 200, body: JSON.stringify({ ok: true }) }
+    }
+
+    const w = await mountWorker(
+      {
+        default: createWorkerActivation({
+          transport,
+          sourceRoots: [],
+          appStoragePath: path.join(dir, 'missing.json'),
+          stateFilePath: path.join(dir, 'state.json'),
+          autoStartBackground: false
+        }),
+        deactivate
+      },
+      { host }
+    )
+    try {
+      await w.request('quota.syncNow')
+      const st = (await w.request('quota.tgGetStatus')) as { bot_enabled: boolean; bound: boolean }
+      assert.equal(st.bot_enabled, true)
+      assert.equal(st.bound, false)
+      const tok = (await w.request('quota.tgCreateBindToken')) as { bind_token: string }
+      assert.equal(tok.bind_token, 'tgbind_orca_1234')
+      const upd = (await w.request('quota.tgUpdatePrefs', { notify_alerts: false })) as {
+        prefs: { notify_alerts: boolean }
+      }
+      assert.equal(upd.prefs.notify_alerts, false)
+      const del = (await w.request('quota.tgUnbind')) as { ok: boolean; bound: boolean }
+      assert.equal(del.ok, true)
+      assert.ok(called.includes('GET /api/member/telegram'))
+      assert.ok(called.includes('POST /api/member/telegram/bind-token'))
+      assert.ok(called.includes('PUT /api/member/telegram/prefs'))
+      assert.ok(called.includes('DELETE /api/member/telegram'))
+    } finally {
+      await w.deactivate()
     }
   } finally {
     fs.rmSync(dir, { recursive: true, force: true })

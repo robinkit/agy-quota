@@ -4,7 +4,9 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>AGY 拼车额度监控</title>
-  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%232563eb'/%3E%3Ctext x='16' y='21' text-anchor='middle' font-family='sans-serif' font-weight='700' font-size='14' fill='white'%3EAQ%3C/text%3E%3C/svg%3E" />
+  <link rel="icon" type="image/svg+xml" href="/static/favicon.svg" />
+  <link rel="icon" href="/favicon.ico" sizes="32x32" />
+  <link rel="apple-touch-icon" sizes="180x180" href="/static/apple-touch-icon.png" />
   <link rel="stylesheet" href="/static/css/style.css?v=0.6.2" />
 </head>
 <body>
@@ -78,6 +80,7 @@
               <div class="brand-title-row">
                 <span class="brand-title" id="topbar-carpool-name">AGY 拼车额度监控</span>
                 <span class="badge badge-gemini" id="topbar-role-badge">全队总览</span>
+                <span class="badge badge-plan hidden" id="topbar-plan-badge"></span>
               </div>
               <div class="brand-sub" id="topbar-user-info">Google 家庭组 Ultra 20x 透明账本</div>
             </div>
@@ -151,7 +154,22 @@
                 <circle cx="10.5" cy="8" r="1.5" fill="currentColor" />
                 <circle cx="6.5" cy="11.5" r="1.5" fill="currentColor" />
               </svg>
-              <span>池子与费率</span>
+              <span>池子与规则</span>
+            </button>
+            <button
+              id="nav-tab-telegram"
+              class="page-tab-btn"
+              type="button"
+              role="tab"
+              data-page="telegram"
+              aria-selected="false"
+              aria-controls="page-telegram"
+            >
+              <svg class="tab-icon" viewBox="0 0 16 16" width="14" height="14" fill="none" aria-hidden="true">
+                <path d="M8 2a4 4 0 0 0-4 4v2.6L2.8 10.5c-.3.5 0 1 .6 1h9.2c.6 0 .9-.5.6-1L12 8.6V6a4 4 0 0 0-4-4Z" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round" />
+                <path d="M6.4 12.8a1.8 1.8 0 0 0 3.2 0" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" />
+              </svg>
+              <span>通知与告警</span>
             </button>
             <button
               id="nav-tab-carpool"
@@ -328,19 +346,19 @@
         </section>
       </section>
 
-      <!-- ===== 一级视图 3：池子与费率（仅站长可见） ===== -->
+      <!-- ===== 一级视图 3：池子与规则（仅站长可见） ===== -->
       <section id="page-pricing" class="page-panel hidden" role="tabpanel" aria-labelledby="nav-tab-pricing">
         <div class="page-head">
           <div>
-            <h2 class="page-title">池子与费率</h2>
-            <p class="page-desc">配置双池 20x 官方参考额度与模型单价表，保存后当前车队历史与实时统计立即按新规则重算。</p>
+            <h2 class="page-title">池子、规则与费率</h2>
+            <p class="page-desc">配置双池参考额度、成员分窗百分比覆写矩阵、自定义风控限额规则与模型单价表，保存后立即重算生效。</p>
           </div>
         </div>
 
         <section class="section-card">
           <div class="section-head" style="margin-top:0">
-            <h3 class="section-title">双池官方参考额度（20x）</h3>
-            <span class="card-subtitle">默认：Gemini 5h $600 / 7d $2,400 · Claude &amp; GPT 5h $25 / 7d $50</span>
+            <h3 class="section-title">双池官方参考额度与周期校准（20x）</h3>
+            <span class="card-subtitle">默认：Gemini 5h $600 / 7d $2,400 / 30d $9,600 · Claude &amp; GPT 5h $25 / 7d $50 / 30d $200</span>
           </div>
           <form id="pools-settings-form" novalidate>
             <div class="form-grid-2">
@@ -349,14 +367,18 @@
                   <span class="badge badge-gemini">Gemini 池</span>
                   <span class="card-subtitle">Gemini 系列模型共享池</span>
                 </div>
-                <div class="form-grid-2">
+                <div class="form-grid-3">
                   <div class="field">
-                    <label for="cap-gemini-5h">5 小时参考额度 (USD)</label>
+                    <label for="cap-gemini-5h">5 小时参考 ($)</label>
                     <input id="cap-gemini-5h" class="input num" type="number" step="0.5" min="1" required />
                   </div>
                   <div class="field">
-                    <label for="cap-gemini-7d">7 天周参考额度 (USD)</label>
+                    <label for="cap-gemini-7d">7 天周参考 ($)</label>
                     <input id="cap-gemini-7d" class="input num" type="number" step="1" min="1" required />
+                  </div>
+                  <div class="field">
+                    <label for="cap-gemini-30d">30 天参考 ($)</label>
+                    <input id="cap-gemini-30d" class="input num" type="number" step="1" min="0" placeholder="0=7d×4" />
                   </div>
                 </div>
                 <div class="pool-override-box">
@@ -371,7 +393,14 @@
                       <button id="btn-override-clear-gemini" class="btn btn-sm" type="button" data-override-clear="gemini">恢复默认</button>
                     </div>
                   </div>
-                  <div class="hint" style="margin-top:6px">仅作用于「7 天滚动」Gemini 池统计，历史流水完整保留；进入下周官方周期后自动失效。</div>
+                  <div class="pool-calib-tools">
+                    <span id="calib-status-gemini" class="hint" style="margin:0">历史学习基线：暂无</span>
+                    <div class="pool-override-quick-btns">
+                      <button class="btn btn-sm" type="button" data-clear-calib="gemini">清除学习值</button>
+                      <button class="btn btn-sm" type="button" data-reset-cycle="gemini" data-reset-win="7d">7d 归零</button>
+                      <button class="btn btn-sm" type="button" data-clear-reset-cycle="gemini" data-reset-win="7d">撤销归零</button>
+                    </div>
+                  </div>
                 </div>
               </article>
 
@@ -380,14 +409,18 @@
                   <span class="badge badge-claude">Claude &amp; GPT 池</span>
                   <span class="card-subtitle">Claude / OpenAI 第三方共享池</span>
                 </div>
-                <div class="form-grid-2">
+                <div class="form-grid-3">
                   <div class="field">
-                    <label for="cap-claude-5h">5 小时参考额度 (USD)</label>
+                    <label for="cap-claude-5h">5 小时参考 ($)</label>
                     <input id="cap-claude-5h" class="input num" type="number" step="0.5" min="1" required />
                   </div>
                   <div class="field">
-                    <label for="cap-claude-7d">7 天周参考额度 (USD)</label>
+                    <label for="cap-claude-7d">7 天周参考 ($)</label>
                     <input id="cap-claude-7d" class="input num" type="number" step="1" min="1" required />
+                  </div>
+                  <div class="field">
+                    <label for="cap-claude-30d">30 天参考 ($)</label>
+                    <input id="cap-claude-30d" class="input num" type="number" step="1" min="0" placeholder="0=7d×4" />
                   </div>
                 </div>
                 <div class="pool-override-box">
@@ -402,7 +435,14 @@
                       <button id="btn-override-clear-claude" class="btn btn-sm" type="button" data-override-clear="claude_gpt">恢复默认</button>
                     </div>
                   </div>
-                  <div class="hint" style="margin-top:6px">仅作用于「7 天滚动」Claude &amp; GPT 池统计，历史流水完整保留；进入下周官方周期后自动失效。</div>
+                  <div class="pool-calib-tools">
+                    <span id="calib-status-claude" class="hint" style="margin:0">历史学习基线：暂无</span>
+                    <div class="pool-override-quick-btns">
+                      <button class="btn btn-sm" type="button" data-clear-calib="claude_gpt">清除学习值</button>
+                      <button class="btn btn-sm" type="button" data-reset-cycle="claude_gpt" data-reset-win="7d">7d 归零</button>
+                      <button class="btn btn-sm" type="button" data-clear-reset-cycle="claude_gpt" data-reset-win="7d">撤销归零</button>
+                    </div>
+                  </div>
                 </div>
               </article>
             </div>
@@ -413,19 +453,89 @@
           </form>
         </section>
 
+        <!-- 成员 × 池 × 窗口百分比覆写矩阵 -->
+        <section class="card section-card">
+          <div class="card-header">
+            <div>
+              <h3 class="card-title">成员 × 池 × 窗口百分比覆写矩阵</h3>
+              <div class="card-subtitle">精细指定成员在 5h / 7d / 30d 下的个人份额上限（%），留空表示回退至成员池份额或权重均摊</div>
+            </div>
+          </div>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>成员</th>
+                  <th class="text-right">G 5h%</th>
+                  <th class="text-right">G 7d%</th>
+                  <th class="text-right">G 30d%</th>
+                  <th class="text-right">C 5h%</th>
+                  <th class="text-right">C 7d%</th>
+                  <th class="text-right">C 30d%</th>
+                  <th class="text-right">操作</th>
+                </tr>
+              </thead>
+              <tbody id="quota-matrix-tbody"></tbody>
+            </table>
+          </div>
+        </section>
+
+        <!-- 自定义风控限制规则 -->
+        <section class="card section-card">
+          <div class="card-header">
+            <div>
+              <h3 class="card-title">自定义风控限制规则（limit_rules）</h3>
+              <div class="card-subtitle">支持自然日或滚动短窗（如 15 分钟突增保护），超预警/上限时在看板高亮并通过 Telegram 告警</div>
+            </div>
+            <button id="btn-open-rule-modal" class="btn btn-primary btn-sm" type="button">+ 新增规则</button>
+          </div>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>规则名称</th>
+                  <th>适用对象</th>
+                  <th>池子</th>
+                  <th>统计窗口</th>
+                  <th>基准</th>
+                  <th class="text-right">预警 / 上限</th>
+                  <th class="text-right">冷却(分)</th>
+                  <th>状态</th>
+                  <th class="text-right">操作</th>
+                </tr>
+              </thead>
+              <tbody id="admin-rules-tbody"></tbody>
+            </table>
+          </div>
+        </section>
+
         <section class="card section-card">
           <div class="card-header">
             <div>
               <h3 class="card-title">模型定价表（model_pricing）</h3>
-              <div class="card-subtitle">单位：USD / 1M tokens（优先精确匹配，其次最长前缀匹配；仅作用于当前车队）</div>
+              <div class="card-subtitle">单位：USD / 1M tokens（优先精确匹配 exact，其次最长前缀匹配 prefix；仅作用于当前车队）</div>
             </div>
           </div>
 
+          <div class="pricing-test-bar">
+            <input id="pricing-test-input" class="input" type="text" placeholder="输入模型名测试命中规则，例如：claude-sonnet-5-5-high" />
+            <button id="btn-test-pricing-match" class="btn btn-sm" type="button">测试匹配</button>
+            <span id="pricing-test-result" class="card-subtitle"></span>
+          </div>
+
           <form id="upsert-pricing-form" class="pricing-form-box">
+            <input id="price-edit-id" type="hidden" value="" />
             <div class="form-grid-3">
               <div class="field">
                 <label for="price-pattern">模型前缀 / 名称</label>
                 <input id="price-pattern" class="input" type="text" placeholder="如 gemini-4-carbon" required />
+              </div>
+              <div class="field">
+                <label for="price-match-type">匹配方式</label>
+                <select id="price-match-type" class="select">
+                  <option value="prefix">前缀匹配（prefix）</option>
+                  <option value="exact">精确匹配（exact）</option>
+                </select>
               </div>
               <div class="field">
                 <label for="price-pool">所属配额池</label>
@@ -434,27 +544,29 @@
                   <option value="claude_gpt">Claude &amp; GPT 池</option>
                 </select>
               </div>
-              <div class="field">
-                <label for="price-note">备注说明（选填）</label>
-                <input id="price-note" class="input" type="text" placeholder="可选说明" />
-              </div>
             </div>
             <div class="form-grid-3">
-              <div class="field" style="margin-bottom:0">
+              <div class="field">
                 <label for="price-in">输入单价 ($/1M)</label>
                 <input id="price-in" class="input num" type="number" step="0.001" min="0" value="2.00" required />
               </div>
-              <div class="field" style="margin-bottom:0">
+              <div class="field">
                 <label for="price-cache">缓存读单价 ($/1M)</label>
                 <input id="price-cache" class="input num" type="number" step="0.001" min="0" value="0.10" required />
               </div>
-              <div class="field" style="margin-bottom:0">
+              <div class="field">
                 <label for="price-out">输出单价 ($/1M)</label>
-                <div class="input-row">
-                  <input id="price-out" class="input num" type="number" step="0.001" min="0" value="10.00" required />
-                  <button class="btn btn-primary" type="submit">保存单价</button>
-                </div>
+                <input id="price-out" class="input num" type="number" step="0.001" min="0" value="10.00" required />
               </div>
+            </div>
+            <div class="pricing-form-footer">
+              <input id="price-note" class="input" type="text" placeholder="备注说明（选填）" style="flex:1 1 220px" />
+              <label class="checkbox-row" style="margin:0;white-space:nowrap">
+                <input id="price-enabled" type="checkbox" checked />
+                <span>启用</span>
+              </label>
+              <button id="btn-cancel-price-edit" class="btn btn-sm hidden" type="button">取消编辑</button>
+              <button id="btn-save-price" class="btn btn-primary" type="submit">保存单价</button>
             </div>
           </form>
 
@@ -462,11 +574,13 @@
             <table>
               <thead>
                 <tr>
-                  <th>匹配前缀</th>
+                  <th>匹配模式</th>
+                  <th>方式</th>
                   <th>所属池</th>
                   <th class="text-right">输入 ($/1M)</th>
                   <th class="text-right">缓存读 ($/1M)</th>
                   <th class="text-right">输出 ($/1M)</th>
+                  <th>状态</th>
                   <th class="hide-mobile">备注</th>
                   <th class="text-right">操作</th>
                 </tr>
@@ -477,7 +591,161 @@
         </section>
       </section>
 
-      <!-- ===== 一级视图 4：车队与安全（仅站长可见） ===== -->
+      <!-- ===== 一级视图 4：通知与告警（仅站长可见） ===== -->
+      <section id="page-telegram" class="page-panel hidden" role="tabpanel" aria-labelledby="nav-tab-telegram">
+        <div class="page-head">
+          <div>
+            <h2 class="page-title">通知与告警</h2>
+            <p class="page-desc">配置当前车队的 Telegram Bot 实时风控告警、每日简报、成员个人 DM 推送与静音时段（支持热重载，无需重启服务端）。</p>
+          </div>
+          <div class="page-head-meta">
+            <button id="btn-tg-test" class="btn btn-sm" type="button">测试发送</button>
+            <button id="btn-tg-digest" class="btn btn-sm btn-primary" type="button">立即发日报</button>
+          </div>
+        </div>
+
+        <section class="card section-card">
+          <div class="card-header">
+            <div>
+              <h3 class="card-title">Telegram Bot 配置</h3>
+              <div class="card-subtitle">支持多车队共享同一 Bot Token 自动去重轮询；即使未填群聊 Chat ID，成员也可通过私聊 Bot 接收个人告警与个人日报</div>
+            </div>
+            <span id="tg-enabled-badge" class="badge badge-neutral">未启用</span>
+          </div>
+
+          <form id="tg-config-form">
+            <div class="setting-toggle-box" style="margin-bottom:14px">
+              <label class="checkbox-row">
+                <input id="tg-enabled" type="checkbox" />
+                <span><strong>启用 Telegram 通知与 Bot 指令轮询</strong>（支持 <code>/status</code>、<code>/me</code>、<code>/members</code>、<code>/official</code>、<code>/digest</code>、<code>/bind</code>、<code>/notify</code>、<code>/mute</code>）</span>
+              </label>
+              <label class="checkbox-row" style="margin-top:8px">
+                <input id="tg-allow-code-bind" type="checkbox" checked />
+                <span>允许成员私聊使用「拼车码 + 邮箱」首次自助绑定个人推送</span>
+              </label>
+            </div>
+
+            <div class="form-grid-3">
+              <div class="field">
+                <label for="tg-bot-token">Bot Token（留空或保留 *** 则不修改）</label>
+                <input id="tg-bot-token" class="input" type="password" placeholder="123456:ABC...（也可用 AGY_QUOTA_TG_BOT_TOKEN）" autocomplete="off" />
+              </div>
+              <div class="field">
+                <label for="tg-group-chat-id">群组 Chat ID（选填）</label>
+                <input id="tg-group-chat-id" class="input num" type="text" placeholder="例如：-1001234567890" />
+              </div>
+              <div class="field">
+                <label for="tg-admin-chat-id">管理员 Chat ID（选填）</label>
+                <input id="tg-admin-chat-id" class="input num" type="text" placeholder="个人 Telegram 数字 ID" />
+              </div>
+            </div>
+
+            <div class="form-grid-3">
+              <div class="field">
+                <label for="tg-warn-target">预警通知目标</label>
+                <select id="tg-warn-target" class="select">
+                  <option value="none">不发</option>
+                  <option value="admin">仅管理员</option>
+                  <option value="group">仅群组</option>
+                  <option value="both">管理员 + 群组</option>
+                </select>
+              </div>
+              <div class="field">
+                <label for="tg-critical-target">触限/紧急通知目标</label>
+                <select id="tg-critical-target" class="select">
+                  <option value="none">不发</option>
+                  <option value="admin">仅管理员</option>
+                  <option value="group">仅群组</option>
+                  <option value="both">管理员 + 群组</option>
+                </select>
+              </div>
+              <div class="field">
+                <label for="tg-digest-target">每日汇总日报目标</label>
+                <select id="tg-digest-target" class="select">
+                  <option value="none">不发</option>
+                  <option value="admin">仅管理员</option>
+                  <option value="group">仅群组</option>
+                  <option value="both">管理员 + 群组</option>
+                </select>
+              </div>
+            </div>
+
+            <div class="form-grid-3">
+              <div class="field">
+                <label for="tg-digest-hour">每日简报小时（0–23，东八区）</label>
+                <div class="input-row">
+                  <input id="tg-digest-hour" class="input num" type="number" min="0" max="23" value="22" />
+                  <label class="checkbox-row" style="margin:0;white-space:nowrap">
+                    <input id="tg-digest-enabled" type="checkbox" />
+                    <span>开启日报</span>
+                  </label>
+                </div>
+              </div>
+              <div class="field">
+                <label for="tg-gap-pct">未上报差额告警阈值 (%)</label>
+                <input id="tg-gap-pct" class="input num" type="number" step="0.5" min="1" max="100" value="15" />
+              </div>
+              <div class="field">
+                <label for="tg-pool-thresholds">池低水位告警阈值（逗号分隔 %）</label>
+                <input id="tg-pool-thresholds" class="input num" type="text" placeholder="50,20,10" value="50,20,10" />
+              </div>
+            </div>
+
+            <div class="form-grid-3">
+              <div class="field">
+                <label for="tg-silent-start">夜间静音开始小时（0–23）</label>
+                <input id="tg-silent-start" class="input num" type="number" min="0" max="23" value="23" />
+              </div>
+              <div class="field">
+                <label for="tg-silent-end">夜间静音结束小时（0–23）</label>
+                <input id="tg-silent-end" class="input num" type="number" min="0" max="23" value="8" />
+              </div>
+              <div class="field">
+                <label for="tg-mute-preset">临时静音快捷操作</label>
+                <div class="input-row">
+                  <select id="tg-mute-preset" class="select">
+                    <option value="">选择静音时长...</option>
+                    <option value="30m">静音 30 分钟</option>
+                    <option value="2h">静音 2 小时</option>
+                    <option value="12h">静音 12 小时</option>
+                    <option value="24h">静音 24 小时</option>
+                    <option value="off">立即解除静音</option>
+                  </select>
+                  <button id="btn-apply-tg-mute" class="btn btn-sm" type="button">应用</button>
+                </div>
+              </div>
+            </div>
+
+            <div class="carpool-actions-bar">
+              <button class="btn btn-primary" type="submit">保存 Telegram 配置</button>
+              <span id="tg-muted-status" class="card-subtitle">当前未手动静音</span>
+            </div>
+          </form>
+        </section>
+
+        <section class="card section-card">
+          <div class="card-header">
+            <h3 class="card-title">最近告警流水</h3>
+            <span class="card-subtitle">按时间倒序展示最近 100 条触发记录</span>
+          </div>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>时间</th>
+                  <th>级别</th>
+                  <th>规则</th>
+                  <th>标题</th>
+                  <th>详情</th>
+                </tr>
+              </thead>
+              <tbody id="admin-alerts-tbody"></tbody>
+            </table>
+          </div>
+        </section>
+      </section>
+
+      <!-- ===== 一级视图 5：车队与安全（仅站长可见） ===== -->
       <section id="page-carpool" class="page-panel hidden" role="tabpanel" aria-labelledby="nav-tab-carpool">
         <div class="page-head">
           <div>
@@ -503,11 +771,23 @@
                 <input id="setting-carpool-name" class="input" type="text" maxlength="40" placeholder="如：默认拼车车队" required />
               </div>
               <div class="field">
-                <label>当前拼车码尾号</label>
+                <label>当前拼车码（AES-256-GCM 静态加密存储）</label>
                 <div class="code-hint-row">
                   <code id="setting-carpool-code-hint" class="account-email-code">-</code>
-                  <span class="hint" style="margin:0">仅存 SHA-256 哈希，轮换后生成一次性新码</span>
+                  <button id="btn-reveal-code" class="btn btn-sm" type="button">显示</button>
+                  <button id="btn-copy-revealed-code" class="btn btn-sm" type="button">复制</button>
                 </div>
+                <div id="setting-carpool-code-note" class="hint hidden"></div>
+              </div>
+            </div>
+
+            <div class="field">
+              <label for="setting-carpool-plan-name">当前套餐名称（选填，留空则按 7d 实测容量自动推算）</label>
+              <input id="setting-carpool-plan-name" class="input" type="text" maxlength="64" placeholder="如：Google 家庭组 Ultra 20x" />
+              <div id="plan-preset-chips" class="plan-preset-row">
+                <button class="btn btn-sm" type="button" data-plan-preset="Google 家庭组 Ultra 20x">Ultra 20x</button>
+                <button class="btn btn-sm" type="button" data-plan-preset="Google AI Pro">AI Pro</button>
+                <button class="btn btn-sm" type="button" data-plan-preset="">留空自动推算</button>
               </div>
             </div>
 
@@ -578,6 +858,12 @@
             <label for="om-reset-time">官方重置时间（选填，东八区本地时间）</label>
             <input id="om-reset-time" class="input" type="datetime-local" />
             <div class="hint">选填。填入后将精确对齐 [重置时间 - 周期, 重置时间]；留空也可立即保存并按常规窗口估算。</div>
+          </div>
+          <div id="om-reset-cycle-wrap" class="setting-toggle-box hidden" style="margin-bottom:10px">
+            <label class="checkbox-row">
+              <input id="om-reset-cycle" type="checkbox" />
+              <span>同时将本周期统计起点归零至此时间（仅站长可用，适用于官方中途提前重置；历史流水不受影响）</span>
+            </label>
           </div>
           <div id="om-error" class="error-text hidden"></div>
         </div>
@@ -675,6 +961,176 @@
         <button class="btn" id="confirm-modal-cancel" type="button">取消</button>
         <button class="btn btn-danger" id="confirm-modal-ok" type="button">确认执行</button>
       </div>
+    </div>
+  </div>
+
+  <!-- 轻量单任务小弹窗 6：成员已绑定设备管理 -->
+  <div id="devices-modal" class="modal-backdrop hidden">
+    <div class="modal">
+      <div class="modal-header">
+        <h3 class="modal-title" id="devices-modal-title">成员设备管理</h3>
+        <button class="btn btn-sm" data-close-modal="devices-modal" type="button">关闭</button>
+      </div>
+      <div class="modal-body" id="devices-modal-body"></div>
+    </div>
+  </div>
+
+  <!-- 轻量单任务小弹窗 7：成员用量手动校准 -->
+  <div id="usage-adjust-modal" class="modal-backdrop hidden">
+    <div class="modal">
+      <div class="modal-header">
+        <h3 class="modal-title" id="usage-adjust-title">成员用量手动校准</h3>
+        <button class="btn btn-sm" data-close-modal="usage-adjust-modal" type="button">关闭</button>
+      </div>
+      <div class="modal-body">
+        <div id="usage-adjust-current" class="hint" style="margin-bottom:12px"></div>
+        <form id="usage-adjust-form">
+          <input id="adj-member-id" type="hidden" value="" />
+          <div class="form-grid-3">
+            <div class="field">
+              <label for="adj-pool">配额池</label>
+              <select id="adj-pool" class="select">
+                <option value="gemini">Gemini 池</option>
+                <option value="claude_gpt">Claude &amp; GPT 池</option>
+              </select>
+            </div>
+            <div class="field">
+              <label for="adj-window">统计窗口</label>
+              <select id="adj-window" class="select">
+                <option value="7d">7 天周池</option>
+                <option value="5h">5 小时池</option>
+                <option value="today">今日</option>
+              </select>
+            </div>
+            <div class="field">
+              <label for="adj-mode">校准方式</label>
+              <select id="adj-mode" class="select">
+                <option value="set_total">直接设定目标总额</option>
+                <option value="delta">增减差额 (+/-)</option>
+              </select>
+            </div>
+          </div>
+          <div class="form-grid-2">
+            <div class="field">
+              <label id="adj-amount-label" for="adj-amount">目标净消耗总额 (USD)</label>
+              <input id="adj-amount" class="input num" type="number" step="0.01" placeholder="例如：12.50" required />
+            </div>
+            <div class="field">
+              <label for="adj-note">校准原因备注（选填）</label>
+              <input id="adj-note" class="input" type="text" maxlength="120" placeholder="例如：补录离线期间未上报用量" />
+            </div>
+          </div>
+          <div id="adj-error" class="error-text hidden"></div>
+          <div style="display:flex;justify-content:flex-end;gap:8px;margin-top:8px">
+            <button id="adj-submit" class="btn btn-primary btn-sm" type="submit">写入校准记录</button>
+          </div>
+        </form>
+        <div style="margin-top:16px;border-top:1px solid var(--border);padding-top:12px">
+          <div style="font-size:13px;font-weight:700;margin-bottom:8px">历史校准流水（可单条撤销）</div>
+          <div id="adj-history-list" class="adj-history-list"></div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- 轻量单任务小弹窗 8：新增/编辑自定义限额规则 -->
+  <div id="rule-modal" class="modal-backdrop hidden">
+    <div class="modal">
+      <div class="modal-header">
+        <h3 class="modal-title" id="rule-modal-title">新增自定义风控规则</h3>
+        <button class="btn btn-sm" data-close-modal="rule-modal" type="button">关闭</button>
+      </div>
+      <form id="rule-form">
+        <input id="rule-id" type="hidden" value="" />
+        <div class="modal-body">
+          <div class="form-grid-2">
+            <div class="field">
+              <label for="rule-name">规则名称</label>
+              <input id="rule-name" class="input" type="text" maxlength="60" placeholder="例如：Claude 自然日限" required />
+            </div>
+            <div class="field">
+              <label for="rule-member">适用成员</label>
+              <select id="rule-member" class="select">
+                <option value="0">全队通用（所有成员）</option>
+              </select>
+            </div>
+          </div>
+          <div class="form-grid-3">
+            <div class="field">
+              <label for="rule-pool">配额池</label>
+              <select id="rule-pool" class="select">
+                <option value="claude_gpt">Claude &amp; GPT 池</option>
+                <option value="gemini">Gemini 池</option>
+                <option value="all">全部合并</option>
+              </select>
+            </div>
+            <div class="field">
+              <label for="rule-window-type">窗口类型</label>
+              <select id="rule-window-type" class="select">
+                <option value="calendar_day">自然日（东八区今日）</option>
+                <option value="rolling">滚动时长（自定义秒数）</option>
+              </select>
+            </div>
+            <div class="field">
+              <label for="rule-window-seconds">滚动窗口秒数</label>
+              <input id="rule-window-seconds" class="input num" type="number" min="60" max="2592000" value="900" />
+            </div>
+          </div>
+          <div class="form-grid-3">
+            <div class="field">
+              <label for="rule-basis">对比基准 (100%)</label>
+              <select id="rule-basis" class="select">
+                <option value="member_quota">成员个人配额</option>
+                <option value="pool">全队池子有效总额</option>
+              </select>
+            </div>
+            <div class="field">
+              <label for="rule-ref-window">参照周期</label>
+              <select id="rule-ref-window" class="select">
+                <option value="7d">7 天周期</option>
+                <option value="5h">5 小时周期</option>
+                <option value="30d">30 天周期</option>
+              </select>
+            </div>
+            <div class="field">
+              <label for="rule-cooldown">告警冷却（分钟）</label>
+              <input id="rule-cooldown" class="input num" type="number" min="1" max="10080" value="60" required />
+            </div>
+          </div>
+          <div class="form-grid-3">
+            <div class="field">
+              <label for="rule-warn-pct">预警阈值 (%)</label>
+              <input id="rule-warn-pct" class="input num" type="number" step="1" min="0" max="1000" value="80" required />
+            </div>
+            <div class="field">
+              <label for="rule-limit-pct">触限阈值 (%)</label>
+              <input id="rule-limit-pct" class="input num" type="number" step="1" min="0" max="1000" value="100" required />
+            </div>
+            <div class="field" style="display:flex;align-items:flex-end">
+              <label class="checkbox-row" style="margin-bottom:8px">
+                <input id="rule-enabled" type="checkbox" checked />
+                <span>启用此规则</span>
+              </label>
+            </div>
+          </div>
+          <div id="rule-error" class="error-text hidden"></div>
+        </div>
+        <div class="modal-footer">
+          <button class="btn" data-close-modal="rule-modal" type="button">取消</button>
+          <button id="rule-submit" class="btn btn-primary" type="submit">保存规则</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- 轻量单任务小弹窗 9：成员一次性 Telegram 绑定码 -->
+  <div id="tg-bind-modal" class="modal-backdrop hidden">
+    <div class="modal modal-sm">
+      <div class="modal-header">
+        <h3 class="modal-title" id="tg-bind-modal-title">成员 Telegram 绑定码</h3>
+        <button class="btn btn-sm" data-close-modal="tg-bind-modal" type="button">关闭</button>
+      </div>
+      <div class="modal-body" id="tg-bind-modal-body"></div>
     </div>
   </div>
 

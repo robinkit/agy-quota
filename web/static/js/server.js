@@ -17,7 +17,7 @@ import {
   showToast,
 } from '/static/js/utils.js?v=0.6.2';
 
-const OWNER_PAGES = ['dashboard', 'members', 'pricing', 'carpool'];
+const OWNER_PAGES = ['dashboard', 'members', 'pricing', 'telegram', 'carpool'];
 
 const POOL_FORM_CONFIGS = [
   { pool: 'gemini', prefix: 'gemini', label: 'Gemini 池' },
@@ -36,8 +36,14 @@ const state = {
   adminMembers: [],
   adminPricing: [],
   adminPools: null,
+  adminOverrides: [],
+  adminRules: [],
+  adminTelegram: null,
+  adminAlerts: [],
   pools7dSummary: null,
   editingMemberId: null,
+  revealedCode: '',
+  revealedCodeCarpoolId: 0,
   activePage: 'dashboard',
   window: '7d',
   pool: 'all',
@@ -228,9 +234,15 @@ async function loadActivePage(showFeedback = false) {
     return;
   }
   if (state.activePage === 'pricing') {
-    await Promise.all([loadDashboard(false), loadAdminPricing(), loadAdminPoolsData()]);
+    await Promise.all([loadDashboard(false), loadAdminMembers(), loadAdminPricing(), loadAdminPoolsData(), loadAdminRules()]);
     loadAdminPools();
-    if (showFeedback) showToast('池子参考额度与模型单价已刷新');
+    renderQuotaMatrix();
+    if (showFeedback) showToast('池子、规则与模型单价已刷新');
+    return;
+  }
+  if (state.activePage === 'telegram') {
+    await Promise.all([loadAdminTelegram(), loadAdminAlerts()]);
+    if (showFeedback) showToast('通知配置与告警流水已刷新');
     return;
   }
   if (state.activePage === 'carpool') {
@@ -646,6 +658,10 @@ function bindEvents() {
     }
     if (pctInput) pctInput.value = '';
     if (resetInput) resetInput.value = '';
+    const resetWrap = byId('om-reset-cycle-wrap');
+    const resetChk = byId('om-reset-cycle');
+    if (resetWrap) resetWrap.classList.toggle('hidden', !state.isOwner);
+    if (resetChk) resetChk.checked = false;
     byId('official-manual-modal')?.classList.remove('hidden');
     pctInput?.focus();
   };
@@ -696,6 +712,7 @@ function bindEvents() {
       };
       if (resetTimeISO) payload.reset_time = resetTimeISO;
       if (state.isOwner && state.carpool?.id) payload.carpool_id = state.carpool.id;
+      if (state.isOwner && byId('om-reset-cycle')?.checked) payload.reset_cycle = true;
       await apiFetch('/api/official-quotas/manual', {
         method: 'POST',
         body: JSON.stringify(payload),
@@ -770,6 +787,18 @@ function bindEvents() {
       renderAdminMembersList();
       return;
     }
+    if (act === 'devices') {
+      await openDevicesModal(m);
+      return;
+    }
+    if (act === 'adjust-usage') {
+      await openUsageAdjustModal(m);
+      return;
+    }
+    if (act === 'tg-bind-token') {
+      await openMemberTGBindModal(m);
+      return;
+    }
     if (act === 'toggle-member') {
       try {
         await apiFetch(`/api/admin/members/${m.id}`, {
@@ -833,6 +862,12 @@ function bindEvents() {
 
     const name = (form.querySelector('[name="name"]')?.value || '').trim();
     const email = (form.querySelector('[name="email"]')?.value || '').trim();
+    const note = (form.querySelector('[name="note"]')?.value || '').trim();
+    const tgUserId = (form.querySelector('[name="tg_user_id"]')?.value || '').trim();
+    const rawGemPct = (form.querySelector('[name="share_gemini_pct"]')?.value || '').trim();
+    const raw3pPct = (form.querySelector('[name="share_3p_pct"]')?.value || '').trim();
+    const shareGeminiPct = rawGemPct === '' ? -1 : Number(rawGemPct);
+    const share3pPct = raw3pPct === '' ? -1 : Number(raw3pPct);
     const shareWeight = Number(form.querySelector('[name="share_weight"]')?.value || m.share_weight);
     const role = form.querySelector('[name="role"]')?.value || m.role;
 
@@ -842,6 +877,10 @@ function bindEvents() {
         body: JSON.stringify({
           email,
           name,
+          note,
+          tg_user_id: tgUserId,
+          share_gemini_pct: Number.isFinite(shareGeminiPct) ? shareGeminiPct : -1,
+          share_3p_pct: Number.isFinite(share3pPct) ? share3pPct : -1,
           role,
           share_weight: Number.isFinite(shareWeight) && shareWeight > 0 ? shareWeight : 1.0,
           enabled: m.enabled,
@@ -891,21 +930,36 @@ function bindEvents() {
   on('upsert-pricing-form', 'submit', async (e) => {
     e.preventDefault();
     try {
-      await apiFetch('/api/admin/pricing', {
-        method: 'POST',
-        body: JSON.stringify({
-          model_pattern: (byId('price-pattern')?.value || '').trim(),
-          pool: byId('price-pool')?.value,
-          input_price: Number(byId('price-in')?.value),
-          cache_read_price: Number(byId('price-cache')?.value),
-          output_price: Number(byId('price-out')?.value),
-          note: (byId('price-note')?.value || '').trim(),
-        }),
-      });
+      const editId = (byId('price-edit-id')?.value || '').trim();
+      const body = {
+        model_pattern: (byId('price-pattern')?.value || '').trim(),
+        match_type: byId('price-match-type')?.value || 'prefix',
+        pool: byId('price-pool')?.value,
+        input_price: Number(byId('price-in')?.value),
+        cache_read_price: Number(byId('price-cache')?.value),
+        output_price: Number(byId('price-out')?.value),
+        note: (byId('price-note')?.value || '').trim(),
+        enabled: Boolean(byId('price-enabled')?.checked),
+      };
+      if (editId) {
+        await apiFetch(`/api/admin/pricing/${editId}`, { method: 'PUT', body: JSON.stringify(body) });
+      } else {
+        await apiFetch('/api/admin/pricing', { method: 'POST', body: JSON.stringify(body) });
+      }
+      resetPricingForm();
       showToast('模型单价已保存，历史与实时统计已按新单价重算');
       await loadAdminPricing();
     } catch (err) {
       showToast(err.message, true);
+    }
+  });
+
+  on('btn-cancel-price-edit', 'click', resetPricingForm);
+  on('btn-test-pricing-match', 'click', runPricingMatchTest);
+  on('pricing-test-input', 'keydown', (e) => {
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      runPricingMatchTest();
     }
   });
 
@@ -914,12 +968,17 @@ function bindEvents() {
     if (fillBtn) {
       const p = state.adminPricing.find((x) => String(x.id) === fillBtn.dataset.fillPrice);
       if (!p) return;
+      if (byId('price-edit-id')) byId('price-edit-id').value = String(p.id);
       byId('price-pattern').value = p.model_pattern;
+      if (byId('price-match-type')) byId('price-match-type').value = p.match_type === 'exact' ? 'exact' : 'prefix';
       byId('price-pool').value = p.pool;
       byId('price-in').value = p.input_price;
       byId('price-cache').value = p.cache_read_price;
       byId('price-out').value = p.output_price;
       byId('price-note').value = p.note || '';
+      if (byId('price-enabled')) byId('price-enabled').checked = p.enabled !== false;
+      byId('btn-cancel-price-edit')?.classList.remove('hidden');
+      if (byId('btn-save-price')) byId('btn-save-price').textContent = '更新单价';
       byId('price-pattern')?.focus();
       return;
     }
@@ -940,15 +999,296 @@ function bindEvents() {
     }
   });
 
+  // 清除历史学习容量 / 周期归零 / 撤销归零
+  document.querySelectorAll('button[data-clear-calib]').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      const pool = btn.dataset.clearCalib;
+      try {
+        await apiFetch(`/api/admin/pools/${pool}/calibrated-cap`, { method: 'DELETE' });
+        await Promise.all([loadAdminPoolsData(), loadDashboard(false)]);
+        loadAdminPools();
+        showToast(`已清除 ${poolLabel(pool)} 的历史实测容量学习值`);
+      } catch (err) {
+        showToast(err.message, true);
+      }
+    });
+  });
+
+  document.querySelectorAll('button[data-reset-cycle]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const pool = btn.dataset.resetCycle;
+      const win = btn.dataset.resetWin || '7d';
+      openConfirmModal({
+        title: `归零 ${poolLabel(pool)}（${win}）本周期统计`,
+        desc: '确认将该池本周期统计起点归零至当前时刻？历史流水完整保留，仅重新起算本周期用量。',
+        okText: '确认归零',
+        danger: false,
+        onConfirm: async () => {
+          await apiFetch(`/api/admin/pools/${pool}/reset-cycle`, {
+            method: 'POST',
+            body: JSON.stringify({ window: win }),
+          });
+          await Promise.all([loadAdminPoolsData(), loadDashboard(false)]);
+          loadAdminPools();
+          showToast(`已归零 ${poolLabel(pool)}（${win}）本周期统计`);
+        },
+      });
+    });
+  });
+
+  document.querySelectorAll('button[data-clear-reset-cycle]').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      const pool = btn.dataset.clearResetCycle;
+      const win = btn.dataset.resetWin || '7d';
+      try {
+        await apiFetch(`/api/admin/pools/${pool}/reset-cycle?window=${encodeURIComponent(win)}`, { method: 'DELETE' });
+        await Promise.all([loadAdminPoolsData(), loadDashboard(false)]);
+        loadAdminPools();
+        showToast(`已撤销 ${poolLabel(pool)}（${win}）的手动归零`);
+      } catch (err) {
+        showToast(err.message, true);
+      }
+    });
+  });
+
+  // 成员百分比覆写矩阵保存
+  on('quota-matrix-tbody', 'click', async (e) => {
+    const btn = e.target.closest('button[data-save-matrix-member]');
+    if (!btn) return;
+    const memberId = Number(btn.dataset.saveMatrixMember);
+    const tr = btn.closest('tr');
+    if (!tr || !memberId) return;
+    const overrides = [];
+    tr.querySelectorAll('input[data-ov-pool][data-ov-win]').forEach((inp) => {
+      const raw = String(inp.value || '').trim();
+      if (raw === '') return;
+      const val = Number(raw);
+      if (Number.isFinite(val) && val >= 0 && val <= 100) {
+        overrides.push({
+          pool: inp.dataset.ovPool,
+          window_key: inp.dataset.ovWin,
+          quota_pct: val,
+        });
+      }
+    });
+    btn.disabled = true;
+    try {
+      await apiFetch(`/api/admin/members/${memberId}/quotas`, {
+        method: 'PUT',
+        body: JSON.stringify({ overrides }),
+      });
+      await loadAdminPoolsData();
+      renderQuotaMatrix();
+      showToast('已保存该成员分窗百分比覆写');
+    } catch (err) {
+      showToast(err.message, true);
+    } finally {
+      btn.disabled = false;
+    }
+  });
+
+  // 自定义风控规则
+  on('btn-open-rule-modal', 'click', () => openRuleModal(null));
+  on('rule-window-type', 'change', () => {
+    const wt = byId('rule-window-type')?.value;
+    const secInput = byId('rule-window-seconds');
+    if (secInput) secInput.disabled = wt === 'calendar_day';
+  });
+  on('rule-form', 'submit', async (e) => {
+    e.preventDefault();
+    const errEl = byId('rule-error');
+    const submitBtn = byId('rule-submit');
+    errEl?.classList.add('hidden');
+    const id = (byId('rule-id')?.value || '').trim();
+    const payload = {
+      name: (byId('rule-name')?.value || '').trim(),
+      member_id: Number(byId('rule-member')?.value || 0),
+      pool: byId('rule-pool')?.value || 'claude_gpt',
+      window_type: byId('rule-window-type')?.value || 'calendar_day',
+      window_seconds: Number(byId('rule-window-seconds')?.value || 86400),
+      basis: byId('rule-basis')?.value || 'member_quota',
+      reference_window: byId('rule-ref-window')?.value || '7d',
+      warn_pct: Number(byId('rule-warn-pct')?.value || 80),
+      limit_pct: Number(byId('rule-limit-pct')?.value || 100),
+      cooldown_minutes: Number(byId('rule-cooldown')?.value || 60),
+      enabled: Boolean(byId('rule-enabled')?.checked),
+    };
+    if (submitBtn) submitBtn.disabled = true;
+    try {
+      if (id) {
+        await apiFetch(`/api/admin/rules/${id}`, { method: 'PUT', body: JSON.stringify(payload) });
+        showToast('风控规则已更新');
+      } else {
+        await apiFetch('/api/admin/rules', { method: 'POST', body: JSON.stringify(payload) });
+        showToast('风控规则已新增');
+      }
+      byId('rule-modal')?.classList.add('hidden');
+      await loadAdminRules();
+    } catch (err) {
+      if (errEl) {
+        errEl.textContent = err.message;
+        errEl.classList.remove('hidden');
+      }
+    } finally {
+      if (submitBtn) submitBtn.disabled = false;
+    }
+  });
+
+  on('admin-rules-tbody', 'click', (e) => {
+    const editBtn = e.target.closest('button[data-edit-rule]');
+    if (editBtn) {
+      const r = state.adminRules.find((x) => String(x.id) === editBtn.dataset.editRule);
+      if (r) openRuleModal(r);
+      return;
+    }
+    const delBtn = e.target.closest('button[data-del-rule]');
+    if (delBtn) {
+      const r = state.adminRules.find((x) => String(x.id) === delBtn.dataset.delRule);
+      openConfirmModal({
+        title: `删除风控规则「${r?.name || ''}」`,
+        desc: '确认删除该自定义限制规则？',
+        okText: '确认删除',
+        danger: true,
+        onConfirm: async () => {
+          await apiFetch(`/api/admin/rules/${delBtn.dataset.delRule}`, { method: 'DELETE' });
+          await loadAdminRules();
+          showToast('已删除风控规则');
+        },
+      });
+    }
+  });
+
+  // 成员用量校准弹窗事件
+  on('adj-mode', 'change', syncUsageAdjModeLabel);
+  on('usage-adjust-form', 'submit', async (e) => {
+    e.preventDefault();
+    const errEl = byId('adj-error');
+    const submitBtn = byId('adj-submit');
+    errEl?.classList.add('hidden');
+    const memberId = Number(byId('adj-member-id')?.value || 0);
+    const pool = byId('adj-pool')?.value || 'gemini';
+    const windowKey = byId('adj-window')?.value || '7d';
+    const mode = byId('adj-mode')?.value || 'set_total';
+    const amt = Number(byId('adj-amount')?.value);
+    const note = (byId('adj-note')?.value || '').trim();
+    if (!Number.isFinite(amt)) {
+      if (errEl) {
+        errEl.textContent = '请输入有效金额';
+        errEl.classList.remove('hidden');
+      }
+      return;
+    }
+    const body = { pool, window_key: windowKey, mode, note };
+    if (mode === 'set_total') body.target_usd = amt;
+    else body.amount_usd = amt;
+    if (submitBtn) submitBtn.disabled = true;
+    try {
+      await apiFetch(`/api/admin/members/${memberId}/usage-adjustments`, {
+        method: 'POST',
+        body: JSON.stringify(body),
+      });
+      if (byId('adj-amount')) byId('adj-amount').value = '';
+      if (byId('adj-note')) byId('adj-note').value = '';
+      showToast('用量校准记录已写入');
+      const m = state.adminMembers.find((x) => Number(x.id) === memberId);
+      if (m) await openUsageAdjustModal(m);
+      await loadDashboard(false);
+    } catch (err) {
+      if (errEl) {
+        errEl.textContent = err.message;
+        errEl.classList.remove('hidden');
+      }
+    } finally {
+      if (submitBtn) submitBtn.disabled = false;
+    }
+  });
+
+  on('adj-history-list', 'click', async (e) => {
+    const delBtn = e.target.closest('button[data-del-adj]');
+    if (!delBtn) return;
+    const adjId = Number(delBtn.dataset.delAdj);
+    const memberId = Number(byId('adj-member-id')?.value || 0);
+    delBtn.disabled = true;
+    try {
+      await apiFetch(`/api/admin/usage-adjustments/${adjId}`, { method: 'DELETE' });
+      showToast('已撤销该条校准记录');
+      const m = state.adminMembers.find((x) => Number(x.id) === memberId);
+      if (m) await openUsageAdjustModal(m);
+      await loadDashboard(false);
+    } catch (err) {
+      showToast(err.message, true);
+      delBtn.disabled = false;
+    }
+  });
+
+  // 成员设备弹窗单设备踢出
+  on('devices-modal-body', 'click', async (e) => {
+    const btn = e.target.closest('button[data-del-device]');
+    if (!btn) return;
+    const memberId = Number(btn.dataset.memberId);
+    const tokenId = Number(btn.dataset.delDevice);
+    btn.disabled = true;
+    try {
+      await apiFetch(`/api/admin/members/${memberId}/devices/${tokenId}`, { method: 'DELETE' });
+      showToast('已踢出该设备');
+      const m = state.adminMembers.find((x) => Number(x.id) === memberId);
+      if (m) await openDevicesModal(m);
+      await loadAdminMembers();
+    } catch (err) {
+      showToast(err.message, true);
+      btn.disabled = false;
+    }
+  });
+
+  // === 通知与告警 Tab 事件 ===
+  on('tg-config-form', 'submit', saveTelegramConfig);
+  on('btn-apply-tg-mute', 'click', applyTelegramMute);
+  on('btn-tg-test', 'click', async () => {
+    const btn = byId('btn-tg-test');
+    if (btn) btn.disabled = true;
+    try {
+      await apiFetch('/api/admin/telegram/test', { method: 'POST', body: '{}' });
+      showToast('Telegram 测试消息发送成功');
+    } catch (err) {
+      showToast(err.message, true);
+    } finally {
+      if (btn) btn.disabled = false;
+    }
+  });
+  on('btn-tg-digest', 'click', async () => {
+    const btn = byId('btn-tg-digest');
+    if (btn) btn.disabled = true;
+    try {
+      await apiFetch('/api/admin/telegram/digest', { method: 'POST', body: '{}' });
+      showToast('已触发发送今日汇总简报');
+      await loadAdminAlerts();
+    } catch (err) {
+      showToast(err.message, true);
+    } finally {
+      if (btn) btn.disabled = false;
+    }
+  });
+
   // === 车队与安全 Tab 事件 ===
+  on('plan-preset-chips', 'click', (e) => {
+    const btn = e.target.closest('button[data-plan-preset]');
+    if (!btn) return;
+    const input = byId('setting-carpool-plan-name');
+    if (input) input.value = btn.dataset.planPreset || '';
+  });
+
+  on('btn-reveal-code', 'click', toggleRevealCarpoolCode);
+  on('btn-copy-revealed-code', 'click', copyCarpoolCode);
+
   on('carpool-settings-form', 'submit', async (e) => {
     e.preventDefault();
     try {
       const name = (byId('setting-carpool-name')?.value || '').trim();
+      const planName = (byId('setting-carpool-plan-name')?.value || '').trim();
       const strict = Boolean(byId('setting-strict-match')?.checked);
       const res = await apiFetch('/api/carpool/settings', {
         method: 'PUT',
-        body: JSON.stringify({ name, strict_account_match: strict }),
+        body: JSON.stringify({ name, plan_name: planName, strict_account_match: strict }),
       });
       if (res.carpool) state.carpool = res.carpool;
       renderCarpoolMgmtPage();
@@ -1137,6 +1477,9 @@ async function loadAdminPoolsData() {
     if (poolsRes?.pool_settings) {
       state.adminPools = poolsRes.pool_settings;
     }
+    if (Array.isArray(poolsRes?.overrides)) {
+      state.adminOverrides = poolsRes.overrides;
+    }
     if (dash7d?.team?.pools) {
       state.pools7dSummary = dash7d.team.pools;
     }
@@ -1156,6 +1499,7 @@ function syncPoolOverrideClearBtn(prefix) {
 function validatePoolDraft({ pool, prefix, label }) {
   const cap5hEl = byId(`cap-${prefix}-5h`);
   const cap7dEl = byId(`cap-${prefix}-7d`);
+  const cap30dEl = byId(`cap-${prefix}-30d`);
   const overrideEl = byId(`override-${prefix}-input`);
 
   const raw5h = (cap5hEl?.value || '').trim();
@@ -1202,6 +1546,15 @@ function validatePoolDraft({ pool, prefix, label }) {
     }
   }
 
+  const raw30d = (cap30dEl?.value || '').trim();
+  const cap30d = raw30d === '' ? 0 : Number(raw30d);
+  if (!Number.isFinite(cap30d) || cap30d < 0) {
+    return {
+      error: `${label} 30 天参考额度不能为负`,
+      focusEl: cap30dEl,
+    };
+  }
+
   return {
     pool,
     prefix,
@@ -1209,6 +1562,7 @@ function validatePoolDraft({ pool, prefix, label }) {
     payload: {
       cap_5h_usd: cap5h,
       cap_7d_usd: cap7d,
+      cap_30d_usd: cap30d,
       cycle_start_override: overrideISO,
     },
   };
@@ -1410,10 +1764,24 @@ function renderPoolSummaryCard(poolKey, ps, badgeCls, badgeText, fillCls, displa
         ? '已用≥5%自动反推'
         : '填入剩余%即反推';
 
-  const cycleOverrideBadge =
-    p.cycle_start_is_override && p.effective_cycle_start
-      ? `<div class="pool-meta-badges"><span class="badge badge-cycle-override num" title="站长手动校准本周期起算时间，仅影响 7 天滚动统计">自 ${escapeHTML(fmtMonthDayTime(p.effective_cycle_start))} 起算</span></div>`
-      : '';
+  const metaBadges = [];
+  if (p.cycle_start_is_override && p.effective_cycle_start) {
+    metaBadges.push(`<span class="badge badge-cycle-override num" title="站长手动校准本周期起算时间，仅影响 7 天滚动统计">自 ${escapeHTML(fmtMonthDayTime(p.effective_cycle_start))} 起算</span>`);
+  }
+  if (p.cycle_reset_at) {
+    const reasonText = p.cycle_reset_reason === 'manual' ? '手动归零' : '官方自动重置';
+    metaBadges.push(`<span class="badge badge-ok num" title="统计起点已对齐至本次重置时刻">${reasonText} ${escapeHTML(fmtMonthDayTime(p.cycle_reset_at))}</span>`);
+  }
+  if (Number(p.unreported_gap_pct || 0) > 15) {
+    metaBadges.push(`<span class="badge badge-warn num" title="官方新增已用与全队同段上报占比存在较大差额，建议排查离线设备">未上报差额 ${fmtPct(p.unreported_gap_pct)}</span>`);
+  }
+  if (Math.abs(Number(p.manual_adjustment_usd || 0)) >= 0.005) {
+    const a = Number(p.manual_adjustment_usd);
+    metaBadges.push(`<span class="badge badge-neutral num">含校准 ${a > 0 ? '+' : '-'}${fmtUSD(Math.abs(a))}</span>`);
+  }
+  const cycleOverrideBadge = metaBadges.length
+    ? `<div class="pool-meta-badges">${metaBadges.join('')}</div>`
+    : '';
 
   const sourceHint = hasOfficial
     ? isLowSample
@@ -1464,6 +1832,18 @@ function renderPoolSummaryCard(poolKey, ps, badgeCls, badgeText, fillCls, displa
 
 function renderDashboard(data) {
   const { team, members, models, unconfigured_models, trend } = data;
+
+  const planBadge = byId('topbar-plan-badge');
+  if (planBadge) {
+    const pname = String(data.plan_name || data.carpool?.plan_name || '').trim();
+    if (pname) {
+      planBadge.textContent = pname;
+      planBadge.classList.remove('hidden');
+    } else {
+      planBadge.textContent = '';
+      planBadge.classList.add('hidden');
+    }
+  }
 
   // 未配置单价提醒
   const banner = byId('unconfigured-banner');
@@ -1674,6 +2054,22 @@ function renderAdminMembersList() {
               <option value="captain" ${m.role === 'captain' ? 'selected' : ''}>车主</option>
             </select>
           </div>
+          <div class="field">
+            <label>成员备注</label>
+            <input class="input" name="note" type="text" maxlength="100" value="${escapeHTML(m.note || '')}" placeholder="可选备注" />
+          </div>
+          <div class="field">
+            <label>Telegram ID</label>
+            <input class="input num" name="tg_user_id" type="text" maxlength="32" value="${escapeHTML(m.tg_user_id || '')}" placeholder="个人 TG 数字 ID" />
+          </div>
+          <div class="field">
+            <label>Gemini 份额%</label>
+            <input class="input num" name="share_gemini_pct" type="number" step="0.1" min="-1" max="100" value="${Number(m.share_gemini_pct ?? -1) >= 0 ? Number(m.share_gemini_pct) : ''}" placeholder="留空按权重" />
+          </div>
+          <div class="field">
+            <label>Claude/GPT 份额%</label>
+            <input class="input num" name="share_3p_pct" type="number" step="0.1" min="-1" max="100" value="${Number(m.share_3p_pct ?? -1) >= 0 ? Number(m.share_3p_pct) : ''}" placeholder="留空按权重" />
+          </div>
           <div class="mgmt-inline-edit-btns">
             <button class="btn btn-primary btn-sm" type="submit">保存</button>
             <button class="btn btn-sm" type="button" data-act="cancel-edit" data-id="${m.id}">取消</button>
@@ -1690,6 +2086,7 @@ function renderAdminMembersList() {
               <span class="mgmt-member-name">${escapeHTML(m.name)}</span>
               ${m.role === 'captain' ? '<span class="badge badge-gemini">车主</span>' : '<span class="badge badge-neutral">成员</span>'}
               ${m.enabled ? '<span class="badge badge-ok">启用</span>' : '<span class="badge badge-danger">已禁用</span>'}
+              ${m.tg_user_id ? `<span class="badge badge-ok num">TG:${escapeHTML(m.tg_user_id)}</span>` : ''}
               ${renderHeartbeatBadge(hbStatus, m.last_heartbeat_at)}
               ${matchBadge}
             </div>
@@ -1697,14 +2094,20 @@ function renderAdminMembersList() {
               <span class="account-email-code">${escapeHTML(m.email || '未填邮箱（历史成员）')}</span>
               <span class="badge badge-neutral num">${Number(m.device_count || 0)} 台设备</span>
               <span class="badge badge-neutral num">权重 ${Number(m.share_weight).toFixed(1)}</span>
+              ${Number(m.share_gemini_pct ?? -1) >= 0 ? `<span class="badge badge-gemini num">G ${Number(m.share_gemini_pct).toFixed(1)}%</span>` : ''}
+              ${Number(m.share_3p_pct ?? -1) >= 0 ? `<span class="badge badge-claude num">C ${Number(m.share_3p_pct).toFixed(1)}%</span>` : ''}
               ${filteredNum > 0 ? `<span class="badge badge-warn num">已跳过 ${filteredNum} 笔他号</span>` : ''}
+              ${m.note ? `<span>${escapeHTML(m.note)}</span>` : ''}
               ${m.agent_os ? `<span>${escapeHTML(m.agent_os)}</span>` : ''}
             </div>
           </div>
           <div class="mgmt-member-actions">
             <button class="btn btn-sm" data-act="open-edit" data-id="${m.id}" type="button">${isEditing ? '收起' : '编辑'}</button>
+            <button class="btn btn-sm" data-act="devices" data-id="${m.id}" type="button">设备</button>
+            <button class="btn btn-sm" data-act="adjust-usage" data-id="${m.id}" type="button">用量校准</button>
+            <button class="btn btn-sm" data-act="tg-bind-token" data-id="${m.id}" type="button">TG 码</button>
             <button class="btn btn-sm" data-act="toggle-member" data-id="${m.id}" type="button">${m.enabled ? '禁用' : '启用'}</button>
-            <button class="btn btn-sm btn-warn" data-act="reset-token" data-id="${m.id}" type="button">吊销设备</button>
+            <button class="btn btn-sm btn-warn" data-act="reset-token" data-id="${m.id}" type="button">吊销全部</button>
             <button class="btn btn-sm btn-danger" data-act="delete-member" data-id="${m.id}" type="button">移出</button>
           </div>
         </div>
@@ -1714,7 +2117,44 @@ function renderAdminMembersList() {
   }).join('');
 }
 
-/* ===== 一级页面 3：池子与费率 ===== */
+/* ===== 一级页面 3：池子、规则与费率 ===== */
+function resetPricingForm() {
+  if (byId('price-edit-id')) byId('price-edit-id').value = '';
+  if (byId('price-pattern')) byId('price-pattern').value = '';
+  if (byId('price-match-type')) byId('price-match-type').value = 'prefix';
+  if (byId('price-pool')) byId('price-pool').value = 'gemini';
+  if (byId('price-in')) byId('price-in').value = '2.00';
+  if (byId('price-cache')) byId('price-cache').value = '0.10';
+  if (byId('price-out')) byId('price-out').value = '10.00';
+  if (byId('price-note')) byId('price-note').value = '';
+  if (byId('price-enabled')) byId('price-enabled').checked = true;
+  byId('btn-cancel-price-edit')?.classList.add('hidden');
+  if (byId('btn-save-price')) byId('btn-save-price').textContent = '保存单价';
+}
+
+function runPricingMatchTest() {
+  const input = (byId('pricing-test-input')?.value || '').trim().toLowerCase();
+  const outEl = byId('pricing-test-result');
+  if (!outEl) return;
+  if (!input) {
+    outEl.textContent = '请输入模型名称';
+    return;
+  }
+  const active = (state.adminPricing || []).filter((p) => p.enabled !== false);
+  let matched = active.find((p) => p.match_type === 'exact' && String(p.model_pattern || '').toLowerCase() === input);
+  if (!matched) {
+    const prefixes = active
+      .filter((p) => p.match_type !== 'exact' && input.startsWith(String(p.model_pattern || '').toLowerCase()))
+      .sort((a, b) => String(b.model_pattern || '').length - String(a.model_pattern || '').length);
+    matched = prefixes[0];
+  }
+  if (matched) {
+    outEl.textContent = `命中 [${matched.match_type === 'exact' ? '精确' : '前缀'}] ${matched.model_pattern} · ${poolLabel(matched.pool)} · $${Number(matched.input_price).toFixed(2)} / $${Number(matched.cache_read_price).toFixed(3)} / $${Number(matched.output_price).toFixed(2)}`;
+  } else {
+    outEl.textContent = '未命中任何已启用规则（将按兜底单价 $2.00 / $0.10 / $10.00 估算）';
+  }
+}
+
 async function loadAdminPricing() {
   try {
     const res = await apiFetch('/api/admin/pricing');
@@ -1722,25 +2162,254 @@ async function loadAdminPricing() {
     const tbody = byId('admin-pricing-tbody');
     if (!tbody) return;
     if (!state.adminPricing.length) {
-      tbody.innerHTML = '<tr><td colspan="7" class="empty-state">暂无模型单价配置</td></tr>';
+      tbody.innerHTML = '<tr><td colspan="9" class="empty-state">暂无模型单价配置</td></tr>';
       return;
     }
-    tbody.innerHTML = state.adminPricing.map((p) => `
-      <tr>
-        <td><code>${escapeHTML(p.model_pattern)}</code></td>
-        <td><span class="badge ${poolBadgeClass(p.pool)}">${escapeHTML(poolLabel(p.pool))}</span></td>
-        <td class="text-right num">$${Number(p.input_price).toFixed(3)}</td>
-        <td class="text-right num">$${Number(p.cache_read_price).toFixed(3)}</td>
-        <td class="text-right num">$${Number(p.output_price).toFixed(3)}</td>
-        <td class="hide-mobile"><span class="card-subtitle">${escapeHTML(p.note || '-')}</span></td>
-        <td class="text-right" style="white-space:nowrap">
-          <button class="btn btn-sm" data-fill-price="${p.id}" type="button">编辑</button>
-          <button class="btn btn-sm btn-danger" data-del-price="${p.id}" type="button">删除</button>
-        </td>
-      </tr>
-    `).join('');
+    tbody.innerHTML = state.adminPricing.map((p) => {
+      const enabled = p.enabled !== false;
+      const mt = p.match_type === 'exact' ? '精确' : '前缀';
+      return `
+        <tr>
+          <td><code>${escapeHTML(p.model_pattern)}</code></td>
+          <td><span class="badge badge-neutral">${mt}</span></td>
+          <td><span class="badge ${poolBadgeClass(p.pool)}">${escapeHTML(poolLabel(p.pool))}</span></td>
+          <td class="text-right num">$${Number(p.input_price).toFixed(3)}</td>
+          <td class="text-right num">$${Number(p.cache_read_price).toFixed(3)}</td>
+          <td class="text-right num">$${Number(p.output_price).toFixed(3)}</td>
+          <td>${enabled ? '<span class="badge badge-ok">启用</span>' : '<span class="badge badge-neutral">禁用</span>'}</td>
+          <td class="hide-mobile" style="max-width:220px;white-space:normal;word-break:break-word"><span class="card-subtitle">${escapeHTML(p.note || '-')}</span></td>
+          <td class="text-right" style="white-space:nowrap">
+            <button class="btn btn-sm" data-fill-price="${p.id}" type="button">编辑</button>
+            <button class="btn btn-sm btn-danger" data-del-price="${p.id}" type="button">删除</button>
+          </td>
+        </tr>
+      `;
+    }).join('');
   } catch (err) {
     showToast(err.message, true);
+  }
+}
+
+function renderQuotaMatrix() {
+  const tbody = byId('quota-matrix-tbody');
+  if (!tbody) return;
+  const members = (state.adminMembers || []).filter((m) => m.enabled);
+  if (!members.length) {
+    tbody.innerHTML = '<tr><td colspan="8" class="empty-state">暂无启用成员</td></tr>';
+    return;
+  }
+  const ovMap = new Map();
+  for (const o of state.adminOverrides || []) {
+    ovMap.set(`${o.member_id}|${o.pool}|${o.window_key}`, o.quota_pct);
+  }
+  const cols = [
+    ['gemini', '5h'], ['gemini', '7d'], ['gemini', '30d'],
+    ['claude_gpt', '5h'], ['claude_gpt', '7d'], ['claude_gpt', '30d'],
+  ];
+  tbody.innerHTML = members.map((m) => {
+    const inputs = cols.map(([pool, win]) => {
+      const key = `${m.id}|${pool}|${win}`;
+      const val = ovMap.has(key) ? ovMap.get(key) : '';
+      return `<td class="text-right"><input class="input matrix-input num" type="number" step="0.5" min="0" max="100" data-ov-pool="${pool}" data-ov-win="${win}" value="${escapeHTML(val)}" placeholder="-" /></td>`;
+    }).join('');
+    return `
+      <tr>
+        <td><strong>${escapeHTML(m.name)}</strong><div class="card-subtitle">${escapeHTML(m.email || '')}</div></td>
+        ${inputs}
+        <td class="text-right"><button class="btn btn-sm btn-primary" type="button" data-save-matrix-member="${m.id}">保存</button></td>
+      </tr>
+    `;
+  }).join('');
+}
+
+async function loadAdminRules() {
+  try {
+    const res = await apiFetch('/api/admin/rules');
+    state.adminRules = Array.isArray(res.rules) ? res.rules : [];
+    renderAdminRules();
+  } catch (err) {
+    showToast(err.message, true);
+  }
+}
+
+function formatRuleWindowLabel(r) {
+  if (r.window_type === 'calendar_day') return '自然日（今日）';
+  const sec = Number(r.window_seconds || 0);
+  if (sec >= 86400 && sec % 86400 === 0) return `滚动 ${sec / 86400} 天`;
+  if (sec >= 3600 && sec % 3600 === 0) return `滚动 ${sec / 3600} 小时`;
+  if (sec >= 60 && sec % 60 === 0) return `滚动 ${sec / 60} 分钟`;
+  return `滚动 ${sec} 秒`;
+}
+
+function renderAdminRules() {
+  const tbody = byId('admin-rules-tbody');
+  if (!tbody) return;
+  if (!state.adminRules.length) {
+    tbody.innerHTML = '<tr><td colspan="9" class="empty-state">暂无自定义风控规则</td></tr>';
+    return;
+  }
+  const memberMap = new Map((state.adminMembers || []).map((m) => [Number(m.id), m.name]));
+  tbody.innerHTML = state.adminRules.map((r) => {
+    const targetName = Number(r.member_id || 0) > 0 ? (memberMap.get(Number(r.member_id)) || `成员 #${r.member_id}`) : '全队通用';
+    const basisText = (r.basis === 'pool' ? '全队池额' : '个人配额') + ` (${r.reference_window || '7d'})`;
+    return `
+      <tr>
+        <td><strong>${escapeHTML(r.name)}</strong></td>
+        <td>${escapeHTML(targetName)}</td>
+        <td><span class="badge ${poolBadgeClass(r.pool)}">${escapeHTML(poolLabel(r.pool))}</span></td>
+        <td class="num">${escapeHTML(formatRuleWindowLabel(r))}</td>
+        <td>${escapeHTML(basisText)}</td>
+        <td class="text-right num">${Number(r.warn_pct)}% / ${Number(r.limit_pct)}%</td>
+        <td class="text-right num">${Number(r.cooldown_minutes)}</td>
+        <td>${r.enabled ? '<span class="badge badge-ok">启用</span>' : '<span class="badge badge-neutral">停用</span>'}</td>
+        <td class="text-right" style="white-space:nowrap">
+          <button class="btn btn-sm" type="button" data-edit-rule="${r.id}">编辑</button>
+          <button class="btn btn-sm btn-danger" type="button" data-del-rule="${r.id}">删除</button>
+        </td>
+      </tr>
+    `;
+  }).join('');
+}
+
+function openRuleModal(rule) {
+  byId('rule-error')?.classList.add('hidden');
+  const sel = byId('rule-member');
+  if (sel) {
+    const opts = ['<option value="0">全队通用（所有成员）</option>'];
+    for (const m of state.adminMembers || []) {
+      opts.push(`<option value="${m.id}">${escapeHTML(m.name)} (${escapeHTML(m.email || '')})</option>`);
+    }
+    sel.innerHTML = opts.join('');
+  }
+  byId('rule-modal-title').textContent = rule ? '编辑自定义风控规则' : '新增自定义风控规则';
+  byId('rule-id').value = rule ? String(rule.id) : '';
+  byId('rule-name').value = rule ? rule.name : '';
+  byId('rule-member').value = rule ? String(rule.member_id || 0) : '0';
+  byId('rule-pool').value = rule ? rule.pool : 'claude_gpt';
+  byId('rule-window-type').value = rule ? rule.window_type : 'calendar_day';
+  byId('rule-window-seconds').value = rule ? String(rule.window_seconds || 900) : '900';
+  byId('rule-window-seconds').disabled = (rule ? rule.window_type : 'calendar_day') === 'calendar_day';
+  byId('rule-basis').value = rule ? rule.basis : 'member_quota';
+  byId('rule-ref-window').value = rule ? (rule.reference_window || '7d') : '7d';
+  byId('rule-warn-pct').value = rule ? String(rule.warn_pct) : '80';
+  byId('rule-limit-pct').value = rule ? String(rule.limit_pct) : '100';
+  byId('rule-cooldown').value = rule ? String(rule.cooldown_minutes || 60) : '60';
+  byId('rule-enabled').checked = rule ? Boolean(rule.enabled) : true;
+  byId('rule-modal')?.classList.remove('hidden');
+}
+
+async function openDevicesModal(m) {
+  byId('devices-modal-title').textContent = `成员设备管理 · ${m.name}`;
+  const body = byId('devices-modal-body');
+  if (body) body.innerHTML = '<div class="hint">正在加载已绑定设备...</div>';
+  byId('devices-modal')?.classList.remove('hidden');
+  try {
+    const res = await apiFetch(`/api/admin/members/${m.id}/devices`);
+    const devs = Array.isArray(res.devices) ? res.devices : [];
+    if (!devs.length) {
+      body.innerHTML = '<div class="empty-state">该成员暂无已绑定设备记录</div>';
+      return;
+    }
+    body.innerHTML = devs.map((d) => `
+      <div class="device-row">
+        <div>
+          <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
+            <strong>${escapeHTML(d.client_type || d.label || 'go')}</strong>
+            <code class="account-email-code">${escapeHTML(d.token_prefix || '')}</code>
+            ${d.device_id ? `<span class="badge badge-neutral num">ID:${escapeHTML(d.device_id.slice(0, 8))}</span>` : ''}
+            ${d.agent_os ? `<span class="badge badge-neutral">${escapeHTML(d.agent_os)}</span>` : ''}
+          </div>
+          <div class="card-subtitle" style="margin-top:4px">
+            版本：${escapeHTML(d.agent_version || '-')} · 最近活跃：${escapeHTML(d.last_used_at ? fmtTimeShort(d.last_used_at) : '未知')}
+          </div>
+        </div>
+        <button class="btn btn-sm btn-danger" type="button" data-member-id="${m.id}" data-del-device="${d.id}">踢出设备</button>
+      </div>
+    `).join('');
+  } catch (err) {
+    if (body) body.innerHTML = `<div class="error-text">${escapeHTML(err.message)}</div>`;
+  }
+}
+
+function syncUsageAdjModeLabel() {
+  const mode = byId('adj-mode')?.value || 'set_total';
+  const lbl = byId('adj-amount-label');
+  if (lbl) {
+    lbl.textContent = mode === 'set_total' ? '目标净消耗总额 (USD)' : '增减差额 USD（正数加，负数减）';
+  }
+}
+
+async function openUsageAdjustModal(m) {
+  byId('usage-adjust-title').textContent = `成员用量校准 · ${m.name}`;
+  byId('adj-member-id').value = String(m.id);
+  byId('adj-error')?.classList.add('hidden');
+  syncUsageAdjModeLabel();
+  const curEl = byId('usage-adjust-current');
+  const listEl = byId('adj-history-list');
+  if (curEl) curEl.textContent = '正在读取当前窗口净消耗基准...';
+  if (listEl) listEl.innerHTML = '';
+  byId('usage-adjust-modal')?.classList.remove('hidden');
+  try {
+    const res = await apiFetch(`/api/admin/members/${m.id}/usage-adjustments`);
+    const cs = res.current_spent || {};
+    const g = cs.gemini || {};
+    const c = cs.claude_gpt || {};
+    if (curEl) {
+      curEl.textContent = `当前净消耗 — Gemini：7d ${fmtUSD(g['7d'])} / 5h ${fmtUSD(g['5h'])} / 今日 ${fmtUSD(g.today)} · Claude/GPT：7d ${fmtUSD(c['7d'])} / 5h ${fmtUSD(c['5h'])} / 今日 ${fmtUSD(c.today)}`;
+    }
+    const adjs = Array.isArray(res.adjustments) ? res.adjustments : [];
+    if (!adjs.length) {
+      listEl.innerHTML = '<div class="hint">暂无历史校准记录</div>';
+      return;
+    }
+    listEl.innerHTML = adjs.map((a) => {
+      const sign = Number(a.amount_usd) >= 0 ? '+' : '-';
+      return `
+        <div class="adj-history-row">
+          <div>
+            <span class="badge ${poolBadgeClass(a.pool)}">${escapeHTML(poolLabel(a.pool))}</span>
+            <strong class="num" style="margin-left:6px">${sign}${fmtUSD(Math.abs(Number(a.amount_usd)))}</strong>
+            <span class="card-subtitle" style="margin-left:6px">${escapeHTML(fmtTimeShort(a.effective_at))}</span>
+            ${a.note ? `<div class="card-subtitle" style="margin-top:2px">${escapeHTML(a.note)}</div>` : ''}
+          </div>
+          <button class="btn btn-sm btn-danger" type="button" data-del-adj="${a.id}">撤销</button>
+        </div>
+      `;
+    }).join('');
+  } catch (err) {
+    if (curEl) curEl.textContent = `读取失败：${err.message}`;
+  }
+}
+
+async function openMemberTGBindModal(m) {
+  byId('tg-bind-modal-title').textContent = `生成 Telegram 绑定码 · ${m.name}`;
+  const body = byId('tg-bind-modal-body');
+  if (body) body.innerHTML = '<div class="hint">正在生成一次性绑定码...</div>';
+  byId('tg-bind-modal')?.classList.remove('hidden');
+  try {
+    const res = await apiFetch(`/api/admin/members/${m.id}/tg-bind-token`, { method: 'POST', body: '{}' });
+    const cmd = res.manual_command || `/bind ${res.bind_token}`;
+    const linkHtml = res.deep_link
+      ? `<div style="margin-top:8px"><a class="btn btn-sm btn-primary" href="${escapeHTML(res.deep_link)}" target="_blank" rel="noopener noreferrer">一键打开 Telegram 绑定 ↗</a></div>`
+      : '';
+    body.innerHTML = `
+      <div class="card-subtitle">有效期 10 分钟，仅可使用一次。请让队友在 Telegram 中私聊 Bot 发送下方指令：</div>
+      <div class="tg-bind-code-box">${escapeHTML(cmd)}</div>
+      <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">
+        <button class="btn btn-sm" type="button" id="btn-copy-member-tg-cmd">复制绑定指令</button>
+        ${linkHtml}
+      </div>
+    `;
+    byId('btn-copy-member-tg-cmd')?.addEventListener('click', async () => {
+      try {
+        await navigator.clipboard.writeText(cmd);
+        showToast('已复制绑定指令');
+      } catch {
+        showToast('请手动选中复制');
+      }
+    });
+  } catch (err) {
+    if (body) body.innerHTML = `<div class="error-text">${escapeHTML(err.message)}</div>`;
   }
 }
 
@@ -1775,20 +2444,195 @@ function renderPoolOverrideControl(poolKey, prefix, setting, summary7d) {
 function loadAdminPools() {
   const ps = state.adminPools || state.dashboard?.pool_settings || {};
   const pools7d = state.pools7dSummary || (state.dashboard?.window === '7d' ? state.dashboard?.team?.pools : null) || {};
+  const formatCalibText = (s) => {
+    const c5 = Number(s?.cap_5h_calibrated || 0);
+    const c7 = Number(s?.cap_7d_calibrated || 0);
+    if (c5 <= 0 && c7 <= 0) return '历史学习基线：暂无';
+    return `历史学习基线：5h ${c5 > 0 ? fmtUSD(c5) : '-'} / 7d ${c7 > 0 ? fmtUSD(c7) : '-'}`;
+  };
   if (ps.gemini) {
     if (byId('cap-gemini-5h')) byId('cap-gemini-5h').value = ps.gemini.cap_5h_usd;
     if (byId('cap-gemini-7d')) byId('cap-gemini-7d').value = ps.gemini.cap_7d_usd;
+    if (byId('cap-gemini-30d')) byId('cap-gemini-30d').value = ps.gemini.cap_30d_usd || '';
+    if (byId('calib-status-gemini')) byId('calib-status-gemini').textContent = formatCalibText(ps.gemini);
   }
   renderPoolOverrideControl('gemini', 'gemini', ps.gemini, pools7d.gemini);
 
   if (ps.claude_gpt) {
     if (byId('cap-claude-5h')) byId('cap-claude-5h').value = ps.claude_gpt.cap_5h_usd;
     if (byId('cap-claude-7d')) byId('cap-claude-7d').value = ps.claude_gpt.cap_7d_usd;
+    if (byId('cap-claude-30d')) byId('cap-claude-30d').value = ps.claude_gpt.cap_30d_usd || '';
+    if (byId('calib-status-claude')) byId('calib-status-claude').textContent = formatCalibText(ps.claude_gpt);
   }
   renderPoolOverrideControl('claude_gpt', 'claude', ps.claude_gpt, pools7d.claude_gpt);
 }
 
-/* ===== 一级页面 4：车队与安全 ===== */
+/* ===== 一级页面 4：通知与告警 ===== */
+async function loadAdminTelegram() {
+  try {
+    const res = await apiFetch('/api/admin/telegram');
+    const cfg = res.telegram || {};
+    state.adminTelegram = cfg;
+    if (byId('tg-enabled')) byId('tg-enabled').checked = Boolean(cfg.enabled);
+    if (byId('tg-allow-code-bind')) byId('tg-allow-code-bind').checked = cfg.allow_member_code_bind !== false;
+    if (byId('tg-bot-token')) byId('tg-bot-token').value = cfg.bot_token || '';
+    if (byId('tg-group-chat-id')) byId('tg-group-chat-id').value = cfg.group_chat_id || '';
+    if (byId('tg-admin-chat-id')) byId('tg-admin-chat-id').value = cfg.admin_chat_id || '';
+    if (byId('tg-warn-target')) byId('tg-warn-target').value = cfg.notify_warn_target || 'admin';
+    if (byId('tg-critical-target')) byId('tg-critical-target').value = cfg.notify_critical_target || 'both';
+    if (byId('tg-digest-target')) byId('tg-digest-target').value = cfg.notify_digest_target || 'group';
+    if (byId('tg-digest-enabled')) byId('tg-digest-enabled').checked = Boolean(cfg.digest_enabled);
+    if (byId('tg-digest-hour')) byId('tg-digest-hour').value = String(cfg.digest_hour ?? 22);
+    if (byId('tg-gap-pct')) byId('tg-gap-pct').value = String(cfg.gap_alert_pct ?? 15);
+    if (byId('tg-pool-thresholds')) byId('tg-pool-thresholds').value = cfg.pool_low_thresholds || '50,20,10';
+    if (byId('tg-silent-start')) byId('tg-silent-start').value = String(cfg.silent_start_hour ?? 23);
+    if (byId('tg-silent-end')) byId('tg-silent-end').value = String(cfg.silent_end_hour ?? 8);
+    const badge = byId('tg-enabled-badge');
+    if (badge) {
+      badge.className = cfg.enabled ? 'badge badge-ok' : 'badge badge-neutral';
+      badge.textContent = cfg.enabled ? '已启用' : '未启用';
+    }
+    const muteStatus = byId('tg-muted-status');
+    if (muteStatus) {
+      muteStatus.textContent = cfg.muted_until ? `当前静音至：${fmtTimeShort(cfg.muted_until)}` : '当前未手动静音';
+    }
+  } catch (err) {
+    showToast(err.message, true);
+  }
+}
+
+async function saveTelegramConfig(e) {
+  e.preventDefault();
+  try {
+    const payload = {
+      enabled: Boolean(byId('tg-enabled')?.checked),
+      allow_member_code_bind: Boolean(byId('tg-allow-code-bind')?.checked),
+      bot_token: (byId('tg-bot-token')?.value || '').trim(),
+      group_chat_id: (byId('tg-group-chat-id')?.value || '').trim(),
+      admin_chat_id: (byId('tg-admin-chat-id')?.value || '').trim(),
+      notify_warn_target: byId('tg-warn-target')?.value || 'admin',
+      notify_critical_target: byId('tg-critical-target')?.value || 'both',
+      notify_digest_target: byId('tg-digest-target')?.value || 'group',
+      digest_enabled: Boolean(byId('tg-digest-enabled')?.checked),
+      digest_hour: Number(byId('tg-digest-hour')?.value || 22),
+      gap_alert_pct: Number(byId('tg-gap-pct')?.value || 15),
+      pool_low_thresholds: (byId('tg-pool-thresholds')?.value || '50,20,10').trim(),
+      silent_start_hour: Number(byId('tg-silent-start')?.value || 23),
+      silent_end_hour: Number(byId('tg-silent-end')?.value || 8),
+    };
+    await apiFetch('/api/admin/telegram', { method: 'PUT', body: JSON.stringify(payload) });
+    showToast('Telegram 配置已保存并热重载');
+    await loadAdminTelegram();
+  } catch (err) {
+    showToast(err.message, true);
+  }
+}
+
+async function applyTelegramMute() {
+  const dur = byId('tg-mute-preset')?.value || '';
+  if (!dur) {
+    showToast('请先选择静音时长或解除静音', true);
+    return;
+  }
+  try {
+    await apiFetch('/api/admin/telegram/mute', {
+      method: 'POST',
+      body: JSON.stringify({ carpool_id: state.carpool?.id || 0, duration: dur }),
+    });
+    if (byId('tg-mute-preset')) byId('tg-mute-preset').value = '';
+    showToast(dur === 'off' ? '已解除车队告警静音' : `已设置车队静音 ${dur}`);
+    await loadAdminTelegram();
+  } catch (err) {
+    showToast(err.message, true);
+  }
+}
+
+async function loadAdminAlerts() {
+  try {
+    const res = await apiFetch('/api/admin/alerts?limit=100');
+    state.adminAlerts = Array.isArray(res.alerts) ? res.alerts : [];
+    const tbody = byId('admin-alerts-tbody');
+    if (!tbody) return;
+    if (!state.adminAlerts.length) {
+      tbody.innerHTML = '<tr><td colspan="5" class="empty-state">暂无告警触发记录</td></tr>';
+      return;
+    }
+    tbody.innerHTML = state.adminAlerts.map((a) => {
+      const sevCls = a.severity === 'critical' ? 'badge-danger' : a.severity === 'warn' ? 'badge-warn' : 'badge-neutral';
+      const sevText = a.severity === 'critical' ? '紧急' : a.severity === 'warn' ? '预警' : '通知';
+      return `
+        <tr>
+          <td class="num" style="white-space:nowrap">${escapeHTML(fmtTimeShort(a.sent_at))}</td>
+          <td><span class="badge ${sevCls}">${sevText}</span></td>
+          <td><code>${escapeHTML(a.rule_key || '')}</code></td>
+          <td><strong>${escapeHTML(a.title || '')}</strong></td>
+          <td><span class="card-subtitle">${escapeHTML(a.message || '')}</span></td>
+        </tr>
+      `;
+    }).join('');
+  } catch (err) {
+    showToast(err.message, true);
+  }
+}
+
+/* ===== 一级页面 5：车队与安全 ===== */
+async function toggleRevealCarpoolCode() {
+  const cp = state.carpool;
+  if (!cp) return;
+  const displayEl = byId('setting-carpool-code-hint');
+  const btn = byId('btn-reveal-code');
+  const noteEl = byId('setting-carpool-code-note');
+  if (state.revealedCode && state.revealedCodeCarpoolId === cp.id) {
+    state.revealedCode = '';
+    state.revealedCodeCarpoolId = 0;
+    if (displayEl) displayEl.textContent = cp.code_hint || '-';
+    if (btn) btn.textContent = '显示';
+    return;
+  }
+  if (btn) btn.disabled = true;
+  try {
+    const res = await apiFetch('/api/carpool/reveal-code', { method: 'POST', body: '{}' });
+    state.revealedCode = res.carpool_code || '';
+    state.revealedCodeCarpoolId = cp.id;
+    if (displayEl) displayEl.textContent = state.revealedCode || cp.code_hint || '-';
+    if (btn) btn.textContent = '隐藏';
+    noteEl?.classList.add('hidden');
+  } catch (err) {
+    if (noteEl) {
+      noteEl.textContent = err.message;
+      noteEl.classList.remove('hidden');
+    } else {
+      showToast(err.message, true);
+    }
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+}
+
+async function copyCarpoolCode() {
+  const cp = state.carpool;
+  if (!cp) return;
+  let plain = state.revealedCode && state.revealedCodeCarpoolId === cp.id ? state.revealedCode : '';
+  if (!plain) {
+    try {
+      const res = await apiFetch('/api/carpool/reveal-code', { method: 'POST', body: '{}' });
+      plain = res.carpool_code || '';
+    } catch (err) {
+      showToast(err.message, true);
+      return;
+    }
+  }
+  if (!plain) {
+    showToast('当前拼车码不可读取，请先轮换一次拼车码', true);
+    return;
+  }
+  try {
+    await navigator.clipboard.writeText(plain);
+    showToast('已复制完整拼车码');
+  } catch {
+    showToast('请点击「显示」后手动复制');
+  }
+}
 async function loadAdminCarpoolSettings() {
   try {
     const res = await apiFetch('/api/carpool/settings');
@@ -1808,7 +2652,20 @@ function renderCarpoolMgmtPage() {
     byId('mgmt-carpool-meta').textContent = `当前 ${cp.used_seats} 人在车 · 不限人数自由拼车`;
   }
   if (byId('setting-carpool-name')) byId('setting-carpool-name').value = cp.name || '';
-  if (byId('setting-carpool-code-hint')) byId('setting-carpool-code-hint').textContent = cp.code_hint || '-';
+  if (byId('setting-carpool-plan-name')) byId('setting-carpool-plan-name').value = cp.plan_name || '';
+  if (state.revealedCodeCarpoolId !== cp.id) {
+    state.revealedCode = '';
+    state.revealedCodeCarpoolId = 0;
+  }
+  if (byId('setting-carpool-code-hint')) {
+    byId('setting-carpool-code-hint').textContent =
+      state.revealedCode && state.revealedCodeCarpoolId === cp.id ? state.revealedCode : (cp.code_hint || '-');
+  }
+  if (byId('btn-reveal-code')) {
+    byId('btn-reveal-code').textContent =
+      state.revealedCode && state.revealedCodeCarpoolId === cp.id ? '隐藏' : '显示';
+  }
+  byId('setting-carpool-code-note')?.classList.add('hidden');
   if (byId('setting-strict-match')) byId('setting-strict-match').checked = cp.strict_account_match !== false;
 
   const lockBadge = byId('mgmt-carpool-lock-badge');

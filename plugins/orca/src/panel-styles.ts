@@ -1183,6 +1183,95 @@ button, input, select {
   text-overflow: ellipsis;
 }
 
+.aq-rule-pills {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.aq-rule-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 6px;
+  border-radius: 999px;
+  font-size: 10px;
+  font-weight: 600;
+  font-family: var(--aq-mono);
+  background: var(--aq-surface-2, rgba(148, 163, 184, 0.14));
+  color: var(--aq-muted-fg);
+}
+
+.aq-rule-pill.tone-warn {
+  background: rgba(245, 158, 11, 0.16);
+  color: var(--aq-warn-text);
+}
+
+.aq-rule-pill.tone-over {
+  background: rgba(239, 68, 68, 0.16);
+  color: var(--aq-err-text);
+}
+
+.aq-tg-card {
+  margin-top: 8px;
+  padding: 9px 10px;
+  border-radius: 9px;
+  border: 1px solid var(--aq-border);
+  background: var(--aq-bg);
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+
+.aq-tg-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.aq-tg-title {
+  font-size: 11.5px;
+  font-weight: 700;
+  color: var(--aq-fg);
+}
+
+.aq-tg-toggles {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+}
+
+.aq-tg-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.aq-tg-token-box {
+  padding: 7px 8px;
+  border-radius: 7px;
+  border: 1px dashed var(--aq-border-strong);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.aq-tg-cmd,
+.aq-tg-link {
+  font-family: var(--aq-mono);
+  font-size: 11px;
+  word-break: break-all;
+}
+
+.aq-tg-link {
+  color: var(--aq-accent);
+  text-decoration: none;
+}
+
+.aq-tg-link:hover {
+  text-decoration: underline;
+}
+
 /* 空态 */
 .aq-empty {
   text-align: center;

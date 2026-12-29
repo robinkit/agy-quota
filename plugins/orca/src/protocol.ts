@@ -72,6 +72,53 @@ export interface ModelBreakdown {
   unconfigured: boolean
 }
 
+export interface RuleStatusWire {
+  rule_id: number
+  name: string
+  pool: string
+  window_type: string
+  window_seconds: number
+  basis: string
+  reference_window: string
+  spent_usd: number
+  base_usd: number
+  used_pct: number
+  warn_pct: number
+  limit_pct: number
+  status: 'ok' | 'warn' | 'critical' | string
+}
+
+export interface MemberTelegramPrefs {
+  notify_alerts: boolean
+  notify_digest: boolean
+  notify_pool_low: boolean
+  muted_until?: string
+}
+
+export interface MemberTelegramStatus {
+  bot_enabled: boolean
+  allow_code_bind: boolean
+  bound: boolean
+  tg_user_id_mask: string
+  prefs: MemberTelegramPrefs
+}
+
+export interface MemberTelegramBindToken {
+  ok?: boolean
+  bind_token: string
+  expires_at: string
+  bot_username?: string
+  deep_link?: string
+  manual_command?: string
+}
+
+export interface MemberTelegramPrefsInput {
+  notify_alerts?: boolean
+  notify_digest?: boolean
+  notify_pool_low?: boolean
+  mute_duration?: string
+}
+
 /** 服务端看板单个成员进度卡片。 */
 export interface MemberCard {
   id: number
@@ -106,6 +153,10 @@ export interface MemberCard {
   account_masked: string
   filtered_count: number
   models?: ModelBreakdown[]
+  note?: string
+  tg_bound?: boolean
+  manual_adjustment_usd?: number
+  rule_statuses?: RuleStatusWire[]
 }
 
 /** 服务端看板单配额池摘要（含官方实时快照与参考/反推双额度）。 */
@@ -134,6 +185,12 @@ export interface PoolSummary {
   effective_cycle_start?: string
   cycle_start_is_override?: boolean
   implied_pool_low_sample?: boolean
+  cap_confidence?: string
+  learned_cap_usd?: number
+  manual_adjustment_usd?: number
+  unreported_gap_pct?: number
+  cycle_reset_at?: string
+  cycle_reset_reason?: string
 }
 
 /** 服务端看板全队汇总。 */
@@ -198,6 +255,8 @@ export interface DashboardResponse {
   members: MemberCard[]
   models?: ModelBreakdown[]
   unconfigured_models?: string[]
+  plan_name?: string
+  plan_source?: string
 }
 
 export type ConnectionState = 'unconfigured' | 'connecting' | 'connected' | 'error'

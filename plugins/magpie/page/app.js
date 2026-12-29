@@ -858,6 +858,21 @@
     const capPrimaryHTML = dm.isCalibrated
       ? `<div class="member-cap num" title="按官方实时校准反推满池均摊">实测均摊 ≈ ${fmtUSD(dm.effectiveCapUsd)}</div><div class="member-cap-ref num">参考 ${fmtUSD(dm.referenceCapUsd)}</div>`
       : `<div class="member-cap num">参考均摊 ${fmtUSD(dm.effectiveCapUsd)}</div>`;
+    const adjUsd = Number(m.manual_adjustment_usd || 0);
+    const adjBadgeHTML = Math.abs(adjUsd) >= 0.005
+      ? `<span class="badge badge-neutral num" title="含站长手动用量校准净额">校准 ${adjUsd > 0 ? '+' : '-'}${fmtUSD(Math.abs(adjUsd))}</span>`
+      : '';
+    const tgBadgeHTML = m.tg_bound
+      ? '<span class="badge badge-ok" title="已绑定个人 Telegram 监控推送">TG</span>'
+      : '';
+    const ruleStatuses = Array.isArray(m.rule_statuses) ? m.rule_statuses : [];
+    const rulesHTML = ruleStatuses.length > 0
+      ? `<div class="member-rules-row">${ruleStatuses.slice(0, 3).map((rs) => {
+          const st = String(rs.status || 'ok').toLowerCase();
+          const cls = st === 'critical' ? 'badge-danger' : st === 'warn' ? 'badge-warn' : 'badge-neutral';
+          return `<span class="badge ${cls} num" title="${escapeHTML(`${rs.name}: ${fmtUSD(rs.spent_usd)} / ${fmtUSD(rs.base_usd)} (${fmtPct(rs.used_pct)})`)}">${escapeHTML(rs.name)} ${fmtPct(rs.used_pct)}</span>`;
+        }).join('')}</div>`
+      : '';
     const modelsHTML =
       Array.isArray(m.models) && m.models.length > 0
         ? m.models
@@ -881,6 +896,8 @@
             <span class="member-name">${escapeHTML(m.name)}</span>
             ${m.is_self ? '<span class="badge badge-ok">我</span>' : ''}
             ${m.role === 'captain' ? '<span class="badge badge-gemini">车主</span>' : ''}
+            ${tgBadgeHTML}
+            ${adjBadgeHTML}
             ${renderHeartbeatBadge(m.heartbeat_status, m.last_heartbeat_at)}
             ${renderMemberMatchBadge(m)}
           </div>
@@ -936,6 +953,7 @@
         </div>
       </div>
 
+      ${rulesHTML}
       <div class="model-chips">${modelsHTML}</div>
     </article>
   `;
@@ -982,6 +1000,17 @@
     contentEl.classList.remove('hidden');
 
     const d = resp.dashboard;
+    const planPill = byId('plan-pill');
+    if (planPill) {
+      const pname = String(d.plan_name || d.carpool?.plan_name || '').trim();
+      if (pname) {
+        planPill.textContent = pname;
+        planPill.classList.remove('hidden');
+      } else {
+        planPill.textContent = '';
+        planPill.classList.add('hidden');
+      }
+    }
     const team = d.team || {};
     const pools = team.pools || {};
     const gPool = pools.gemini || {};
@@ -1407,6 +1436,7 @@
       try {
         await apiFetch('/api/disconnect', { method: 'POST', body: '{}' }, ACTION_TIMEOUT_MS);
         state.formHydrated = false;
+        clearTelegramBindBox();
         showToast('已退出当前车队，可重新填写拼车码上车');
         await refreshAll();
       } catch (err) {
@@ -1414,6 +1444,8 @@
         showToast(err?.message || '退出车队失败', true);
       }
     });
+
+    bindTelegramEvents();
 
     byId('window-filter').addEventListener('click', (e) => {
       const btn = e.target.closest('button[data-window]');
@@ -1447,12 +1479,163 @@
     }
   }
 
+  const TG_DEEP_LINK_RE = /^https:\/\/t\.me\/[A-Za-z0-9_]{3,64}\?start=bind_[A-Za-z0-9_-]{8,64}$/;
+  let tgDeepLinkCurrent = '';
+  let tgManualCmdCurrent = '';
+
+  function clearTelegramBindBox() {
+    tgDeepLinkCurrent = '';
+    tgManualCmdCurrent = '';
+    byId('tg-bind-result')?.classList.add('hidden');
+    byId('tg-deep-link-row')?.classList.add('hidden');
+    const cmdEl = byId('tg-manual-cmd');
+    if (cmdEl) cmdEl.textContent = '';
+    const linkEl = byId('tg-deep-link-text');
+    if (linkEl) linkEl.textContent = '';
+  }
+
+  function renderTelegramStatus(data) {
+    const pill = byId('tg-status-pill');
+    const unbindBtn = byId('btn-tg-unbind');
+    const bindBtn = byId('btn-tg-bind');
+    if (!data) return;
+    const botEnabled = Boolean(data.bot_enabled);
+    const bound = Boolean(data.bound);
+    if (pill) {
+      if (!botEnabled) {
+        pill.className = 'badge badge-neutral';
+        pill.textContent = '服务端未启用 Bot';
+      } else if (bound) {
+        pill.className = 'badge badge-ok';
+        pill.textContent = `已绑定 · ${data.tg_user_id_mask || 'TG'}`;
+      } else {
+        pill.className = 'badge badge-warn';
+        pill.textContent = '未绑定';
+      }
+    }
+    if (unbindBtn) unbindBtn.classList.toggle('hidden', !bound);
+    if (bindBtn) bindBtn.textContent = bound ? '重新生成绑定链接' : '生成绑定链接';
+    const prefs = data.prefs || {};
+    if (byId('tg-pref-alerts')) byId('tg-pref-alerts').checked = prefs.notify_alerts !== false;
+    if (byId('tg-pref-digest')) byId('tg-pref-digest').checked = prefs.notify_digest !== false;
+    if (byId('tg-pref-pool-low')) byId('tg-pref-pool-low').checked = prefs.notify_pool_low !== false;
+  }
+
+  async function refreshTelegramStatus() {
+    if (!state.serverUrl) return;
+    try {
+      const data = await apiFetch('/api/telegram/status', { method: 'GET' }, STATUS_TIMEOUT_MS);
+      renderTelegramStatus(data);
+    } catch {
+      // 未配置或老服务端不支持时静默忽略
+    }
+  }
+
+  function bindTelegramEvents() {
+    byId('btn-tg-refresh')?.addEventListener('click', async () => {
+      try {
+        const data = await apiFetch('/api/telegram/status', { method: 'GET' }, STATUS_TIMEOUT_MS);
+        renderTelegramStatus(data);
+        showToast('Telegram 绑定状态已刷新');
+      } catch (err) {
+        showToast(err?.message || '读取 Telegram 状态失败', true);
+      }
+    });
+
+    byId('btn-tg-bind')?.addEventListener('click', async () => {
+      const btn = byId('btn-tg-bind');
+      if (btn) btn.disabled = true;
+      try {
+        const res = await apiFetch('/api/telegram/bind-token', { method: 'POST', body: '{}' }, ACTION_TIMEOUT_MS);
+        tgManualCmdCurrent = res.manual_command || (res.bind_token ? `/bind ${res.bind_token}` : '');
+        tgDeepLinkCurrent = res.deep_link && TG_DEEP_LINK_RE.test(res.deep_link) ? res.deep_link : '';
+        if (byId('tg-manual-cmd')) byId('tg-manual-cmd').textContent = tgManualCmdCurrent;
+        byId('tg-bind-result')?.classList.remove('hidden');
+        if (tgDeepLinkCurrent) {
+          if (byId('tg-deep-link-text')) byId('tg-deep-link-text').textContent = tgDeepLinkCurrent;
+          byId('tg-deep-link-row')?.classList.remove('hidden');
+        } else {
+          byId('tg-deep-link-row')?.classList.add('hidden');
+        }
+        showToast('已生成一次性绑定码（10 分钟有效）');
+      } catch (err) {
+        showToast(err?.message || '生成绑定码失败', true);
+      } finally {
+        if (btn) btn.disabled = false;
+      }
+    });
+
+    byId('btn-tg-copy-cmd')?.addEventListener('click', async () => {
+      if (!tgManualCmdCurrent) return;
+      try {
+        await navigator.clipboard.writeText(tgManualCmdCurrent);
+        showToast('已复制绑定指令');
+      } catch {
+        showToast('请手动选中复制');
+      }
+    });
+
+    byId('btn-tg-open-link')?.addEventListener('click', async () => {
+      if (!tgDeepLinkCurrent || !TG_DEEP_LINK_RE.test(tgDeepLinkCurrent)) return;
+      try {
+        await apiFetch(
+          '/api/open-telegram-link',
+          { method: 'POST', body: JSON.stringify({ url: tgDeepLinkCurrent }) },
+          ACTION_TIMEOUT_MS,
+        );
+        showToast('已在系统浏览器打开 Telegram 绑定链接');
+      } catch (err) {
+        showToast(err?.message || '打开 Telegram 链接失败', true);
+      }
+    });
+
+    byId('btn-tg-unbind')?.addEventListener('click', async () => {
+      const btn = byId('btn-tg-unbind');
+      if (btn) btn.disabled = true;
+      try {
+        await apiFetch('/api/telegram/bind', { method: 'DELETE' }, ACTION_TIMEOUT_MS);
+        clearTelegramBindBox();
+        showToast('已解除个人 Telegram 推送绑定');
+        await refreshTelegramStatus();
+      } catch (err) {
+        showToast(err?.message || '解绑失败', true);
+      } finally {
+        if (btn) btn.disabled = false;
+      }
+    });
+
+    for (const id of ['tg-pref-alerts', 'tg-pref-digest', 'tg-pref-pool-low']) {
+      byId(id)?.addEventListener('change', async () => {
+        try {
+          const data = await apiFetch(
+            '/api/telegram/prefs',
+            {
+              method: 'PUT',
+              body: JSON.stringify({
+                notify_alerts: Boolean(byId('tg-pref-alerts')?.checked),
+                notify_digest: Boolean(byId('tg-pref-digest')?.checked),
+                notify_pool_low: Boolean(byId('tg-pref-pool-low')?.checked),
+              }),
+            },
+            ACTION_TIMEOUT_MS,
+          );
+          renderTelegramStatus(data);
+          showToast('个人推送偏好已保存');
+        } catch (err) {
+          showToast(err?.message || '保存推送偏好失败', true);
+        }
+      });
+    }
+  }
+
   function init() {
     state.displayMode = loadDisplayMode();
     applyHostTheme(window.location?.search || '', document);
     bindEvents();
     syncDisplayModeButtons(state.displayMode);
-    refreshAll({ retryOnConnectError: true }).catch(() => {});
+    refreshAll({ retryOnConnectError: true })
+      .then(() => refreshTelegramStatus())
+      .catch(() => {});
     state.refreshTimer = setInterval(() => {
       if (!document.hidden) {
         refreshAll().catch(() => {});

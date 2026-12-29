@@ -35,6 +35,7 @@ import {
   type DashboardWindow,
   type DisplayMode,
   type FetchDashboardInput,
+  type MemberTelegramPrefsInput,
   type OfficialQuotaWire,
   type PluginSettings,
   type SaveSettingsInput,
@@ -1298,6 +1299,50 @@ export function createWorkerActivation(deps: WorkerDependencies = {}) {
         const nextPaused = typeof obj.paused === 'boolean' ? obj.paused : !settings.paused
         const snap = await applySettingsUpdate({ paused: nextPaused })
         return snap as unknown as JsonValue
+      })
+    )
+
+    // 个人 Telegram 监控推送 RPC（使用当前设备 Bearer Token）
+    const requireConnectedAuth = () => {
+      if (!auth.serverUrl || !auth.deviceToken) {
+        throw new Error('尚未连接车队，请先完成 3 参数配置并自动上车')
+      }
+      return { serverUrl: auth.serverUrl, token: auth.deviceToken }
+    }
+
+    disposables.push(
+      orca.panels.handle('quota.tgGetStatus', async () => {
+        const { serverUrl, token } = requireConnectedAuth()
+        const res = await apiClient.getMemberTelegram(serverUrl, token)
+        return res as unknown as JsonValue
+      })
+    )
+
+    disposables.push(
+      orca.panels.handle('quota.tgCreateBindToken', async () => {
+        const { serverUrl, token } = requireConnectedAuth()
+        const res = await apiClient.createMemberTelegramBindToken(serverUrl, token)
+        return res as unknown as JsonValue
+      })
+    )
+
+    disposables.push(
+      orca.panels.handle('quota.tgUpdatePrefs', async (input) => {
+        const { serverUrl, token } = requireConnectedAuth()
+        const prefs =
+          input && typeof input === 'object' && !Array.isArray(input)
+            ? (input as unknown as MemberTelegramPrefsInput)
+            : {}
+        const res = await apiClient.updateMemberTelegramPrefs(serverUrl, token, prefs)
+        return res as unknown as JsonValue
+      })
+    )
+
+    disposables.push(
+      orca.panels.handle('quota.tgUnbind', async () => {
+        const { serverUrl, token } = requireConnectedAuth()
+        const res = await apiClient.unbindMemberTelegram(serverUrl, token)
+        return res as unknown as JsonValue
       })
     )
 

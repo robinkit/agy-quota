@@ -6,6 +6,7 @@ import path from 'node:path';
 import test from 'node:test';
 import vm from 'node:vm';
 import plugin from '../index.mjs';
+import { Collector } from '../src/collector.mjs';
 import {
   loadAndMergeConfig,
   normalizeCarpoolCode,
@@ -16,6 +17,7 @@ import {
   buildOpenBrowserCommand,
   isAllowedHostHeader,
   originAllowed,
+  startHttpServer,
   validateExternalHttpUrl,
 } from '../src/http-server.mjs';
 import { hashSessionId } from '../src/scanner.mjs';
@@ -1459,4 +1461,111 @@ test('Magpie 成员卡片双比例口径：已校准优先显示实测均摊与�
   });
   assert.ok(calPoolMeta.includes('计算 $60.06'));
   assert.ok(!calPoolMeta.includes('起算'));
+
+  // 5. 成员卡风控规则胶囊与手动校准标注
+  const htmlRules = helpers.renderMemberCard({
+    ...calMember,
+    tg_bound: true,
+    manual_adjustment_usd: 12.5,
+    rule_statuses: [
+      { name: 'Claude 自然日限', spent_usd: 4.5, base_usd: 12.5, used_pct: 36.0, status: 'critical' },
+    ],
+  }, 'remaining');
+  assert.ok(htmlRules.includes('TG'));
+  assert.ok(htmlRules.includes('校准 +$12.50'));
+  assert.ok(htmlRules.includes('Claude 自然日限 36.0%'));
+  assert.ok(htmlRules.includes('badge-danger'));
+});
+
+test('Magpie 本地 HTTP 服务支持个人 Telegram 代理接口与 Deep Link 白名单校验', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-magpie-tg-'));
+  const openedUrls = [];
+  const remoteCalls = [];
+  const collector = new Collector({
+    configPath: path.join(dir, 'config.json'),
+    statePath: path.join(dir, 'state.json'),
+    defaultRoots: [],
+    fetchImpl: async (url, init = {}) => {
+      const u = new URL(url);
+      remoteCalls.push({ method: init.method || 'GET', path: u.pathname, auth: init.headers?.Authorization || '' });
+      if (u.pathname === '/api/member/telegram' && (init.method || 'GET') === 'GET') {
+        return new Response(JSON.stringify({
+          bot_enabled: true,
+          bound: true,
+          tg_user_id_mask: '12***89',
+          prefs: { notify_alerts: true, notify_digest: false, notify_pool_low: true },
+        }), { status: 200 });
+      }
+      if (u.pathname === '/api/member/telegram/bind-token') {
+        return new Response(JSON.stringify({
+          ok: true,
+          bind_token: 'tgbind_abcdef123456',
+          deep_link: 'https://t.me/agy_quota_bot?start=bind_tgbind_abcdef123456',
+          manual_command: '/bind tgbind_abcdef123456',
+        }), { status: 201 });
+      }
+      if (u.pathname === '/api/member/telegram/prefs') {
+        return new Response(JSON.stringify({
+          ok: true,
+          bot_enabled: true,
+          bound: true,
+          tg_user_id_mask: '12***89',
+          prefs: { notify_alerts: false, notify_digest: true, notify_pool_low: true },
+        }), { status: 200 });
+      }
+      if (u.pathname === '/api/member/telegram' && init.method === 'DELETE') {
+        return new Response(JSON.stringify({ ok: true, bound: false }), { status: 200 });
+      }
+      return new Response(JSON.stringify({ ok: true }), { status: 200 });
+    },
+  });
+  collector.config.serverUrl = 'https://quota.example.com';
+  collector.state.auth.deviceToken = 'agy_dev_magpie_tg_tok';
+
+  const srv = await startHttpServer(collector, {
+    port: 0,
+    openExternalUrl: async (u) => { openedUrls.push(u); },
+  });
+  try {
+    const hdr = { 'x-agy-quota-token': srv.authToken, 'Content-Type': 'application/json' };
+    const rStatus = await fetch(`${srv.url}/api/telegram/status`, { headers: hdr });
+    assert.equal(rStatus.status, 200);
+    const stJson = await rStatus.json();
+    assert.equal(stJson.bound, true);
+    assert.equal(stJson.tg_user_id_mask, '12***89');
+
+    const rTok = await fetch(`${srv.url}/api/telegram/bind-token`, { method: 'POST', headers: hdr, body: '{}' });
+    assert.equal(rTok.status, 200);
+    const tokJson = await rTok.json();
+    assert.equal(tokJson.manual_command, '/bind tgbind_abcdef123456');
+
+    const rPrefs = await fetch(`${srv.url}/api/telegram/prefs`, {
+      method: 'PUT',
+      headers: hdr,
+      body: JSON.stringify({ notify_alerts: false, notify_digest: true, notify_pool_low: true }),
+    });
+    assert.equal(rPrefs.status, 200);
+
+    const rOpenBad = await fetch(`${srv.url}/api/open-telegram-link`, {
+      method: 'POST',
+      headers: hdr,
+      body: JSON.stringify({ url: 'https://evil.example.com/?start=bind_12345678' }),
+    });
+    assert.equal(rOpenBad.status, 400);
+
+    const rOpenOk = await fetch(`${srv.url}/api/open-telegram-link`, {
+      method: 'POST',
+      headers: hdr,
+      body: JSON.stringify({ url: 'https://t.me/agy_quota_bot?start=bind_tgbind_abcdef123456' }),
+    });
+    assert.equal(rOpenOk.status, 200);
+    assert.deepEqual(openedUrls, ['https://t.me/agy_quota_bot?start=bind_tgbind_abcdef123456']);
+
+    const rDel = await fetch(`${srv.url}/api/telegram/bind`, { method: 'DELETE', headers: hdr });
+    assert.equal(rDel.status, 200);
+    assert.ok(remoteCalls.every((c) => c.auth === 'Bearer agy_dev_magpie_tg_tok'));
+  } finally {
+    await srv.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 });

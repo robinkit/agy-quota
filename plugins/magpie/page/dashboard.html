@@ -17,6 +17,7 @@
           <div class="brand-title-row">
             <h1 class="brand-title">AGY 拼车额度</h1>
             <span id="carpool-pill" class="badge badge-neutral">未上车</span>
+            <span id="plan-pill" class="badge badge-plan hidden"></span>
             <span id="account-status-badge" class="badge badge-neutral">
               <span class="dot dot-neutral"></span>
               <span>未配置</span>
@@ -330,6 +331,46 @@
           </summary>
           <div id="sources-list" class="sources-list"></div>
         </details>
+      </div>
+
+      <div id="tg-personal-card" class="card tg-card">
+        <div class="card-header">
+          <div class="card-head-left">
+            <h2 class="card-title">个人 Telegram 监控推送</h2>
+            <span class="card-subtitle">无需管理员配置群聊，私聊 Bot 即可接收个人告警、个人日报与共享池低水位预警</span>
+          </div>
+          <span id="tg-status-pill" class="badge badge-neutral">未绑定</span>
+        </div>
+        <div class="tg-toggles-row">
+          <label class="official-toggle-label" for="tg-pref-alerts">
+            <input id="tg-pref-alerts" type="checkbox" checked />
+            <span>个人告警</span>
+          </label>
+          <label class="official-toggle-label" for="tg-pref-digest">
+            <input id="tg-pref-digest" type="checkbox" checked />
+            <span>个人每日简报</span>
+          </label>
+          <label class="official-toggle-label" for="tg-pref-pool-low">
+            <input id="tg-pref-pool-low" type="checkbox" checked />
+            <span>共享池低水位</span>
+          </label>
+        </div>
+        <div class="tg-actions-row">
+          <button id="btn-tg-bind" class="btn btn-sm btn-primary" type="button">生成绑定链接</button>
+          <button id="btn-tg-refresh" class="btn btn-sm" type="button">刷新状态</button>
+          <button id="btn-tg-unbind" class="btn btn-sm btn-ghost-danger hidden" type="button">解绑</button>
+        </div>
+        <div id="tg-bind-result" class="tg-bind-box hidden">
+          <div class="card-subtitle">一次性绑定码（10 分钟有效，仅内存展示，退出车队自动清空）：</div>
+          <div class="tg-bind-line">
+            <code id="tg-manual-cmd" class="tg-cmd"></code>
+            <button id="btn-tg-copy-cmd" class="btn btn-xs" type="button">复制指令</button>
+          </div>
+          <div id="tg-deep-link-row" class="tg-bind-line hidden">
+            <span id="tg-deep-link-text" class="tg-link-text"></span>
+            <button id="btn-tg-open-link" class="btn btn-xs btn-primary" type="button">打开 Telegram</button>
+          </div>
+        </div>
       </div>
     </section>
   </main>

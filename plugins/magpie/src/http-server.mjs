@@ -152,6 +152,23 @@ function sendJson(res, status, payload) {
 }
 
 const CONTROL_OR_WHITESPACE_RE = /[\s\u0000-\u001f\u007f]/;
+const TELEGRAM_DEEP_LINK_RE = /^https:\/\/t\.me\/[A-Za-z0-9_]{3,64}\?start=bind_[A-Za-z0-9_-]{8,64}$/;
+
+/**
+ * 严格校验 Telegram 个人绑定 Deep Link，防止开放重定向或恶意协议。
+ * @param {unknown} rawUrl
+ * @returns {{ ok: true, url: string } | { ok: false, error: string }}
+ */
+export function validateTelegramDeepLink(rawUrl) {
+  if (typeof rawUrl !== 'string' || !rawUrl.trim()) {
+    return { ok: false, error: '缺少 Telegram 绑定链接' };
+  }
+  const trimmed = rawUrl.trim();
+  if (!TELEGRAM_DEEP_LINK_RE.test(trimmed)) {
+    return { ok: false, error: '非法的 Telegram 绑定链接格式' };
+  }
+  return { ok: true, url: trimmed };
+}
 
 /**
  * 严格校验待通过系统默认浏览器打开的外部 HTTP(S) URL：
@@ -325,7 +342,7 @@ export function createRequestHandler(collector, opts = {}) {
       }
       setSecurityHeaders(res);
       res.setHeader('Access-Control-Allow-Origin', normalizedOrigin);
-      res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
+      res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, DELETE, OPTIONS');
       res.setHeader('Access-Control-Allow-Headers', `Content-Type, Accept, ${TOKEN_HEADER_NAME}`);
       res.setHeader('Access-Control-Allow-Private-Network', 'true');
       res.setHeader('Access-Control-Max-Age', '600');
@@ -439,6 +456,44 @@ export function createRequestHandler(collector, opts = {}) {
             return;
           }
           const checked = validateExternalHttpUrl(rawServerUrl);
+          if (!checked.ok) {
+            sendError(res, 400, checked.error);
+            return;
+          }
+          await openExternalUrl(checked.url);
+          sendJson(res, 200, { ok: true, url: checked.url });
+          return;
+        }
+
+        // 成员个人 Telegram 绑定与推送偏好（代理至服务端 Bearer 接口）
+        if (method === 'GET' && pathname === '/api/telegram/status') {
+          const result = await collector.getMemberTelegram();
+          sendJson(res, 200, result);
+          return;
+        }
+
+        if (method === 'POST' && pathname === '/api/telegram/bind-token') {
+          const result = await collector.createMemberTelegramBindToken();
+          sendJson(res, 200, result);
+          return;
+        }
+
+        if (method === 'PUT' && pathname === '/api/telegram/prefs') {
+          const body = await readJsonBody(req);
+          const result = await collector.updateMemberTelegramPrefs(body);
+          sendJson(res, 200, result);
+          return;
+        }
+
+        if (method === 'DELETE' && pathname === '/api/telegram/bind') {
+          const result = await collector.unbindMemberTelegram();
+          sendJson(res, 200, result);
+          return;
+        }
+
+        if (method === 'POST' && pathname === '/api/open-telegram-link') {
+          const body = await readJsonBody(req);
+          const checked = validateTelegramDeepLink(body?.url);
           if (!checked.ok) {
             sendError(res, 400, checked.error);
             return;

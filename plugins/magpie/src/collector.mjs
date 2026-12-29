@@ -632,6 +632,9 @@ export class Collector {
         code: carpoolCode,
         email,
         client: 'magpie-plugin',
+        client_type: 'magpie',
+        agent_os: `${process.platform}/${process.arch}`,
+        agent_version: `magpie-plugin/${PKG_VERSION}`,
         device_id: this.deviceId,
       },
     });
@@ -1054,6 +1057,31 @@ export class Collector {
       serverUrl,
       dashboard,
     };
+  }
+
+  async _requestMemberJson(method, apiPath, body = undefined) {
+    const serverUrl = this.config.serverUrl;
+    const token = this.state.auth.deviceToken;
+    if (!serverUrl || !token) {
+      throw createHttpError(400, '尚未连接车队，请先完成 3 参数配置并上车');
+    }
+    return this._httpJson(method, `${serverUrl}${apiPath}`, { token, body });
+  }
+
+  async getMemberTelegram() {
+    return this._requestMemberJson('GET', '/api/member/telegram');
+  }
+
+  async createMemberTelegramBindToken() {
+    return this._requestMemberJson('POST', '/api/member/telegram/bind-token', {});
+  }
+
+  async updateMemberTelegramPrefs(body) {
+    return this._requestMemberJson('PUT', '/api/member/telegram/prefs', body || {});
+  }
+
+  async unbindMemberTelegram() {
+    return this._requestMemberJson('DELETE', '/api/member/telegram');
   }
 
   async _httpJson(method, url, { token, body } = {}) {

@@ -233,6 +233,25 @@ export function renderMemberCardHTML(m, opts = {}) {
   const editSelfBtn = (opts.allowEditSelf && m.is_self)
     ? '<button class="btn btn-sm btn-inline-edit" data-edit-self-name="1" type="button">改备注</button>'
     : '';
+  const adjUsd = Number(m.manual_adjustment_usd || 0);
+  const adjBadgeHTML = Math.abs(adjUsd) >= 0.005
+    ? `<span class="badge badge-neutral num" title="含站长手动用量校准净额">校准 ${adjUsd > 0 ? '+' : '-'}${fmtUSD(Math.abs(adjUsd))}</span>`
+    : '';
+  const tgBadgeHTML = m.tg_bound
+    ? '<span class="badge badge-ok" title="已绑定个人 Telegram 监控推送">TG</span>'
+    : '';
+  const ruleStatuses = Array.isArray(m.rule_statuses) ? m.rule_statuses : [];
+  const rulesHTML = ruleStatuses.length > 0
+    ? `<div class="member-rules-strip">${ruleStatuses.slice(0, 4).map((rs) => {
+        const st = String(rs.status || 'ok').toLowerCase();
+        const cls = st === 'critical' ? 'badge-danger' : st === 'warn' ? 'badge-warn' : 'badge-neutral';
+        const topTip = Array.isArray(rs.top_models) && rs.top_models.length
+          ? ' · 主力: ' + rs.top_models.map((tm) => `${tm.model}(${Math.round(Number(tm.share_pct || 0))}%)`).join(', ')
+          : '';
+        const tip = `${rs.name}: 已用 ${fmtUSD(rs.spent_usd)} / ${fmtUSD(rs.base_usd)} (${fmtPct(rs.used_pct)})${topTip}`;
+        return `<span class="badge ${cls} num" title="${escapeHTML(tip)}">${escapeHTML(rs.name)} ${fmtPct(rs.used_pct)}</span>`;
+      }).join('')}</div>`
+    : '';
   const modelsHTML = (m.models && m.models.length > 0)
     ? m.models.slice(0, 4).map((md) => `
       <span class="model-chip">
@@ -253,10 +272,13 @@ export function renderMemberCardHTML(m, opts = {}) {
             ${m.is_self ? '<span class="badge badge-ok">我</span>' : ''}
             ${m.role === 'captain' ? '<span class="badge badge-gemini">车主</span>' : ''}
             ${!m.enabled ? '<span class="badge badge-danger">已禁用</span>' : ''}
+            ${tgBadgeHTML}
+            ${adjBadgeHTML}
             ${renderHeartbeatBadge(m.heartbeat_status, m.last_heartbeat_at)}
             ${renderAccountMatchBadge(m)}
             ${editSelfBtn}
           </div>
+          ${m.note ? `<div class="card-subtitle" style="margin-top:2px">${escapeHTML(m.note)}</div>` : ''}
           ${emailDisplay ? `<div class="member-email-line"><span class="account-email-code">${escapeHTML(emailDisplay)}</span>${deviceCount > 0 ? `<span class="badge badge-neutral">${deviceCount} 台设备</span>` : ''}</div>` : ''}
           <div class="card-subtitle" style="margin-top:4px">
             均摊基准 ${fmtPct(m.share_pct)}${m.agent_os ? ' · ' + escapeHTML(m.agent_os) : ''}${Number(m.filtered_count || 0) > 0 ? ` · 已跳过 ${Number(m.filtered_count)} 笔其他账号` : ''}
@@ -308,6 +330,7 @@ export function renderMemberCardHTML(m, opts = {}) {
         </div>
       </div>
 
+      ${rulesHTML}
       <div class="model-chips">${modelsHTML}</div>
     </article>
   `;
