@@ -515,6 +515,9 @@ func (n *Notifier) FormatDigestTextContext(ctx context.Context, carpoolID int64)
 		return "", err
 	}
 	nowUTC := time.Now().UTC()
+	if evalT, pErr := time.Parse(time.RFC3339Nano, rep.EvaluatedAt); pErr == nil {
+		nowUTC = evalT.UTC()
+	}
 	dateStr := nowUTC.In(n.loc).Format("2006-01-02")
 
 	planSuffix := ""
@@ -1440,6 +1443,9 @@ func (n *Notifier) handleLegacyCommandText(ctx context.Context, botToken, chatID
 			return "获取状态失败: " + tgEsc(err.Error())
 		}
 		nowUTC := time.Now().UTC()
+		if evalT, pErr := time.Parse(time.RFC3339Nano, rep.EvaluatedAt); pErr == nil {
+			nowUTC = evalT.UTC()
+		}
 		var b strings.Builder
 		planSuffix := ""
 		if strings.TrimSpace(rep.ResolvedPlanName) != "" {
@@ -1534,6 +1540,9 @@ func (n *Notifier) handleLegacyCommandText(ctx context.Context, botToken, chatID
 			return "评估失败: " + tgEsc(err.Error())
 		}
 		nowUTC := time.Now().UTC()
+		if evalT, pErr := time.Parse(time.RFC3339Nano, rep.EvaluatedAt); pErr == nil {
+			nowUTC = evalT.UTC()
+		}
 		for i := range rep.Members {
 			me := &rep.Members[i]
 			if me.Member.ID != member.ID {

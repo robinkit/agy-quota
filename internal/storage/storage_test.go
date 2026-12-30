@@ -1,6 +1,7 @@
 package storage
 
 import (
+	"context"
 	"database/sql"
 	"errors"
 	"os"
@@ -896,4 +897,107 @@ func mustParseTime(s string) time.Time {
 		panic(err)
 	}
 	return tm
+}
+
+func TestQuotaSnapshotContinuousReportingPreservesResetAnchorAndBlankRollover(t *testing.T) {
+	store, err := OpenServerStore(":memory:")
+	if err != nil {
+		t.Fatalf("OpenServerStore: %v", err)
+	}
+	defer store.Close()
+
+	cp, _, err := store.CreateCarpool("连续上报重置测试", 4)
+	if err != nil {
+		t.Fatalf("CreateCarpool: %v", err)
+	}
+	m, _, err := store.CreateMember(cp.ID, "cont@example.com", "Alice", "", "", RoleMember, 1, -1, -1)
+	if err != nil {
+		t.Fatalf("CreateMember: %v", err)
+	}
+
+	reset1 := mustParseTime("2026-12-30T10:51:49Z")
+	t0 := mustParseTime("2026-12-28T09:00:00Z")
+	store.SetNowFunc(func() time.Time { return t0 })
+	if err := store.UpsertQuotaSnapshotContext(context.Background(), cp.ID, scanner.OfficialQuotaRecord{
+		BucketID:          "gemini-weekly",
+		RemainingFraction: 0.40,
+		ResetTime:         reset1.Format(time.RFC3339),
+		ObservedAt:        t0.Format(time.RFC3339),
+	}, QuotaSourceCLI, m.ID); err != nil {
+		t.Fatalf("seed snapshot: %v", err)
+	}
+
+	// 1. 周期中段官方回满（0.40 -> 0.99），触发 official_refill 并写入 detected_reset_at
+	t1 := mustParseTime("2026-12-28T10:00:00Z")
+	store.SetNowFunc(func() time.Time { return t1 })
+	r1, err := store.UpsertQuotaSnapshotDetailedContext(context.Background(), cp.ID, scanner.OfficialQuotaRecord{
+		BucketID:          "gemini-weekly",
+		RemainingFraction: 0.99,
+		ResetTime:         reset1.Format(time.RFC3339),
+		ObservedAt:        t1.Format(time.RFC3339),
+	}, QuotaSourceCLI, m.ID, QuotaSnapshotUpsertOptions{})
+	if err != nil || !r1.AutoResetTriggered || r1.DetectedResetAt == "" {
+		t.Fatalf("expected mid-cycle official_refill anchor, got res=%+v err=%v", r1, err)
+	}
+
+	// 2. 同周期内连续 CLI 上报（含轻微 reset_time 抖动 < 1h），必须完整保留 detected_reset_at
+	t2 := mustParseTime("2026-12-28T10:30:00Z")
+	store.SetNowFunc(func() time.Time { return t2 })
+	r2, err := store.UpsertQuotaSnapshotDetailedContext(context.Background(), cp.ID, scanner.OfficialQuotaRecord{
+		BucketID:          "gemini-weekly",
+		RemainingFraction: 0.93,
+		ResetTime:         reset1.Add(3 * time.Minute).Format(time.RFC3339),
+		ObservedAt:        t2.Format(time.RFC3339),
+	}, QuotaSourceCLI, m.ID, QuotaSnapshotUpsertOptions{})
+	if err != nil || r2.AutoResetTriggered {
+		t.Fatalf("subsequent report must not re-trigger auto reset: res=%+v err=%v", r2, err)
+	}
+	if r2.DetectedResetAt != r1.DetectedResetAt || r2.ResetReason != QuotaResetReasonOfficialRefill {
+		t.Fatalf("subsequent report must preserve detected_reset_at=%q, got %+v", r1.DetectedResetAt, r2)
+	}
+
+	// 3. 越过 reset1 后上报空 reset_time（100% 满额待启），写入 official_rollover 锚点并跨连续上报保留
+	t3 := mustParseTime("2026-12-30T11:05:00Z")
+	store.SetNowFunc(func() time.Time { return t3 })
+	r3, err := store.UpsertQuotaSnapshotDetailedContext(context.Background(), cp.ID, scanner.OfficialQuotaRecord{
+		BucketID:          "gemini-weekly",
+		RemainingFraction: 1.0,
+		ResetTime:         "",
+		ObservedAt:        t3.Format(time.RFC3339),
+	}, QuotaSourceCLI, m.ID, QuotaSnapshotUpsertOptions{})
+	if err != nil {
+		t.Fatalf("blank rollover upsert #1: %v", err)
+	}
+	if r3.AutoResetTriggered || r3.ResetReason != QuotaResetReasonOfficialRollover {
+		t.Fatalf("expected official_rollover without AutoResetTriggered, got %+v", r3)
+	}
+	wantRolloverAnchor := reset1.Add(3 * time.Minute).Format(time.RFC3339Nano)
+	if r3.DetectedResetAt != wantRolloverAnchor {
+		t.Fatalf("expected rollover anchor %q, got %q", wantRolloverAnchor, r3.DetectedResetAt)
+	}
+
+	t4 := mustParseTime("2026-12-30T11:20:00Z")
+	store.SetNowFunc(func() time.Time { return t4 })
+	r4, err := store.UpsertQuotaSnapshotDetailedContext(context.Background(), cp.ID, scanner.OfficialQuotaRecord{
+		BucketID:          "gemini-weekly",
+		RemainingFraction: 1.0,
+		ResetTime:         "",
+		ObservedAt:        t4.Format(time.RFC3339),
+	}, QuotaSourceCLI, m.ID, QuotaSnapshotUpsertOptions{})
+	if err != nil || r4.DetectedResetAt != r3.DetectedResetAt {
+		t.Fatalf("expected second blank rollover report to keep anchor %q, got %+v err=%v", r3.DetectedResetAt, r4, err)
+	}
+
+	// 4. 新周期首次消耗产生新 reset_time（2027-01-06T11:30:00Z，其 baseStart=12-30T11:30:00Z > rollover anchor）-> 自动清理锚点
+	t5 := mustParseTime("2026-12-30T11:40:00Z")
+	store.SetNowFunc(func() time.Time { return t5 })
+	r5, err := store.UpsertQuotaSnapshotDetailedContext(context.Background(), cp.ID, scanner.OfficialQuotaRecord{
+		BucketID:          "gemini-weekly",
+		RemainingFraction: 0.95,
+		ResetTime:         "2027-01-06T11:30:00Z",
+		ObservedAt:        t5.Format(time.RFC3339),
+	}, QuotaSourceCLI, m.ID, QuotaSnapshotUpsertOptions{})
+	if err != nil || r5.DetectedResetAt != "" || r5.ResetReason != "" {
+		t.Fatalf("expected rollover anchor cleared once new reset_time starts, got %+v err=%v", r5, err)
+	}
 }

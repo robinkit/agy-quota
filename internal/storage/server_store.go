@@ -2273,8 +2273,9 @@ const (
 	QuotaSourceManual = "manual"
 	QuotaSourceTG     = "tg"
 
-	QuotaResetReasonOfficialRefill = "official_refill"
-	QuotaResetReasonManual         = "manual_reset"
+	QuotaResetReasonOfficialRefill   = "official_refill"
+	QuotaResetReasonOfficialRollover = "official_rollover"
+	QuotaResetReasonManual           = "manual_reset"
 
 	AutoResetMinRemainingFraction = 0.95
 	AutoResetMinJumpFraction      = 0.15
@@ -4253,6 +4254,14 @@ func (s *ServerStore) UpsertQuotaSnapshotDetailedContext(ctx context.Context, ca
 		nextDetectedResetAt = ""
 		nextResetReason = ""
 		nextDetectedResetRF = -1.0
+	}
+	// 当旧周期已越过 curResetTime 且新快照因尚未消耗而不带 reset_time（如 100% 满额待启）时，
+	// 以旧周期截止时刻 curResetTime 作为新周期统计起点锚点（不视为中段官方回满，不触发 30d 归零或通知），
+	// 直到后续首笔消耗带上新 reset_time（其 baseStart >= curResetTime）后自动清除。
+	if blankResetAfterDeadline && !opts.ForceResetAnchor && curResetTime.After(baseStart) {
+		nextDetectedResetAt = curResetTime.Format(time.RFC3339Nano)
+		nextResetReason = QuotaResetReasonOfficialRollover
+		nextDetectedResetRF = 1.0
 	}
 	if nextDetectedResetAt != "" {
 		if detT, dErr := parseStrictRFC3339UTC(nextDetectedResetAt); dErr != nil || !detT.After(baseStart) {

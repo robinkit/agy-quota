@@ -61,13 +61,14 @@ func DefaultLocation() *time.Location {
 
 // WindowBounds 描述一个统计时间窗口的起止时间。
 type WindowBounds struct {
-	Key          string    `json:"key"`
-	Start        time.Time `json:"start"`
-	End          time.Time `json:"end"`
-	ResetTime    string    `json:"reset_time,omitempty"`
-	NaturalStart time.Time `json:"-"`
-	CycleResetAt string    `json:"cycle_reset_at,omitempty"`
-	ResetReason  string    `json:"reset_reason,omitempty"`
+	Key                  string    `json:"key"`
+	Start                time.Time `json:"start"`
+	End                  time.Time `json:"end"`
+	ResetTime            string    `json:"reset_time,omitempty"`
+	NaturalStart         time.Time `json:"-"`
+	CycleStartIsOverride bool      `json:"-"`
+	CycleResetAt         string    `json:"cycle_reset_at,omitempty"`
+	ResetReason          string    `json:"reset_reason,omitempty"`
 }
 
 // PoolSummary 描述某个配额池在当前窗口的容量、消耗与官方剩余状态。
@@ -576,9 +577,9 @@ func isActiveFreshSnapshot(snap *storage.QuotaSnapshot, nowUTC time.Time, maxAge
 	return true
 }
 
-// isSnapshotValidForCycle 在基础活跃/新鲜校验之上，额外校验快照与所选周期 [Start, End] 对齐；
-// 无 reset_time 的手动快照走 freshness-only 分支。
-func isSnapshotValidForCycle(snap *storage.QuotaSnapshot, nowUTC time.Time, maxAge time.Duration, bounds WindowBounds, windowKey, cycleStartOverride string) bool {
+// isSnapshotValidForCycle 在基础活跃/新鲜校验之上，额外校验快照与所选周期 [NaturalStart, End] 对齐；
+// 无 reset_time 的手动或满额待启快照走 freshness-only 分支。
+func isSnapshotValidForCycle(snap *storage.QuotaSnapshot, nowUTC time.Time, maxAge time.Duration, bounds WindowBounds, windowKey string) bool {
 	if !isActiveFreshSnapshot(snap, nowUTC, maxAge) {
 		return false
 	}
@@ -589,7 +590,7 @@ func isSnapshotValidForCycle(snap *storage.QuotaSnapshot, nowUTC time.Time, maxA
 	if err != nil {
 		return false
 	}
-	// 以未被重置锚点截断的自然周期起点校验快照，避免手动归零后把刚采集的官方快照判为过期。
+	// 以未被手动起算覆盖或重置锚点截断的自然周期起点校验快照，避免手动起算/归零后把刚采集的官方快照判为过期。
 	cycleLower := bounds.NaturalStart
 	if cycleLower.IsZero() {
 		cycleLower = bounds.Start
@@ -597,7 +598,7 @@ func isSnapshotValidForCycle(snap *storage.QuotaSnapshot, nowUTC time.Time, maxA
 	if obs.Before(cycleLower) || obs.After(bounds.End) {
 		return false
 	}
-	if _, active := isActiveCycleStartOverride(cycleStartOverride, nowUTC); windowKey == "7d" && active {
+	if windowKey == "5h" || windowKey == "7d" {
 		rt, err := parseRFC3339(snap.ResetTime)
 		if err != nil {
 			return false
@@ -617,6 +618,37 @@ func IsSnapshotFresh(snap *storage.QuotaSnapshot, nowUTC time.Time) bool {
 	return isActiveFreshSnapshot(snap, nowUTC, 24*time.Hour)
 }
 
+// recentPassedResetTime 在旧官方快照尚未收到新周期上报、但原 reset_time 刚过去且距今不足一个窗口时，
+// 返回该已到达的官方重置时刻，避免轮询间隙回退到滚动窗口并把旧周期消费重新拉入统计与告警。
+func recentPassedResetTime(snap *storage.QuotaSnapshot, nowUTC time.Time, winDur time.Duration) (time.Time, bool) {
+	if snap == nil || strings.TrimSpace(snap.ObservedAt) == "" || strings.TrimSpace(snap.ResetTime) == "" {
+		return time.Time{}, false
+	}
+	obs, err := parseRFC3339(snap.ObservedAt)
+	if err != nil {
+		return time.Time{}, false
+	}
+	age := nowUTC.Sub(obs)
+	if age < 0 || age > 24*time.Hour {
+		return time.Time{}, false
+	}
+	rt, err := parseRFC3339(snap.ResetTime)
+	if err != nil {
+		return time.Time{}, false
+	}
+	rtUTC := rt.UTC()
+	if rtUTC.After(nowUTC) {
+		return time.Time{}, false
+	}
+	if nowUTC.Sub(rtUTC) >= winDur {
+		return time.Time{}, false
+	}
+	if obs.After(rtUTC) || rtUTC.After(obs.Add(winDur+storage.MaxSnapshotSkew)) {
+		return time.Time{}, false
+	}
+	return rtUTC, true
+}
+
 // bucketDurationForWindow 返回统计窗口对应的自然周期长度。
 func bucketDurationForWindow(wk string) time.Duration {
 	switch strings.ToLower(strings.TrimSpace(wk)) {
@@ -631,8 +663,10 @@ func bucketDurationForWindow(wk string) time.Duration {
 	}
 }
 
-// isActiveCycleStartOverride 仅在手动周期起点尚未满 7 天时返回有效起点。
-func isActiveCycleStartOverride(raw string, nowUTC time.Time) (time.Time, bool) {
+// resolveActiveCycleStartOverride 校验手动 7d 周期起算覆盖是否在当前自然周期内仍有效：
+// 必须满足 naturalStart < override <= nowUTC（且未满 7 天）；存在官方 reset_time 时还必须早于 cycleEnd。
+// 当官方进入更新的自然周期（naturalStart >= override）时自动无痕失效。
+func resolveActiveCycleStartOverride(raw string, naturalStart, cycleEnd time.Time, hasOfficialReset bool, nowUTC time.Time) (time.Time, bool) {
 	if strings.TrimSpace(raw) == "" {
 		return time.Time{}, false
 	}
@@ -641,10 +675,16 @@ func isActiveCycleStartOverride(raw string, nowUTC time.Time) (time.Time, bool) 
 		return time.Time{}, false
 	}
 	cu := cs.UTC()
-	if cu.Add(7 * 24 * time.Hour).After(nowUTC) {
-		return cu, true
+	if !cu.After(naturalStart) || cu.After(nowUTC) {
+		return time.Time{}, false
 	}
-	return time.Time{}, false
+	if hasOfficialReset && !cu.Before(cycleEnd) {
+		return time.Time{}, false
+	}
+	if !cu.Add(7 * 24 * time.Hour).After(nowUTC) {
+		return time.Time{}, false
+	}
+	return cu, true
 }
 
 func ComputeWindowBounds(windowKey string, ps storage.PoolSetting, snap *storage.QuotaSnapshot, nowUTC time.Time, loc *time.Location) WindowBounds {
@@ -665,20 +705,20 @@ func ComputeWindowBounds(windowKey string, ps storage.PoolSetting, snap *storage
 					ResetTime: rt.UTC().Format(time.RFC3339),
 				}
 			}
+		} else if passedRT, ok := recentPassedResetTime(snap, nowUTC, 5*time.Hour); ok {
+			b = WindowBounds{
+				Key:   "5h",
+				Start: passedRT,
+				End:   nowUTC,
+			}
 		}
 		b.NaturalStart = b.Start
 		bounds = b
 
 	case "7d":
 		b := WindowBounds{Key: "7d", Start: nowUTC.Add(-7 * 24 * time.Hour), End: nowUTC}
-		if cs, active := isActiveCycleStartOverride(ps.CycleStartOverride, nowUTC); active {
-			b = WindowBounds{
-				Key:       "7d",
-				Start:     cs,
-				End:       cs.Add(7 * 24 * time.Hour),
-				ResetTime: cs.Add(7 * 24 * time.Hour).Format(time.RFC3339),
-			}
-		} else if IsSnapshotFresh(snap, nowUTC) && strings.TrimSpace(snap.ResetTime) != "" {
+		hasOfficialReset := false
+		if IsSnapshotFresh(snap, nowUTC) && strings.TrimSpace(snap.ResetTime) != "" {
 			if rt, err := parseRFC3339(snap.ResetTime); err == nil && rt.After(nowUTC) {
 				b = WindowBounds{
 					Key:       "7d",
@@ -686,9 +726,20 @@ func ComputeWindowBounds(windowKey string, ps storage.PoolSetting, snap *storage
 					End:       rt,
 					ResetTime: rt.UTC().Format(time.RFC3339),
 				}
+				hasOfficialReset = true
+			}
+		} else if passedRT, ok := recentPassedResetTime(snap, nowUTC, 7*24*time.Hour); ok {
+			b = WindowBounds{
+				Key:   "7d",
+				Start: passedRT,
+				End:   nowUTC,
 			}
 		}
 		b.NaturalStart = b.Start
+		if ov, active := resolveActiveCycleStartOverride(ps.CycleStartOverride, b.NaturalStart, b.End, hasOfficialReset, nowUTC); active {
+			b.Start = ov
+			b.CycleStartIsOverride = true
+		}
 		bounds = b
 
 	case "30d":
@@ -723,6 +774,7 @@ func ComputeWindowBounds(windowKey string, ps storage.PoolSetting, snap *storage
 			bounds.Start = detT.UTC()
 			bounds.CycleResetAt = detT.UTC().Format(time.RFC3339)
 			bounds.ResetReason = snap.ResetReason
+			bounds.CycleStartIsOverride = false
 		}
 	}
 	return bounds
@@ -817,7 +869,7 @@ func (e *Engine) EvaluateCarpoolContext(ctx context.Context, carpoolID int64, wi
 	maxStart := nowUTC.Add(-32 * 24 * time.Hour)
 	for _, ps := range psMap {
 		if strings.TrimSpace(ps.CycleStartOverride) != "" {
-			if cs, err := parseRFC3339(ps.CycleStartOverride); err == nil && cs.Before(maxStart) {
+			if cs, err := parseRFC3339(ps.CycleStartOverride); err == nil && cs.Add(7*24*time.Hour).After(nowUTC) && cs.Before(maxStart) {
 				maxStart = cs.UTC()
 			}
 		}
@@ -930,7 +982,6 @@ func (e *Engine) EvaluateCarpoolContext(ctx context.Context, carpoolID int64, wi
 	for _, pool := range poolList {
 		allPoolSummaries[pool] = make(map[string]PoolSummary, 4)
 		ps := psMap[pool]
-		_, hasActiveOverride := isActiveCycleStartOverride(ps.CycleStartOverride, nowUTC)
 		for _, wk := range windowList {
 			bucket := SnapshotBucketForPoolWindow(pool, wk)
 			var snap *storage.QuotaSnapshot
@@ -1027,7 +1078,7 @@ func (e *Engine) EvaluateCarpoolContext(ctx context.Context, carpoolID int64, wi
 			calOffUsed := 0.0
 			liveCap := 0.0
 
-			if snap != nil && isSnapshotValidForCycle(snap, nowUTC, 24*time.Hour, bounds, wk, ps.CycleStartOverride) {
+			if snap != nil && isSnapshotValidForCycle(snap, nowUTC, 24*time.Hour, bounds, wk) {
 				hasSnap = true
 				offRemPct = clampPct(snap.RemainingFraction * 100.0)
 				offSrc = snap.Source
@@ -1173,7 +1224,7 @@ func (e *Engine) EvaluateCarpoolContext(ctx context.Context, carpoolID int64, wi
 				CycleStartOverride:   ps.CycleStartOverride,
 				UnreportedGapPct:     round2(gapPct),
 				EffectiveCycleStart:  bounds.Start.UTC().Format(time.RFC3339),
-				CycleStartIsOverride: wk == "7d" && hasActiveOverride,
+				CycleStartIsOverride: wk == "7d" && bounds.CycleStartIsOverride,
 				CycleResetAt:         bounds.CycleResetAt,
 				CycleResetReason:     bounds.ResetReason,
 			}
@@ -1993,7 +2044,7 @@ func (e *Engine) CheckAndAlert(carpoolID int64) ([]PendingAlert, error) {
 		}
 		ps := psByPool[poolKey]
 		bounds := ComputeWindowBounds(wk, ps, &sn, nowUTC, e.loc)
-		if !isSnapshotValidForCycle(&sn, nowUTC, 2*time.Hour, bounds, wk, ps.CycleStartOverride) {
+		if !isSnapshotValidForCycle(&sn, nowUTC, 2*time.Hour, bounds, wk) {
 			continue
 		}
 		if sn.PrevRemainingFraction >= 0 && (sn.PrevRemainingFraction-sn.RemainingFraction) >= 0.03 {

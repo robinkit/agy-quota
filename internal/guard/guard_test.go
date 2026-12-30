@@ -2113,3 +2113,361 @@ func TestPool30dFollowsWeeklyResetSurvivesRolloverAndSuppressesEarlyAlerts(t *te
 		t.Fatalf("expected calibrated alerts %s and %s, got %+v", want7dKey, want30dKey, dispEarly.teamAlerts)
 	}
 }
+
+func TestStaleCycleStartOverrideAutoExpiresOnOfficialResetAndStopsFalseAlerts(t *testing.T) {
+	store, err := storage.OpenServerStore(":memory:")
+	if err != nil {
+		t.Fatalf("OpenServerStore: %v", err)
+	}
+	defer store.Close()
+
+	cp, _, err := store.CreateCarpool("线上复现车队", 4)
+	if err != nil {
+		t.Fatalf("CreateCarpool: %v", err)
+	}
+	// 4 名成员均摊：Gemini 参考池 7d $2400 -> 每人 $600；Claude 参考池 7d $50 -> 每人 $12.50
+	m1, _, err := store.CreateMember(cp.ID, "sunzk1025@example.com", "sunzk1025", "", "101", storage.RoleMember, 1, -1, -1)
+	if err != nil {
+		t.Fatalf("CreateMember m1: %v", err)
+	}
+	m2, _, err := store.CreateMember(cp.ID, "jiangpan@example.com", "江畔", "", "102", storage.RoleMember, 1, -1, -1)
+	if err != nil {
+		t.Fatalf("CreateMember m2: %v", err)
+	}
+	m3, _, err := store.CreateMember(cp.ID, "ikirito@example.com", "ikirito", "", "103", storage.RoleMember, 1, -1, -1)
+	if err != nil {
+		t.Fatalf("CreateMember m3: %v", err)
+	}
+	m4, _, err := store.CreateMember(cp.ID, "member4@example.com", "队友4", "", "104", storage.RoleMember, 1, -1, -1)
+	if err != nil {
+		t.Fatalf("CreateMember m4: %v", err)
+	}
+	if _, err := store.UpdateTelegramConfig(cp.ID, storage.TelegramConfig{
+		Enabled:     true,
+		BotToken:    "123:TOK",
+		AdminChatID: "900",
+	}); err != nil {
+		t.Fatalf("UpdateTelegramConfig: %v", err)
+	}
+	if _, err := store.UpsertPricing(cp.ID, pricing.ModelPrice{
+		ModelPattern: "gemini-exact-100", MatchType: pricing.MatchTypeExact, Pool: pricing.PoolGemini, OutputPrice: 100,
+	}); err != nil {
+		t.Fatalf("UpsertPricing gemini: %v", err)
+	}
+	if _, err := store.UpsertPricing(cp.ID, pricing.ModelPrice{
+		ModelPattern: "claude-exact-100", MatchType: pricing.MatchTypeExact, Pool: pricing.PoolClaudeGPT, OutputPrice: 100,
+	}); err != nil {
+		t.Fatalf("UpsertPricing claude: %v", err)
+	}
+
+	// 复现 2026-12-30 20:29 CST (12:29 UTC) 线上状态
+	now := time.Date(2026, 12, 30, 12, 29, 0, 0, time.UTC)
+	store.SetNowFunc(func() time.Time { return now })
+
+	// 1. 两个池都配置了 cycle_start_override（均未满 7 天）：
+	//    - gemini: 2026-12-28T21:00:00Z（已落后于 2026-12-30T10:51:49Z 官方重置起点，应自动失效）
+	//    - claude_gpt: 2026-12-24T22:51:00Z（仍落在当前官方周期 [2026-12-23T20:01:13Z, 2026-12-30T20:01:13Z] 内，应继续生效但保留官方 reset_time 与快照）
+	if _, err := store.UpsertPoolSetting(cp.ID, storage.PoolSetting{
+		Pool:               pricing.PoolGemini,
+		Cap5hUSD:           600,
+		Cap7dUSD:           2400,
+		Cap30dUSD:          9600,
+		CycleStartOverride: "2026-12-28T21:00:00Z",
+	}); err != nil {
+		t.Fatalf("UpsertPoolSetting gemini: %v", err)
+	}
+	if _, err := store.UpsertPoolSetting(cp.ID, storage.PoolSetting{
+		Pool:               pricing.PoolClaudeGPT,
+		Cap5hUSD:           25,
+		Cap7dUSD:           50,
+		Cap30dUSD:          200,
+		CycleStartOverride: "2026-12-24T22:51:00Z",
+	}); err != nil {
+		t.Fatalf("UpsertPoolSetting claude_gpt: %v", err)
+	}
+
+	// 2. 写入重置前旧周期高额流水（12/29 12:00Z，处于 12/28 21:00Z 之后、12/30 10:51:49Z 之前）
+	//    以及重置后新周期少量流水（12/30 11:30Z）
+	if _, err := store.InsertUsageEvents(cp.ID, m1.ID, []scanner.UsageRecord{
+		{SessionHash: "pre-m1-gem-00001", StepIndex: 1, CreatedAt: "2026-12-29T12:00:00Z", Model: "gemini-exact-100", OutputTokens: 6_135_200}, // $613.52 (> $600 触限)
+		{SessionHash: "post-m1-gem-0001", StepIndex: 1, CreatedAt: "2026-12-30T11:30:00Z", Model: "gemini-exact-100", OutputTokens: 600_000},   // $60.00
+		{SessionHash: "pre-ov-cld-00001", StepIndex: 1, CreatedAt: "2026-12-24T12:00:00Z", Model: "claude-exact-100", OutputTokens: 150_000},   // $15.00 (早于 claude override)
+		{SessionHash: "post-ov-cld-0001", StepIndex: 1, CreatedAt: "2026-12-29T12:00:00Z", Model: "claude-exact-100", OutputTokens: 23_300},    // $2.33 (晚于 claude override)
+	}, now); err != nil {
+		t.Fatalf("InsertUsageEvents m1: %v", err)
+	}
+	if _, err := store.InsertUsageEvents(cp.ID, m2.ID, []scanner.UsageRecord{
+		{SessionHash: "pre-m2-gem-00001", StepIndex: 1, CreatedAt: "2026-12-29T12:00:00Z", Model: "gemini-exact-100", OutputTokens: 5_327_600}, // $532.76 (> 80% 预警)
+		{SessionHash: "post-m2-gem-0001", StepIndex: 1, CreatedAt: "2026-12-30T11:40:00Z", Model: "gemini-exact-100", OutputTokens: 400_000},   // $40.00
+	}, now); err != nil {
+		t.Fatalf("InsertUsageEvents m2: %v", err)
+	}
+	if _, err := store.InsertUsageEvents(cp.ID, m3.ID, []scanner.UsageRecord{
+		{SessionHash: "pre-m3-gem-00001", StepIndex: 1, CreatedAt: "2026-12-29T12:00:00Z", Model: "gemini-exact-100", OutputTokens: 5_866_000}, // $586.60 (> 80% 预警)
+		{SessionHash: "post-m3-gem-0001", StepIndex: 1, CreatedAt: "2026-12-30T11:50:00Z", Model: "gemini-exact-100", OutputTokens: 200_000},   // $20.00
+	}, now); err != nil {
+		t.Fatalf("InsertUsageEvents m3: %v", err)
+	}
+	if _, err := store.InsertUsageEvents(cp.ID, m4.ID, []scanner.UsageRecord{
+		{SessionHash: "pre-m4-gem-00001", StepIndex: 1, CreatedAt: "2026-12-29T12:00:00Z", Model: "gemini-exact-100", OutputTokens: 2_968_200}, // $296.82
+	}, now); err != nil {
+		t.Fatalf("InsertUsageEvents m4: %v", err)
+	}
+
+	// 3. 写入官方快照（先写旧周期快照，再自然轮转到新周期并连续上报两次）
+	if err := store.UpsertQuotaSnapshotContext(context.Background(), cp.ID, scanner.OfficialQuotaRecord{
+		BucketID:          "gemini-weekly",
+		RemainingFraction: 0.20,
+		ResetTime:         "2026-12-30T10:51:49Z",
+		ObservedAt:        "2026-12-30T10:30:00Z",
+	}, storage.QuotaSourceCLI, m3.ID); err != nil {
+		t.Fatalf("seed old gemini-weekly: %v", err)
+	}
+	if err := store.UpsertQuotaSnapshotContext(context.Background(), cp.ID, scanner.OfficialQuotaRecord{
+		BucketID:          "gemini-weekly",
+		RemainingFraction: 0.951824,
+		ResetTime:         "2027-01-06T10:51:49Z",
+		ObservedAt:        "2026-12-30T11:51:11Z",
+	}, storage.QuotaSourceCLI, m3.ID); err != nil {
+		t.Fatalf("upsert post-rollover gemini-weekly #1: %v", err)
+	}
+	if err := store.UpsertQuotaSnapshotContext(context.Background(), cp.ID, scanner.OfficialQuotaRecord{
+		BucketID:          "gemini-weekly",
+		RemainingFraction: 0.946548,
+		ResetTime:         "2027-01-06T10:51:49Z",
+		ObservedAt:        "2026-12-30T12:19:30Z",
+	}, storage.QuotaSourceCLI, m3.ID); err != nil {
+		t.Fatalf("upsert post-rollover gemini-weekly #2: %v", err)
+	}
+	if err := store.UpsertQuotaSnapshotContext(context.Background(), cp.ID, scanner.OfficialQuotaRecord{
+		BucketID:          "3p-weekly",
+		RemainingFraction: 0.609931,
+		ResetTime:         "2026-12-30T20:01:13Z",
+		ObservedAt:        "2026-12-30T12:19:30Z",
+	}, storage.QuotaSourceCLI, m3.ID); err != nil {
+		t.Fatalf("upsert 3p-weekly: %v", err)
+	}
+
+	disp := &personalCaptureDispatcher{}
+	eng := New(store, DefaultLocation(), disp)
+	eng.SetNowFunc(func() time.Time { return now })
+
+	rep, err := eng.EvaluateCarpool(cp.ID, "7d")
+	if err != nil {
+		t.Fatalf("EvaluateCarpool: %v", err)
+	}
+
+	// 验证 Gemini 7d：旧 override 已失效，对齐官方新周期，使用官方快照并反推校准容量
+	gem7 := rep.AllPoolSummaries[pricing.PoolGemini]["7d"]
+	if !gem7.HasOfficialSnapshot || math.Abs(gem7.OfficialRemainingPct-94.65) > 0.02 {
+		t.Fatalf("gemini 7d must use fresh official snapshot (~94.65%%), got %+v", gem7)
+	}
+	if gem7.CycleStartIsOverride {
+		t.Fatalf("stale gemini cycle_start_override must auto-expire after official reset, got %+v", gem7)
+	}
+	if gem7.EffectiveCycleStart != "2026-12-30T10:51:49Z" || gem7.ResetTime != "2027-01-06T10:51:49Z" {
+		t.Fatalf("gemini 7d cycle bounds must match official reset_time, got start=%s reset=%s", gem7.EffectiveCycleStart, gem7.ResetTime)
+	}
+	if math.Abs(gem7.SpentUSD-120.0) > 0.01 {
+		t.Fatalf("gemini 7d spent must exclude pre-reset spend and equal $120, got %.2f", gem7.SpentUSD)
+	}
+	wantGemCap := 120.0 / (1.0 - 0.946548)
+	if gem7.CapSource != "calibrated" || math.Abs(gem7.EffectiveCapUSD-wantGemCap) > 1.0 {
+		t.Fatalf("gemini 7d must calibrate cap (~$%.2f) once >=5%% used post-reset, got %+v", wantGemCap, gem7)
+	}
+
+	// 验证 Claude & GPT 7d：合法周期内 override 继续截断起点，但不伪造 reset_time 也不丢弃官方快照
+	cld7 := rep.AllPoolSummaries[pricing.PoolClaudeGPT]["7d"]
+	if !cld7.HasOfficialSnapshot || math.Abs(cld7.OfficialRemainingPct-60.99) > 0.02 {
+		t.Fatalf("claude_gpt 7d with valid mid-cycle override must retain official snapshot (~60.99%%), got %+v", cld7)
+	}
+	if !cld7.CycleStartIsOverride || cld7.EffectiveCycleStart != "2026-12-24T22:51:00Z" {
+		t.Fatalf("claude_gpt 7d valid mid-cycle override must stay active at 2026-12-24T22:51:00Z, got %+v", cld7)
+	}
+	if cld7.ResetTime != "2026-12-30T20:01:13Z" {
+		t.Fatalf("claude_gpt 7d must preserve official reset_time 2026-12-30T20:01:13Z instead of override+7d, got %s", cld7.ResetTime)
+	}
+	if math.Abs(cld7.SpentUSD-2.33) > 0.01 {
+		t.Fatalf("claude_gpt 7d must count only post-override spend $2.33, got %.2f", cld7.SpentUSD)
+	}
+
+	// 验证 CheckAndAlert：不会再误发任何 gemini:7d 成员配额预警/触限，且持久化了 cap_7d_calibrated
+	if _, err := eng.CheckAndAlert(cp.ID); err != nil {
+		t.Fatalf("CheckAndAlert: %v", err)
+	}
+	for _, a := range disp.teamAlerts {
+		if containsSubstr(a.RuleKey, "member_window_quota:") && containsSubstr(a.RuleKey, ":gemini:7d:") {
+			t.Fatalf("must not emit false gemini:7d quota alert after official reset, got %+v", a)
+		}
+	}
+	psGem, err := store.GetPoolSetting(cp.ID, pricing.PoolGemini)
+	if err != nil || psGem == nil {
+		t.Fatalf("GetPoolSetting gemini: %v", err)
+	}
+	if math.Abs(psGem.Cap7dCalibrated-wantGemCap) > 1.0 {
+		t.Fatalf("expected persisted cap_7d_calibrated ~$%.2f, got %+v", wantGemCap, psGem)
+	}
+}
+
+func TestOfficialResetPollingGapAndBlankResetRolloverPreventStaleSpend(t *testing.T) {
+	store, err := storage.OpenServerStore(":memory:")
+	if err != nil {
+		t.Fatalf("OpenServerStore: %v", err)
+	}
+	defer store.Close()
+
+	cp, _, err := store.CreateCarpool("轮询空窗与空Reset测试车队", 4)
+	if err != nil {
+		t.Fatalf("CreateCarpool: %v", err)
+	}
+	m, _, err := store.CreateMember(cp.ID, "gap@example.com", "Alice", "", "201", storage.RoleMember, 1, -1, -1)
+	if err != nil {
+		t.Fatalf("CreateMember: %v", err)
+	}
+	if _, err := store.UpdateTelegramConfig(cp.ID, storage.TelegramConfig{
+		Enabled:     true,
+		BotToken:    "123:TOK",
+		AdminChatID: "901",
+	}); err != nil {
+		t.Fatalf("UpdateTelegramConfig: %v", err)
+	}
+	if _, err := store.UpsertPricing(cp.ID, pricing.ModelPrice{
+		ModelPattern: "gemini-gap-100", MatchType: pricing.MatchTypeExact, Pool: pricing.PoolGemini, OutputPrice: 100,
+	}); err != nil {
+		t.Fatalf("UpsertPricing: %v", err)
+	}
+
+	oldReset := time.Date(2026, 12, 30, 10, 51, 49, 0, time.UTC)
+	// 旧周期起算覆盖早于 oldReset
+	if _, err := store.UpsertPoolSetting(cp.ID, storage.PoolSetting{
+		Pool:               pricing.PoolGemini,
+		Cap5hUSD:           600,
+		Cap7dUSD:           2400,
+		Cap30dUSD:          9600,
+		CycleStartOverride: "2026-12-28T21:00:00Z",
+	}); err != nil {
+		t.Fatalf("UpsertPoolSetting: %v", err)
+	}
+
+	// 旧周期大额消耗 $2500（超过全队参考池 $2400），发生在 oldReset 前 2 小时
+	if _, err := store.InsertUsageEvents(cp.ID, m.ID, []scanner.UsageRecord{
+		{SessionHash: "gap-old-spend-01", StepIndex: 1, CreatedAt: oldReset.Add(-2 * time.Hour).Format(time.RFC3339), Model: "gemini-gap-100", OutputTokens: 25_000_000},
+	}, oldReset); err != nil {
+		t.Fatalf("InsertUsageEvents: %v", err)
+	}
+	// oldReset 前 10 分钟采到的旧快照
+	store.SetNowFunc(func() time.Time { return oldReset.Add(-10 * time.Minute) })
+	if err := store.UpsertQuotaSnapshotContext(context.Background(), cp.ID, scanner.OfficialQuotaRecord{
+		BucketID:          "gemini-weekly",
+		RemainingFraction: 0.10,
+		ResetTime:         oldReset.Format(time.RFC3339),
+		ObservedAt:        oldReset.Add(-10 * time.Minute).Format(time.RFC3339),
+	}, storage.QuotaSourceCLI, m.ID); err != nil {
+		t.Fatalf("seed pre-reset snapshot: %v", err)
+	}
+
+	// 1. 刚过 oldReset 15 分钟、CLI 尚未同步新快照（轮询空窗期）：
+	//    HasOfficialSnapshot 必须为 false，但起点已推进至 oldReset，旧周期 $2500 不被拉回，也不误告警。
+	gapNow := oldReset.Add(15 * time.Minute)
+	disp := &personalCaptureDispatcher{}
+	eng := New(store, DefaultLocation(), disp)
+	eng.SetNowFunc(func() time.Time { return gapNow })
+	repGap, err := eng.EvaluateCarpool(cp.ID, "7d")
+	if err != nil {
+		t.Fatalf("EvaluateCarpool gap: %v", err)
+	}
+	gGap := repGap.AllPoolSummaries[pricing.PoolGemini]["7d"]
+	if gGap.HasOfficialSnapshot || gGap.CycleStartIsOverride {
+		t.Fatalf("during post-reset polling gap expected HasOfficialSnapshot=false CycleStartIsOverride=false, got %+v", gGap)
+	}
+	if gGap.EffectiveCycleStart != oldReset.Format(time.RFC3339) || gGap.SpentUSD != 0 {
+		t.Fatalf("during post-reset polling gap expected start=%s spent=0, got %+v", oldReset.Format(time.RFC3339), gGap)
+	}
+	if _, err := eng.CheckAndAlert(cp.ID); err != nil {
+		t.Fatalf("CheckAndAlert gap: %v", err)
+	}
+	for _, a := range disp.teamAlerts {
+		if containsSubstr(a.RuleKey, "member_window_quota:") && containsSubstr(a.RuleKey, ":gemini:7d:") {
+			t.Fatalf("must not emit false gemini:7d alert during polling gap, got %+v", a)
+		}
+	}
+
+	// 2. CLI 上报满额待启快照（remaining_fraction=1.0, reset_time=""）并连续上报两次：
+	//    以 oldReset 作为新周期锚点，7d=0 且官方剩 100%，同时 30d 完整保留历史账单。
+	obs1 := oldReset.Add(20 * time.Minute)
+	store.SetNowFunc(func() time.Time { return obs1 })
+	res1, err := store.UpsertQuotaSnapshotDetailedContext(context.Background(), cp.ID, scanner.OfficialQuotaRecord{
+		BucketID:          "gemini-weekly",
+		RemainingFraction: 1.0,
+		ResetTime:         "",
+		ObservedAt:        obs1.Format(time.RFC3339),
+	}, storage.QuotaSourceCLI, m.ID, storage.QuotaSnapshotUpsertOptions{})
+	if err != nil {
+		t.Fatalf("upsert blank-reset #1: %v", err)
+	}
+	if res1.AutoResetTriggered || res1.ResetReason != storage.QuotaResetReasonOfficialRollover || res1.DetectedResetAt == "" {
+		t.Fatalf("expected official_rollover anchor without AutoResetTriggered, got %+v", res1)
+	}
+
+	obs2 := oldReset.Add(30 * time.Minute)
+	store.SetNowFunc(func() time.Time { return obs2 })
+	res2, err := store.UpsertQuotaSnapshotDetailedContext(context.Background(), cp.ID, scanner.OfficialQuotaRecord{
+		BucketID:          "gemini-weekly",
+		RemainingFraction: 1.0,
+		ResetTime:         "",
+		ObservedAt:        obs2.Format(time.RFC3339),
+	}, storage.QuotaSourceCLI, m.ID, storage.QuotaSnapshotUpsertOptions{})
+	if err != nil {
+		t.Fatalf("upsert blank-reset #2: %v", err)
+	}
+	if res2.DetectedResetAt != res1.DetectedResetAt {
+		t.Fatalf("subsequent blank-reset report must preserve rollover anchor %q, got %q", res1.DetectedResetAt, res2.DetectedResetAt)
+	}
+
+	eng.SetNowFunc(func() time.Time { return obs2.Add(time.Minute) })
+	repBlank, err := eng.EvaluateCarpool(cp.ID, "7d")
+	if err != nil {
+		t.Fatalf("EvaluateCarpool blank rollover: %v", err)
+	}
+	gBlank := repBlank.AllPoolSummaries[pricing.PoolGemini]["7d"]
+	g30Blank := repBlank.AllPoolSummaries[pricing.PoolGemini]["30d"]
+	if !gBlank.HasOfficialSnapshot || math.Abs(gBlank.OfficialRemainingPct-100) > 0.01 || gBlank.SpentUSD != 0 {
+		t.Fatalf("expected 100%% official remaining and $0 spent after blank-reset rollover, got %+v", gBlank)
+	}
+	if gBlank.EffectiveCycleStart != oldReset.Format(time.RFC3339) {
+		t.Fatalf("expected blank-reset rollover effective start %s, got %s", oldReset.Format(time.RFC3339), gBlank.EffectiveCycleStart)
+	}
+	if math.Abs(g30Blank.SpentUSD-2500) > 0.01 {
+		t.Fatalf("natural rollover must not wipe 30d history ($2500), got %+v", g30Blank)
+	}
+
+	// 3. 产生新周期消费并带上新 reset_time（oldReset + 7d）后，rollover 锚点自动清除
+	obs3 := oldReset.Add(45 * time.Minute)
+	if _, err := store.InsertUsageEvents(cp.ID, m.ID, []scanner.UsageRecord{
+		{SessionHash: "gap-new-spend-01", StepIndex: 1, CreatedAt: oldReset.Add(40 * time.Minute).Format(time.RFC3339), Model: "gemini-gap-100", OutputTokens: 1_000_000}, // $100
+	}, obs3); err != nil {
+		t.Fatalf("InsertUsageEvents new cycle: %v", err)
+	}
+	store.SetNowFunc(func() time.Time { return obs3 })
+	res3, err := store.UpsertQuotaSnapshotDetailedContext(context.Background(), cp.ID, scanner.OfficialQuotaRecord{
+		BucketID:          "gemini-weekly",
+		RemainingFraction: 0.94,
+		ResetTime:         oldReset.Add(7 * 24 * time.Hour).Format(time.RFC3339),
+		ObservedAt:        obs3.Format(time.RFC3339),
+	}, storage.QuotaSourceCLI, m.ID, storage.QuotaSnapshotUpsertOptions{})
+	if err != nil {
+		t.Fatalf("upsert active new cycle snapshot: %v", err)
+	}
+	if res3.DetectedResetAt != "" {
+		t.Fatalf("rollover anchor must clear once new reset_time arrives, got %+v", res3)
+	}
+	eng.SetNowFunc(func() time.Time { return obs3.Add(time.Minute) })
+	repActive, err := eng.EvaluateCarpool(cp.ID, "7d")
+	if err != nil {
+		t.Fatalf("EvaluateCarpool active: %v", err)
+	}
+	gActive := repActive.AllPoolSummaries[pricing.PoolGemini]["7d"]
+	if !gActive.HasOfficialSnapshot || math.Abs(gActive.SpentUSD-100) > 0.01 || gActive.CycleResetAt != "" {
+		t.Fatalf("expected clean active new cycle with $100 spent and empty CycleResetAt, got %+v", gActive)
+	}
+}

@@ -338,6 +338,10 @@ func (s *Server) handleDashboard(w http.ResponseWriter, r *http.Request, auth *A
 									pw.hasResetTime = true
 									pw.resetTime = resetUTC
 									pw.aligned = true
+								} else if nowUTC.Sub(resetUTC) < winDur && !obsUTC.After(resetUTC) && !resetUTC.After(obsUTC.Add(winDur+storage.MaxSnapshotSkew)) {
+									// 官方重置时刻刚过、等待下次快照同步期间，先以该 reset_time 为新周期起点，避免拉回旧周期消费。
+									pw.start = resetUTC
+									pw.aligned = true
 								}
 							}
 						} else if rf >= 1.0-1e-9 || qSource == "manual_official" {

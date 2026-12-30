@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/agy-quota/agy-quota/internal/guard"
+	"github.com/agy-quota/agy-quota/internal/pricing"
 	"github.com/agy-quota/agy-quota/internal/scanner"
 	"github.com/agy-quota/agy-quota/internal/storage"
 	"github.com/agy-quota/agy-quota/internal/version"
@@ -1293,5 +1294,123 @@ func TestTelegramTodayQuotaNoFalseCriticalAndNeutralDisplay(t *testing.T) {
 	}, false)
 	if zeroLine != "⚪ <code>今日</code> $0.00" {
 		t.Fatalf("unexpected zero-spend today line: %q", zeroLine)
+	}
+}
+
+func TestTelegramStatusUsesOfficial7dAfterRolloverWithStaleAndMidCycleOverrides(t *testing.T) {
+	store, err := storage.OpenServerStore(":memory:")
+	if err != nil {
+		t.Fatalf("OpenServerStore: %v", err)
+	}
+	defer store.Close()
+
+	loc := guard.DefaultLocation()
+	fixedNow := time.Date(2026, 12, 30, 12, 29, 0, 0, time.UTC) // 2026-12-30 20:29 CST
+	store.SetNowFunc(func() time.Time { return fixedNow })
+
+	cp, _, err := store.CreateCarpool("线上复现群", 4)
+	if err != nil {
+		t.Fatalf("CreateCarpool: %v", err)
+	}
+	m1, _, err := store.CreateMember(cp.ID, "sunzk1025@example.com", "sunzk1025", "", "961", storage.RoleAdmin, 1, -1, -1)
+	if err != nil {
+		t.Fatalf("CreateMember m1: %v", err)
+	}
+	if _, _, err := store.CreateMember(cp.ID, "other@example.com", "队友B", "", "", storage.RoleMember, 1, -1, -1); err != nil {
+		t.Fatalf("CreateMember m2: %v", err)
+	}
+	if _, err := store.UpdateTelegramConfig(cp.ID, storage.TelegramConfig{
+		Enabled:     true,
+		BotToken:    "961:ROLLOVERTOK",
+		AdminChatID: "961",
+	}); err != nil {
+		t.Fatalf("UpdateTelegramConfig: %v", err)
+	}
+	if _, err := store.UpsertPricing(cp.ID, pricing.ModelPrice{
+		ModelPattern: "gemini-tg-100", MatchType: pricing.MatchTypeExact, Pool: pricing.PoolGemini, OutputPrice: 100,
+	}); err != nil {
+		t.Fatalf("UpsertPricing gemini: %v", err)
+	}
+	if _, err := store.UpsertPricing(cp.ID, pricing.ModelPrice{
+		ModelPattern: "claude-tg-100", MatchType: pricing.MatchTypeExact, Pool: pricing.PoolClaudeGPT, OutputPrice: 100,
+	}); err != nil {
+		t.Fatalf("UpsertPricing claude: %v", err)
+	}
+
+	// 与线上完全一致的 pool_settings.cycle_start_override
+	if _, err := store.UpsertPoolSetting(cp.ID, storage.PoolSetting{
+		Pool:               pricing.PoolGemini,
+		Cap5hUSD:           600,
+		Cap7dUSD:           2400,
+		Cap30dUSD:          9600,
+		CycleStartOverride: "2026-12-28T21:00:00Z",
+	}); err != nil {
+		t.Fatalf("UpsertPoolSetting gemini: %v", err)
+	}
+	if _, err := store.UpsertPoolSetting(cp.ID, storage.PoolSetting{
+		Pool:               pricing.PoolClaudeGPT,
+		Cap5hUSD:           25,
+		Cap7dUSD:           50,
+		Cap30dUSD:          200,
+		CycleStartOverride: "2026-12-24T22:51:00Z",
+	}); err != nil {
+		t.Fatalf("UpsertPoolSetting claude_gpt: %v", err)
+	}
+
+	// 旧周期 Gemini 消费 $2,029.70（重置前）+ 新周期 Gemini 消费 $120.00（重置后）+ Claude 消费 $2.33
+	if _, err := store.InsertUsageEvents(cp.ID, m1.ID, []scanner.UsageRecord{
+		{SessionHash: "tg-gem-pre-00001", StepIndex: 1, CreatedAt: "2026-12-29T12:00:00Z", Model: "gemini-tg-100", OutputTokens: 20_297_000},
+		{SessionHash: "tg-gem-post-0001", StepIndex: 1, CreatedAt: "2026-12-30T11:30:00Z", Model: "gemini-tg-100", OutputTokens: 1_200_000},
+		{SessionHash: "tg-cld-post-0001", StepIndex: 1, CreatedAt: "2026-12-29T12:00:00Z", Model: "claude-tg-100", OutputTokens: 23_300},
+	}, fixedNow); err != nil {
+		t.Fatalf("InsertUsageEvents: %v", err)
+	}
+
+	// 写入与线上一致的官方快照
+	for _, rec := range []scanner.OfficialQuotaRecord{
+		{BucketID: "gemini-5h", RemainingFraction: 0.674178, ResetTime: "2026-12-30T13:32:24Z", ObservedAt: "2026-12-30T12:19:30Z"},
+		{BucketID: "gemini-weekly", RemainingFraction: 0.946548, ResetTime: "2027-01-06T10:51:49Z", ObservedAt: "2026-12-30T12:19:30Z"},
+		{BucketID: "3p-5h", RemainingFraction: 1.0, ResetTime: "", ObservedAt: "2026-12-30T12:19:30Z"},
+		{BucketID: "3p-weekly", RemainingFraction: 0.609931, ResetTime: "2026-12-30T20:01:13Z", ObservedAt: "2026-12-30T12:19:30Z"},
+	} {
+		if err := store.UpsertQuotaSnapshotContext(context.Background(), cp.ID, rec, storage.QuotaSourceCLI, m1.ID); err != nil {
+			t.Fatalf("UpsertQuotaSnapshot %s: %v", rec.BucketID, err)
+		}
+	}
+
+	eng := guard.New(store, loc, nil)
+	eng.SetNowFunc(func() time.Time { return fixedNow })
+	n := New(store, eng, loc)
+	ctx := context.Background()
+
+	statusReply := n.HandleCommandText(ctx, "961:ROLLOVERTOK", "961", "private", "961", "/status")
+	// Gemini 7d 必须显示官方剩余 94.7% (官方)、新周期消费 $120.00 与真实重置时间 01/06 18:51，
+	// 不能再显示旧周期 $2,029.70 或假重置时间 01/05 05:00；30d 保留完整近 30 天历史消费 $2,149.70。
+	for _, want := range []string{
+		"<b>94.7%</b> · $120.00/",
+		"(官方)",
+		"01/06 18:51",
+		"$2,149.70/",
+		"<b>61.0%</b> · $2.33/",
+		"12/31 04:01",
+		"7d 合计 <b>$122.33</b>",
+	} {
+		if !strings.Contains(statusReply, want) {
+			t.Fatalf("/status missing %q, got:\n%s", want, statusReply)
+		}
+	}
+	for _, forbidden := range []string{"01/05 05:00", "01/01 06:51", "$2,029.70"} {
+		if strings.Contains(statusReply, forbidden) {
+			t.Fatalf("/status must not contain stale value %q, got:\n%s", forbidden, statusReply)
+		}
+	}
+	// 确认 5h 和两个 7d 共出现 4 次 "(官方)"（gemini-5h, gemini-7d, 3p-5h, 3p-7d）
+	if cnt := strings.Count(statusReply, "(官方)"); cnt != 4 {
+		t.Fatalf("expected all 4 official buckets (5h+7d x2) to be marked (官方), got count=%d:\n%s", cnt, statusReply)
+	}
+
+	meReply := n.HandleCommandText(ctx, "961:ROLLOVERTOK", "961", "private", "961", "/me")
+	if strings.Contains(meReply, "$2,029.70") || !strings.Contains(meReply, "$120.00") {
+		t.Fatalf("/me must show only post-reset Gemini 7d spend ($120.00), got:\n%s", meReply)
 	}
 }

@@ -217,6 +217,14 @@ func TestCycleStartOverrideDualPoolIsolationAutoExpireAndLowSampleGuard(t *testi
 	if gNext.EffectiveCycleStart != nextReset.Add(-7*24*time.Hour).Format(time.RFC3339) {
 		t.Fatalf("next cycle effective_cycle_start mismatch: got %s", gNext.EffectiveCycleStart)
 	}
+	// 同步校验 /api/dashboard 中由 guard.Engine 计算的成员 7d Quotas 与顶层池子汇总口径完全一致（已排除旧周期流水）
+	for _, mc := range dashNextCycle.Members {
+		for _, q := range mc.Quotas {
+			if q.Pool == pricing.PoolGemini && q.WindowKey == "7d" && q.SpentUSD > 0.01 {
+				t.Fatalf("member %s gemini 7d quota must also exclude pre-reset spend after rollover, got %+v", mc.Name, q)
+			}
+		}
+	}
 }
 
 func TestAdminPoolsCycleStartOverrideValidationAndAuth(t *testing.T) {
