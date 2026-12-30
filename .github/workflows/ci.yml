@@ -52,5 +52,5 @@ jobs:
           push: false
           tags: agy-quota:ci
           build-args: |
-            VERSION=0.7.0-ci
+            VERSION=0.7.1-ci
             COMMIT=${{ github.sha }}

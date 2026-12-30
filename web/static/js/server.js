@@ -15,7 +15,7 @@ import {
   renderMemberCardHTML,
   saveDisplayMode,
   showToast,
-} from '/static/js/utils.js?v=0.7.0';
+} from '/static/js/utils.js?v=0.7.1';
 
 const OWNER_PAGES = ['dashboard', 'members', 'pricing', 'telegram', 'carpool'];
 

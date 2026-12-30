@@ -8,7 +8,7 @@ RUN go mod download
 COPY . .
 ARG TARGETOS=linux
 ARG TARGETARCH=amd64
-ARG VERSION=0.7.0
+ARG VERSION=0.7.1
 ARG COMMIT=docker
 RUN CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} go build -trimpath \
     -ldflags="-s -w -X github.com/agy-quota/agy-quota/internal/version.Version=${VERSION} -X github.com/agy-quota/agy-quota/internal/version.Commit=${COMMIT}" \
