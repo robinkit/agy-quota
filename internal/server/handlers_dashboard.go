@@ -375,7 +375,7 @@ func (s *Server) handleDashboard(w http.ResponseWriter, r *http.Request, auth *A
 		}
 
 		gp := report.AllPoolSummaries[pKey][window]
-		if at, e := parseDashboardRFC3339(gp.CycleResetAt); e == nil && at.After(pw.start) && !at.After(nowUTC) {
+		if at, e := parseDashboardRFC3339(gp.CycleResetAt); e == nil && !at.Before(pw.start) && !at.After(nowUTC) {
 			pw.start = at
 			pw.aligned = true
 			pw.cycleStartIsOverride = false
@@ -610,21 +610,35 @@ func (s *Server) handleDashboard(w http.ResponseWriter, r *http.Request, auth *A
 		}
 		ps.EffectiveCapUSD = ps.CapUSD
 		ps.CapSource = "reference"
+		gp := report.AllPoolSummaries[k][window]
 		if pw, ok := poolWindows[k]; ok && pw.officialAvail {
-			// 官方已消耗 >= 5% 且本周期全车已上报等效金额 > 0 时，才启用反推满池实时计算额度；
-			// 已用不足 5%（剩余 > 95%）时分母极小易失真，自动回退静态参考池并向前端返回低样本标记。
-			if pw.usedFrac+1e-9 < minImpliedPoolUsedFrac {
+			// 1. cycle_start_override 截断了周期起点时，缺少 override 时刻的官方剩余基线，
+			//    绝不可用截断后的部分消费除以整周期官方已用比例反推满池容量；
+			// 2. 若周期内存在重置锚点（official_refill / manual_reset / official_rollover），
+			//    必须采用 guard 基于重置后增量比例算出的口径；
+			// 3. 常规整周期仅在已用 >= 5% 且反推结果不低于合理下限时启用实测满池。
+			if pw.cycleStartIsOverride {
+				if pw.usedFrac+1e-9 < minImpliedPoolUsedFrac {
+					ps.ImpliedPoolLowSample = true
+				}
+			} else if gp.CycleResetAt != "" {
+				if gp.CapSource == "calibrated" && gp.EffectiveCapUSD > 0 {
+					implied := round2(gp.EffectiveCapUSD)
+					ps.ImpliedPoolUSD = &implied
+				} else if gp.CalibratedSamplePct+1e-9 < guard.MinCalibratedSampleFraction*100.0 {
+					ps.ImpliedPoolLowSample = true
+				}
+			} else if pw.usedFrac+1e-9 < minImpliedPoolUsedFrac {
 				ps.ImpliedPoolLowSample = true
 			} else if rawPoolCost > 0 {
 				implied := round2(rawPoolCost / pw.usedFrac)
-				ps.ImpliedPoolUSD = &implied
-				if implied > 0 {
+				if implied >= guard.MinSensiblePoolCapUSD(window, ps.CapUSD) {
+					ps.ImpliedPoolUSD = &implied
 					ps.EffectiveCapUSD = implied
 					ps.CapSource = "calibrated"
 				}
 			}
 		}
-		gp := report.AllPoolSummaries[k][window]
 		if gp.EffectiveCapUSD > 0 && (gp.CycleResetAt != "" || (gp.CapSource == "estimated" && gp.LearnedCapUSD > 0) || (window == "today" && (gp.CapSource == "calibrated" || gp.CapSource == "estimated"))) {
 			ps.EffectiveCapUSD = gp.EffectiveCapUSD
 			ps.CapSource = gp.CapSource

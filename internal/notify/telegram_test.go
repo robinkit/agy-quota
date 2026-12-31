@@ -1391,7 +1391,7 @@ func TestTelegramStatusUsesOfficial7dAfterRolloverWithStaleAndMidCycleOverrides(
 		"(官方)",
 		"01/06 18:51",
 		"$2,149.70/",
-		"<b>61.0%</b> · $2.33/",
+		"<b>61.0%</b> · $2.33/$50.00 (官方)",
 		"12/31 04:01",
 		"7d 合计 <b>$122.33</b>",
 	} {
@@ -1399,7 +1399,7 @@ func TestTelegramStatusUsesOfficial7dAfterRolloverWithStaleAndMidCycleOverrides(
 			t.Fatalf("/status missing %q, got:\n%s", want, statusReply)
 		}
 	}
-	for _, forbidden := range []string{"01/05 05:00", "01/01 06:51", "$2,029.70"} {
+	for _, forbidden := range []string{"01/05 05:00", "01/01 06:51", "$2,029.70", "$5.97", "$25.60"} {
 		if strings.Contains(statusReply, forbidden) {
 			t.Fatalf("/status must not contain stale value %q, got:\n%s", forbidden, statusReply)
 		}

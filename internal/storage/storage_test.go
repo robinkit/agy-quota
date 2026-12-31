@@ -1001,3 +1001,47 @@ func TestQuotaSnapshotContinuousReportingPreservesResetAnchorAndBlankRollover(t 
 		t.Fatalf("expected rollover anchor cleared once new reset_time starts, got %+v err=%v", r5, err)
 	}
 }
+
+func TestRecordCalibratedPoolCapRejectsDistortedFloorAndDiscardsDirtyBaseline(t *testing.T) {
+	store, err := OpenServerStore(":memory:")
+	if err != nil {
+		t.Fatalf("OpenServerStore: %v", err)
+	}
+	defer store.Close()
+
+	cp, _, err := store.CreateCarpool("校准下限防护测试", 4)
+	if err != nil {
+		t.Fatalf("CreateCarpool: %v", err)
+	}
+
+	// 1. claude_gpt 7d 参考上限 $50 -> 合理下限 $12.50，拒绝持久化 $5.97
+	if err := store.RecordCalibratedPoolCap(cp.ID, pricing.PoolClaudeGPT, "7d", "2026-12-30T20:01:13Z", 5.97, 0.39); err == nil {
+		t.Fatalf("expected RecordCalibratedPoolCap to reject distorted $5.97 for claude_gpt 7d")
+	}
+	// gemini 7d 参考上限 $2400 -> 合理下限 $30（兼容 Pro 套餐 $40+），拒绝 $10 但允许 $40
+	if err := store.RecordCalibratedPoolCap(cp.ID, pricing.PoolGemini, "7d", "2026-12-30T10:51:49Z", 10.0, 0.20); err == nil {
+		t.Fatalf("expected RecordCalibratedPoolCap to reject distorted $10 for gemini 7d")
+	}
+	if err := store.RecordCalibratedPoolCap(cp.ID, pricing.PoolGemini, "7d", "2026-12-30T10:51:49Z", 40.0, 0.20); err != nil {
+		t.Fatalf("expected Pro-level $40 gemini 7d cap to be accepted, got %v", err)
+	}
+
+	// 2. 即使旧库中已残留 $5.97 脏基线，新周期写入 $40.30（10% 样本）时也必须丢弃旧脏基线，绝不做 EMA 融合
+	if _, err := store.db.Exec(`
+		UPDATE pool_settings
+		SET cap_7d_calibrated = 5.97, cap_7d_calibrated_cycle = '2026-12-30T20:01:13Z'
+		WHERE carpool_id = ? AND pool = 'claude_gpt'
+	`, cp.ID); err != nil {
+		t.Fatalf("inject dirty baseline: %v", err)
+	}
+	if err := store.RecordCalibratedPoolCap(cp.ID, pricing.PoolClaudeGPT, "7d", "2027-01-06T20:01:13Z", 40.30, 0.10); err != nil {
+		t.Fatalf("RecordCalibratedPoolCap clean new cycle: %v", err)
+	}
+	ps, err := store.GetPoolSetting(cp.ID, pricing.PoolClaudeGPT)
+	if err != nil || ps == nil {
+		t.Fatalf("GetPoolSetting: %v", err)
+	}
+	if ps.Cap7dCalibrated != 40.30 || ps.Cap7dPrevCalibrated != 0 {
+		t.Fatalf("expected dirty baseline discarded and exact $40.30 persisted, got %+v", ps)
+	}
+}

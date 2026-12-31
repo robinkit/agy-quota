@@ -3593,21 +3593,26 @@ func (s *ServerStore) RecordCalibratedPoolCapContext(ctx context.Context, carpoo
 		return err
 	}
 
-	var curCal, curPrev float64
+	var refCap, curCal, curPrev float64
 	var curCycle string
 	if wk == "5h" {
 		err = tx.QueryRowContext(ctx, `
-			SELECT cap_5h_calibrated, cap_5h_prev_calibrated, cap_5h_calibrated_cycle
+			SELECT cap_5h_usd, cap_5h_calibrated, cap_5h_prev_calibrated, cap_5h_calibrated_cycle
 			FROM pool_settings WHERE carpool_id=? AND pool=?
-		`, carpoolID, p).Scan(&curCal, &curPrev, &curCycle)
+		`, carpoolID, p).Scan(&refCap, &curCal, &curPrev, &curCycle)
 	} else {
 		err = tx.QueryRowContext(ctx, `
-			SELECT cap_7d_calibrated, cap_7d_prev_calibrated, cap_7d_calibrated_cycle
+			SELECT cap_7d_usd, cap_7d_calibrated, cap_7d_prev_calibrated, cap_7d_calibrated_cycle
 			FROM pool_settings WHERE carpool_id=? AND pool=?
-		`, carpoolID, p).Scan(&curCal, &curPrev, &curCycle)
+		`, carpoolID, p).Scan(&refCap, &curCal, &curPrev, &curCycle)
 	}
 	if err != nil {
 		return err
+	}
+
+	minCap := minPersistedPoolCapUSD(wk, refCap)
+	if liveCap < minCap {
+		return fmt.Errorf("实测容量 %.2f 低于当前池合理下限 %.2f，拒绝持久化异常校准值", liveCap, minCap)
 	}
 
 	newPrev := curPrev
@@ -3615,6 +3620,10 @@ func (s *ServerStore) RecordCalibratedPoolCapContext(ctx context.Context, carpoo
 	if curCycle != ck {
 		newPrev = curCal
 		newCycle = ck
+	}
+	// 丢弃历史残留的极端失真基线，避免新周期 EMA 融合被旧脏值拉低。
+	if newPrev < minCap || newPrev > 1_000_000.0 {
+		newPrev = 0
 	}
 	var newCal float64
 	if newPrev > 0 {
@@ -3649,6 +3658,24 @@ func (s *ServerStore) RecordCalibratedPoolCapContext(ctx context.Context, carpoo
 		return err
 	}
 	return tx.Commit()
+}
+
+func minPersistedPoolCapUSD(windowKey string, refCap float64) float64 {
+	floor := 1.0
+	if refCap > 0 && !math.IsNaN(refCap) && !math.IsInf(refCap, 0) {
+		ratioFloor := refCap * 0.25
+		ceiling := 30.0
+		if strings.EqualFold(strings.TrimSpace(windowKey), "5h") {
+			ceiling = 10.0
+		}
+		if ratioFloor > ceiling {
+			ratioFloor = ceiling
+		}
+		if ratioFloor > floor {
+			floor = ratioFloor
+		}
+	}
+	return floor
 }
 
 func (s *ServerStore) ClearPoolCalibratedCap(carpoolID int64, pool string) (*PoolSetting, error) {

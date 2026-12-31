@@ -172,7 +172,7 @@ func TestCycleStartOverrideDualPoolIsolationAutoExpireAndLowSampleGuard(t *testi
 		t.Fatalf("5h window must not apply override, got %+v", dash5h.Team.Pools[pricing.PoolGemini])
 	}
 
-	// 3. 验证 <5% 边界（4.9% 仍低样本）与 >=5% 边界（5.0% 正常启用实测满池）
+	// 3. 验证 cycle_start_override 截断官方周期时绝不用部分消费反推满池，且清除 override 后 <5% 与 >=5% 边界正常
 	updateGemSnap := func(remFrac float64, obs time.Time, reset time.Time) {
 		r := mustJSONReq(t, http.MethodPost, ts.URL+"/api/ingest", tokA, map[string]any{
 			"official_quotas": []storage.OfficialQuotaSnapshot{
@@ -188,19 +188,40 @@ func TestCycleStartOverrideDualPoolIsolationAutoExpireAndLowSampleGuard(t *testi
 			t.Fatalf("update gemini snap want 200, got %d", r.StatusCode)
 		}
 	}
-	// 剩余 95.1% -> 已用 4.9% < 5% -> 依然低样本（且单池筛选下 Team.ImpliedPoolUSD 也为 nil，兼容未升级的 0.6.0 插件）
+	// 3a. override 仍生效时，即使官方已用达到 5.0%（剩余 95.0%），也不能拿截断后的 $60 / 0.05 污染池容
+	updateGemSnap(0.950, fixedNow.Add(-3*time.Minute), resetTime)
+	dashOv50 := fetchDashboard(t, ts.URL+"/api/dashboard?window=7d&pool=gemini", tokA)
+	gOv50 := dashOv50.Team.Pools[pricing.PoolGemini]
+	if !gOv50.CycleStartIsOverride || gOv50.ImpliedPoolUSD != nil || gOv50.CapSource != "reference" || math.Abs(gOv50.EffectiveCapUSD-2400.0) > 1e-2 {
+		t.Fatalf("active cycle_start_override must not calibrate implied pool from truncated spend, got %+v", gOv50)
+	}
+
+	// 3b. 清除 override 后，完整周期消费 $360 ($300+$60) 精确检验 <5%（4.9% 低样本）与 >=5%（5.0% -> $360/0.05=$7200）边界
+	clearOv := mustCookieReq(t, http.MethodPut, ts.URL+"/api/admin/pools/gemini", ownerCookie, ts.URL, "agy-quota", map[string]any{
+		"cycle_start_override": "",
+	})
+	if clearOv.StatusCode != http.StatusOK {
+		t.Fatalf("clear gemini override want 200, got %d", clearOv.StatusCode)
+	}
 	updateGemSnap(0.951, fixedNow.Add(-2*time.Minute), resetTime)
 	dashLow49 := fetchDashboard(t, ts.URL+"/api/dashboard?window=7d&pool=gemini", tokA)
 	g49 := dashLow49.Team.Pools[pricing.PoolGemini]
 	if !g49.ImpliedPoolLowSample || g49.ImpliedPoolUSD != nil || g49.CapSource != "reference" || dashLow49.Team.ImpliedPoolUSD != nil || dashLow49.Team.EffectiveCapSource != "reference" {
 		t.Fatalf("4.9%% used must stay low_sample without implied_pool_usd, got pool=%+v team=%+v", g49, dashLow49.Team)
 	}
-	// 剩余 95.0% -> 已用 5.0% >= 5% -> 启用实测满池 = $60 / 0.05 = $1200
 	updateGemSnap(0.950, fixedNow.Add(-1*time.Minute), resetTime)
 	dashOk50 := fetchDashboard(t, ts.URL+"/api/dashboard?window=7d&pool=gemini", tokA)
 	g50 := dashOk50.Team.Pools[pricing.PoolGemini]
-	if g50.ImpliedPoolLowSample || g50.ImpliedPoolUSD == nil || math.Abs(*g50.ImpliedPoolUSD-1200.0) > 1e-2 || g50.CapSource != "calibrated" || math.Abs(g50.EffectiveCapUSD-1200.0) > 1e-2 {
-		t.Fatalf("5.0%% used must activate calibrated implied pool $1200, got %+v", g50)
+	if g50.ImpliedPoolLowSample || g50.ImpliedPoolUSD == nil || math.Abs(*g50.ImpliedPoolUSD-7200.0) > 1e-2 || g50.CapSource != "calibrated" || math.Abs(g50.EffectiveCapUSD-7200.0) > 1e-2 {
+		t.Fatalf("5.0%% used without override must activate full-cycle calibrated implied pool $7200, got %+v", g50)
+	}
+
+	// 重新设置 override 以验证进入下个自然周期自动失效
+	reSetOv := mustCookieReq(t, http.MethodPut, ts.URL+"/api/admin/pools/gemini", ownerCookie, ts.URL, "agy-quota", map[string]any{
+		"cycle_start_override": "2026-12-25T08:00:00+08:00",
+	})
+	if reSetOv.StatusCode != http.StatusOK {
+		t.Fatalf("re-set gemini override want 200, got %d", reSetOv.StatusCode)
 	}
 
 	// 4. 验证进入下个自然周期（reset_time - 7d >= cycle_start_override）后自动无痕失效

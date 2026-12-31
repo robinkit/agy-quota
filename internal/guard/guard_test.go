@@ -2471,3 +2471,92 @@ func TestOfficialResetPollingGapAndBlankResetRolloverPreventStaleSpend(t *testin
 		t.Fatalf("expected clean active new cycle with $100 spent and empty CycleResetAt, got %+v", gActive)
 	}
 }
+
+func TestCycleStartOverrideBlocksTruncatedCalibrationAndRolloverEqualityDisablesOverride(t *testing.T) {
+	store, err := storage.OpenServerStore(":memory:")
+	if err != nil {
+		t.Fatalf("OpenServerStore: %v", err)
+	}
+	defer store.Close()
+
+	cp, _, err := store.CreateCarpool("校准防护与等值边界测试", 4)
+	if err != nil {
+		t.Fatalf("CreateCarpool: %v", err)
+	}
+	m, _, err := store.CreateMember(cp.ID, "guard-sym@example.com", "Alice", "", "", storage.RoleMember, 1, -1, -1)
+	if err != nil {
+		t.Fatalf("CreateMember: %v", err)
+	}
+	if _, err := store.UpsertPricing(cp.ID, pricing.ModelPrice{
+		ModelPattern: "claude-sym-10", MatchType: pricing.MatchTypeExact, Pool: pricing.PoolClaudeGPT, OutputPrice: 10,
+	}); err != nil {
+		t.Fatalf("UpsertPricing: %v", err)
+	}
+
+	// 1. 验证 MinSensiblePoolCapUSD 对称下限公式
+	if got := MinSensiblePoolCapUSD("7d", 50); math.Abs(got-12.5) > 1e-9 {
+		t.Fatalf("7d ref=$50 floor want $12.5, got %.2f", got)
+	}
+	if got := MinSensiblePoolCapUSD("5h", 25); math.Abs(got-6.25) > 1e-9 {
+		t.Fatalf("5h ref=$25 floor want $6.25, got %.2f", got)
+	}
+	if got := MinSensiblePoolCapUSD("7d", 2400); math.Abs(got-30.0) > 1e-9 {
+		t.Fatalf("7d ref=$2400 floor want $30 (Pro compatible), got %.2f", got)
+	}
+	if got := MinSensiblePoolCapUSD("5h", 600); math.Abs(got-10.0) > 1e-9 {
+		t.Fatalf("5h ref=$600 floor want $10, got %.2f", got)
+	}
+
+	// 2. 验证 official_rollover 锚点与 cycle_start_override 相等时，override 彻底失效且不伪造 ResetTime
+	now := time.Date(2026, 12, 31, 2, 38, 0, 0, time.UTC)
+	rolloverAt := time.Date(2026, 12, 30, 20, 1, 13, 0, time.UTC)
+	boundsEq := ComputeWindowBounds("7d", storage.PoolSetting{
+		Pool:               pricing.PoolClaudeGPT,
+		Cap7dUSD:           50,
+		CycleStartOverride: rolloverAt.Format(time.RFC3339),
+	}, &storage.QuotaSnapshot{
+		BucketID:          "3p-weekly",
+		RemainingFraction: 1.0,
+		ResetTime:         "",
+		ObservedAt:        now.Add(-10 * time.Minute).Format(time.RFC3339),
+		DetectedResetAt:   rolloverAt.Format(time.RFC3339),
+		ResetReason:       storage.QuotaResetReasonOfficialRollover,
+	}, now, DefaultLocation())
+	if boundsEq.CycleStartIsOverride || boundsEq.ResetTime != "" || boundsEq.CycleResetAt != rolloverAt.Format(time.RFC3339) {
+		t.Fatalf("rollover == cycle_start_override must disable override and keep empty ResetTime, got %+v", boundsEq)
+	}
+
+	// 3. 验证无 override 时，极端漏报导致反推值低于合理下限（如 $2.33 / 0.39 = $5.97 < $12.50）会被自动拒绝，不污染有效上限与持久化
+	if _, err := store.InsertUsageEvents(cp.ID, m.ID, []scanner.UsageRecord{
+		{SessionHash: "underrep-cld-001", StepIndex: 1, CreatedAt: "2026-12-28T10:00:00Z", Model: "claude-sym-10", OutputTokens: 233_000}, // $2.33
+	}, time.Date(2026, 12, 30, 12, 0, 0, 0, time.UTC)); err != nil {
+		t.Fatalf("InsertUsageEvents: %v", err)
+	}
+	evalNow := time.Date(2026, 12, 30, 12, 0, 0, 0, time.UTC)
+	store.SetNowFunc(func() time.Time { return evalNow })
+	if err := store.UpsertQuotaSnapshotContext(context.Background(), cp.ID, scanner.OfficialQuotaRecord{
+		BucketID:          "3p-weekly",
+		RemainingFraction: 0.61,
+		ResetTime:         "2026-12-30T20:01:13Z",
+		ObservedAt:        "2026-12-30T11:55:00Z",
+	}, storage.QuotaSourceCLI, m.ID); err != nil {
+		t.Fatalf("UpsertQuotaSnapshot: %v", err)
+	}
+	eng := New(store, DefaultLocation(), nil)
+	eng.SetNowFunc(func() time.Time { return evalNow })
+	rep, err := eng.EvaluateCarpool(cp.ID, "7d")
+	if err != nil {
+		t.Fatalf("EvaluateCarpool: %v", err)
+	}
+	c7 := rep.AllPoolSummaries[pricing.PoolClaudeGPT]["7d"]
+	if c7.CapSource != "reference" || math.Abs(c7.EffectiveCapUSD-50.0) > 0.01 {
+		t.Fatalf("distorted $5.97 liveCap (< $12.50 floor) must fall back to reference $50, got %+v", c7)
+	}
+	if _, err := eng.CheckAndAlert(cp.ID); err != nil {
+		t.Fatalf("CheckAndAlert: %v", err)
+	}
+	ps, err := store.GetPoolSetting(cp.ID, pricing.PoolClaudeGPT)
+	if err != nil || ps == nil || ps.Cap7dCalibrated != 0 {
+		t.Fatalf("distorted liveCap must not be persisted into cap_7d_calibrated, got %+v err=%v", ps, err)
+	}
+}
