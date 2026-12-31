@@ -101,7 +101,8 @@ func TestClaudeGPTAndGeminiCycleOverrideCalibrationGuardAndRolloverSelfHeal(t *t
 
 	// ── 阶段 A（2026-12-30 12:29Z）：双池均处于 cycle_start_override 截断官方自然周期态 ──
 	tBefore := time.Date(2026, 12, 30, 12, 29, 0, 0, time.UTC)
-	store.SetNowFunc(func() time.Time { return tBefore })
+	clock := newTestClock(tBefore)
+	store.SetNowFunc(clock.Now)
 	for _, ps := range []storage.PoolSetting{
 		{Pool: pricing.PoolClaudeGPT, Cap5hUSD: 25, Cap7dUSD: 50, Cap30dUSD: 200, CycleStartOverride: "2026-12-24T22:51:00Z"},
 		{Pool: pricing.PoolGemini, Cap5hUSD: 600, Cap7dUSD: 2400, Cap30dUSD: 9600, CycleStartOverride: "2026-12-24T22:51:00Z"},
@@ -123,10 +124,10 @@ func TestClaudeGPTAndGeminiCycleOverrideCalibrationGuardAndRolloverSelfHeal(t *t
 
 	dispA := &reproAlertCapturer{}
 	eng := guard.New(store, guard.DefaultLocation(), dispA)
-	eng.SetNowFunc(func() time.Time { return tBefore })
+	eng.SetNowFunc(clock.Now)
 	notifier := notify.New(store, eng, guard.DefaultLocation())
 	srv := NewWithOptions(store, Options{Engine: eng, Notifier: notifier})
-	srv.nowFunc = func() time.Time { return tBefore }
+	srv.nowFunc = clock.Now
 	ts := httptest.NewServer(srv)
 	defer ts.Close()
 
@@ -153,9 +154,7 @@ func TestClaudeGPTAndGeminiCycleOverrideCalibrationGuardAndRolloverSelfHeal(t *t
 
 	// ── 阶段 B（2026-12-31 02:38Z）：双池均自然轮转为 remaining=1.0, reset_time=""（official_rollover），旧 override 仍留存 ──
 	tAfter := time.Date(2026, 12, 31, 2, 38, 0, 0, time.UTC)
-	store.SetNowFunc(func() time.Time { return tAfter })
-	eng.SetNowFunc(func() time.Time { return tAfter })
-	srv.nowFunc = func() time.Time { return tAfter }
+	clock.Set(tAfter)
 	for _, rec := range []scanner.OfficialQuotaRecord{
 		{BucketID: "3p-weekly", RemainingFraction: 1.0, ResetTime: "", ObservedAt: "2026-12-31T02:28:25Z"},
 		{BucketID: "3p-5h", RemainingFraction: 1.0, ResetTime: "", ObservedAt: "2026-12-31T02:28:25Z"},
@@ -274,8 +273,7 @@ func TestClaudeGPTAndGeminiCycleOverrideCalibrationGuardAndRolloverSelfHeal(t *t
 
 	// 下一新周期产生真实有效消费（$4.03，官方已用 10% => liveCap=$40.30）时，持久化必须丢弃旧脏值 $5.97，不得做 EMA 污染融合
 	tNext := time.Date(2026, 12, 31, 4, 0, 0, 0, time.UTC)
-	store.SetNowFunc(func() time.Time { return tNext })
-	eng.SetNowFunc(func() time.Time { return tNext })
+	clock.Set(tNext)
 	if _, err := store.InsertUsageEvents(cp.ID, ikirito.ID, []scanner.UsageRecord{
 		{SessionHash: "cld-new-clean-01", StepIndex: 1, CreatedAt: "2026-12-31T03:30:00Z", Model: "claude-repro-10", OutputTokens: 403_000}, // $4.03
 	}, tNext); err != nil {

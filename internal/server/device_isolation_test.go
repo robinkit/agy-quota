@@ -5,12 +5,40 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/agy-quota/agy-quota/internal/scanner"
 	"github.com/agy-quota/agy-quota/internal/storage"
 )
+
+type testClock struct {
+	mu sync.RWMutex
+	t  time.Time
+}
+
+func newTestClock(t time.Time) *testClock {
+	return &testClock{t: t.UTC()}
+}
+
+func (c *testClock) Now() time.Time {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.t
+}
+
+func (c *testClock) Set(t time.Time) {
+	c.mu.Lock()
+	c.t = t.UTC()
+	c.mu.Unlock()
+}
+
+func (c *testClock) Advance(d time.Duration) {
+	c.mu.Lock()
+	c.t = c.t.Add(d)
+	c.mu.Unlock()
+}
 
 func TestDeviceDeduplicationSecondaryIsolationZombieExpiryAndBackfill(t *testing.T) {
 	dbPath := filepath.Join(t.TempDir(), "device-iso.db")
@@ -20,8 +48,8 @@ func TestDeviceDeduplicationSecondaryIsolationZombieExpiryAndBackfill(t *testing
 	}
 	defer store.Close()
 
-	currentNow := time.Date(2026, 12, 25, 12, 0, 0, 0, time.UTC)
-	store.SetNowFunc(func() time.Time { return currentNow })
+	clock := newTestClock(time.Date(2026, 12, 25, 12, 0, 0, 0, time.UTC))
+	store.SetNowFunc(clock.Now)
 
 	boot, err := store.EnsureBootstrap("agy_own_device_iso_key")
 	if err != nil {
@@ -31,7 +59,7 @@ func TestDeviceDeduplicationSecondaryIsolationZombieExpiryAndBackfill(t *testing
 	code := boot.DefaultCarpoolCode
 
 	srv := New(store)
-	srv.nowFunc = func() time.Time { return currentNow }
+	srv.nowFunc = clock.Now
 	ts := httptest.NewServer(srv)
 	defer ts.Close()
 
@@ -99,7 +127,7 @@ func TestDeviceDeduplicationSecondaryIsolationZombieExpiryAndBackfill(t *testing
 			{
 				SessionHash:  "sess-primary-001",
 				StepIndex:    1,
-				CreatedAt:    currentNow.Add(-5 * time.Minute).Format(time.RFC3339),
+				CreatedAt:    clock.Now().Add(-5 * time.Minute).Format(time.RFC3339),
 				Model:        "gemini-4-neon-high",
 				OutputTokens: 100_000,
 			},
@@ -142,7 +170,7 @@ func TestDeviceDeduplicationSecondaryIsolationZombieExpiryAndBackfill(t *testing
 	tokSub1 := joinWithDevice("alice@gmail.com", "magpie-plugin", subDev1)
 	tokSub2 := joinWithDevice("alice@gmail.com", "magpie-plugin", subDev2)
 
-	currentNow = currentNow.Add(2 * time.Minute)
+	clock.Advance(2 * time.Minute)
 	ingest(tokSub1, map[string]any{
 		"agent_version":          "magpie-plugin/0.6.2",
 		"agent_os":               "darwin/arm64",
@@ -228,7 +256,7 @@ func TestDeviceDeduplicationSecondaryIsolationZombieExpiryAndBackfill(t *testing
 
 	// 5. 时间推进 8 天（> 7 天）：停用的旧主力机成为僵尸 Token 不再计入；仅当 secondWorkstation 发送新心跳后 device_count=1；
 	//    在 secondWorkstation 发心跳前所有 Token 都超过 7 天，device_count 如实返回 0。
-	currentNow = currentNow.Add(8 * 24 * time.Hour)
+	clock.Advance(8 * 24 * time.Hour)
 	dashExpired := fetchDashboardWithCookie(t, ts.URL+"/api/dashboard?window=7d&pool=all", ownerCookie)
 	if dashExpired.Members[0].DeviceCount != 0 {
 		t.Fatalf("all tokens inactive > 7d should yield device_count=0, got %d", dashExpired.Members[0].DeviceCount)
@@ -248,7 +276,7 @@ func TestDeviceDeduplicationSecondaryIsolationZombieExpiryAndBackfill(t *testing
 	}
 
 	// 6. 超过 10 分钟无已匹配主设备活跃后，未匹配副机再上报时允许如实反映当前不匹配状态
-	currentNow = currentNow.Add(15 * time.Minute)
+	clock.Advance(15 * time.Minute)
 	ingest(tokSub1, map[string]any{
 		"agent_version":          "magpie-plugin/0.6.2",
 		"agent_os":               "darwin/arm64",

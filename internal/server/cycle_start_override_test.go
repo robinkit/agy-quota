@@ -30,7 +30,8 @@ func TestCycleStartOverrideDualPoolIsolationAutoExpireAndLowSampleGuard(t *testi
 	srv := New(store)
 	// 模拟 2026-12-25 10:00 UTC+8 (02:00 UTC)
 	fixedNow := time.Date(2026, 12, 25, 2, 0, 0, 0, time.UTC)
-	srv.nowFunc = func() time.Time { return fixedNow }
+	clock := newTestClock(fixedNow)
+	srv.nowFunc = clock.Now
 	ts := httptest.NewServer(srv)
 	defer ts.Close()
 
@@ -226,7 +227,7 @@ func TestCycleStartOverrideDualPoolIsolationAutoExpireAndLowSampleGuard(t *testi
 
 	// 4. 验证进入下个自然周期（reset_time - 7d >= cycle_start_override）后自动无痕失效
 	nextNow := time.Date(2026, 12, 31, 2, 0, 0, 0, time.UTC)
-	srv.nowFunc = func() time.Time { return nextNow }
+	clock.Set(nextNow)
 	nextReset := time.Date(2027, 1, 6, 10, 51, 49, 0, time.UTC) // baseStart = 2026-12-30T10:51:49Z > 2026-12-25T00:00:00Z
 	updateGemSnap(0.90, nextNow.Add(-1*time.Minute), nextReset)
 
