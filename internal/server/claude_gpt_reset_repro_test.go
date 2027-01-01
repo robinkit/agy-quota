@@ -195,8 +195,8 @@ func TestClaudeGPTAndGeminiCycleOverrideCalibrationGuardAndRolloverSelfHeal(t *t
 			if math.Abs(p7.EffectiveCapUSD-tc.cap7d) > 0.01 || p7.CapSource != "reference" {
 				t.Fatalf("%s %s 7d cap want $%.2f reference, got %+v", label, tc.pool, tc.cap7d, p7)
 			}
-			if math.Abs(p30.EffectiveCapUSD-tc.cap30d) > 0.01 || math.Abs(p30.SpentUSD-tc.spent30d) > 0.01 {
-				t.Fatalf("%s %s 30d want cap=$%.2f spent=$%.2f, got %+v", label, tc.pool, tc.cap30d, tc.spent30d, p30)
+			if math.Abs(p30.EffectiveCapUSD) > 0.01 || math.Abs(p30.SpentUSD-tc.spent30d) > 0.01 {
+				t.Fatalf("%s %s 30d want pure stats cap=$0 spent=$%.2f, got %+v", label, tc.pool, tc.spent30d, p30)
 			}
 		}
 
@@ -215,21 +215,21 @@ func TestClaudeGPTAndGeminiCycleOverrideCalibrationGuardAndRolloverSelfHeal(t *t
 		for _, want := range []string{
 			"<b>100.0%</b> · $0.00/$25.00 (官方)",
 			"<b>100.0%</b> · $0.00/$50.00 (官方)",
-			"<b>92.1%</b> · $15.72/$200.00",
+			"🔹 <code>30d\u00a0</code> 累计 <b>$15.72</b>",
 			"<b>100.0%</b> · $0.00/$2,400 (官方)",
 		} {
 			if !strings.Contains(statusReply, want) {
 				t.Fatalf("%s /status missing %q, got:\n%s", label, want, statusReply)
 			}
 		}
-		for _, forbidden := range []string{"01/01 06:51", "$5.97", "$25.58", "$25.60", "重置 ("} {
+		for _, forbidden := range []string{"01/01 06:51", "$5.97", "$25.58", "$25.60", "$15.72/", "重置 ("} {
 			if strings.Contains(statusReply, forbidden) {
 				t.Fatalf("%s /status must not contain %q, got:\n%s", label, forbidden, statusReply)
 			}
 		}
 
 		meReply := notifier.HandleCommandText(ctx, "700:REPROTOK", "7001", "private", "7001", "/me")
-		if !strings.Contains(meReply, "🟠 <b>Claude &amp; GPT 池</b> · 🟢 正常") || !strings.Contains(meReply, "$15.72/$50.00") || strings.Contains(meReply, "$6.40") || strings.Contains(meReply, "$1.49") {
+		if !strings.Contains(meReply, "🟠 <b>Claude &amp; GPT 池</b> · 🟢 正常") || !strings.Contains(meReply, "🔹 <code>30d\u00a0</code> <b>$15.72</b>") || strings.Contains(meReply, "$6.40") || strings.Contains(meReply, "$1.49") || strings.Contains(meReply, "$15.72/") {
 			t.Fatalf("%s /me unexpected claude_gpt section:\n%s", label, meReply)
 		}
 
@@ -238,8 +238,16 @@ func TestClaudeGPTAndGeminiCycleOverrideCalibrationGuardAndRolloverSelfHeal(t *t
 		if p := d7.Team.Pools[pricing.PoolClaudeGPT]; math.Abs(p.EffectiveCapUSD-50) > 0.01 || p.CycleStartIsOverride || !p.OfficialAvailable || p.OfficialResetAt != "" || p.EffectiveCycleStart != "2026-12-30T20:01:13Z" {
 			t.Fatalf("%s /api/dashboard 7d claude_gpt mismatch: %+v", label, p)
 		}
-		if p := d30.Team.Pools[pricing.PoolClaudeGPT]; math.Abs(p.EffectiveCapUSD-200) > 0.01 || math.Abs(p.CostUSD-15.72) > 0.01 {
-			t.Fatalf("%s /api/dashboard 30d claude_gpt mismatch: %+v", label, p)
+		if d30.Team.CapLabel != "近 30 天消费统计" {
+			t.Fatalf("%s /api/dashboard 30d CapLabel want 近 30 天消费统计, got %q", label, d30.Team.CapLabel)
+		}
+		if p := d30.Team.Pools[pricing.PoolClaudeGPT]; p.CapUSD != 0 || p.EffectiveCapUSD != 0 || p.UsagePctOfCap != 0 || math.Abs(p.CostUSD-15.72) > 0.01 {
+			t.Fatalf("%s /api/dashboard 30d claude_gpt must be pure stats (cap=0, cost=$15.72), got %+v", label, p)
+		}
+		for _, mc := range d30.Members {
+			if mc.QuotaStatus != "ok" || mc.EffectiveUsedPct != 0 || mc.EffectiveCapUSD != 0 {
+				t.Fatalf("%s /api/dashboard 30d member %s must have ok status & zero cap, got %+v", label, mc.Name, mc)
+			}
 		}
 	}
 

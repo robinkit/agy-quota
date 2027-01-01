@@ -1788,8 +1788,8 @@ func TestDynamicCapacityEstimatorBlendingCouplingAndSnapshotBeforeReset(t *testi
 	if pToday.CapSource != "estimated" || math.Abs(pToday.EffectiveCapUSD-1000.0) > 0.1 {
 		t.Fatalf("expected today coupled to 7d cap $1000, got %+v", pToday)
 	}
-	if p30.CapSource != "estimated" || math.Abs(p30.EffectiveCapUSD-(1000.0*30.0/7.0)) > 0.2 {
-		t.Fatalf("expected 30d coupled *30/7, got %+v", p30)
+	if p30.CapSource != "reference" || p30.EffectiveCapUSD != 0 || math.Abs(p30.SpentUSD-32) > 0.01 {
+		t.Fatalf("expected 30d pure monthly stats (cap=0, spent=$32), got %+v", p30)
 	}
 	// Verify EvaluateCarpool wrote nothing to pool_settings.
 	postRows, err := store.ListPoolSettings(cp.ID)
@@ -2072,11 +2072,11 @@ func TestPool30dFollowsWeeklyResetSurvivesRolloverAndSuppressesEarlyAlerts(t *te
 	engEarly := New(store, DefaultLocation(), dispEarly)
 	engEarly.SetNowFunc(func() time.Time { return now })
 	repEarly, _ := engEarly.EvaluateCarpool(cpEarly.ID, "7d")
-	if repEarly.AllPoolSummaries[pricing.PoolClaudeGPT]["7d"].CapConfidence != "early" ||
-		repEarly.AllPoolSummaries[pricing.PoolClaudeGPT]["30d"].CapConfidence != "early" {
-		t.Fatalf("expected early confidence on 7d/30d, got 7d=%+v 30d=%+v",
-			repEarly.AllPoolSummaries[pricing.PoolClaudeGPT]["7d"],
-			repEarly.AllPoolSummaries[pricing.PoolClaudeGPT]["30d"])
+	if repEarly.AllPoolSummaries[pricing.PoolClaudeGPT]["7d"].CapConfidence != "early" {
+		t.Fatalf("expected early confidence on 7d, got 7d=%+v", repEarly.AllPoolSummaries[pricing.PoolClaudeGPT]["7d"])
+	}
+	if p30Early := repEarly.AllPoolSummaries[pricing.PoolClaudeGPT]["30d"]; p30Early.EffectiveCapUSD != 0 || p30Early.CapConfidence != "reference" {
+		t.Fatalf("expected 30d pure stats without fake cap, got %+v", p30Early)
 	}
 	if _, err := engEarly.CheckAndAlert(cpEarly.ID); err != nil {
 		t.Fatalf("CheckAndAlert early: %v", err)
@@ -2088,7 +2088,7 @@ func TestPool30dFollowsWeeklyResetSurvivesRolloverAndSuppressesEarlyAlerts(t *te
 		}
 	}
 
-	// Cross 5% threshold -> live calibrated cap ($60 / 0.06 = $1000) -> alerts fire normally.
+	// Cross 5% threshold -> live calibrated cap ($60 / 0.06 = $1000) -> 7d alert fires normally, 30d stays pure-stats (no alert).
 	_, _ = store.InsertUsageEvents(cpEarly.ID, mEarly.ID, []scanner.UsageRecord{
 		{SessionHash: "early00000000002", StepIndex: 1, CreatedAt: now.Add(-5 * time.Minute).Format(time.RFC3339), Model: "claude-early-100", OutputTokens: 280_000}, // +$28 = $60
 	}, now)
@@ -2109,8 +2109,8 @@ func TestPool30dFollowsWeeklyResetSurvivesRolloverAndSuppressesEarlyAlerts(t *te
 			saw30d = true
 		}
 	}
-	if !saw7d || !saw30d {
-		t.Fatalf("expected calibrated alerts %s and %s, got %+v", want7dKey, want30dKey, dispEarly.teamAlerts)
+	if !saw7d || saw30d {
+		t.Fatalf("expected calibrated 7d alert %s and zero 30d alert %s, got %+v", want7dKey, want30dKey, dispEarly.teamAlerts)
 	}
 }
 
@@ -2558,5 +2558,181 @@ func TestCycleStartOverrideBlocksTruncatedCalibrationAndRolloverEqualityDisables
 	ps, err := store.GetPoolSetting(cp.ID, pricing.PoolClaudeGPT)
 	if err != nil || ps == nil || ps.Cap7dCalibrated != 0 {
 		t.Fatalf("distorted liveCap must not be persisted into cap_7d_calibrated, got %+v err=%v", ps, err)
+	}
+}
+
+func TestThirtyDayWindowIsPureStatsNoDefaultAlertsAndExplicitRuleSafe(t *testing.T) {
+	store, err := storage.OpenServerStore(":memory:")
+	if err != nil {
+		t.Fatalf("OpenServerStore: %v", err)
+	}
+	defer store.Close()
+
+	cp, _, err := store.CreateCarpool("30d纯统计车队", 4)
+	if err != nil {
+		t.Fatalf("CreateCarpool: %v", err)
+	}
+	xialu, _, err := store.CreateMember(cp.ID, "xialu352@example.com", "xialu352", "", "801", storage.RoleMember, 1, -1, -1)
+	if err != nil {
+		t.Fatalf("CreateMember xialu: %v", err)
+	}
+	for _, name := range []string{"m2", "m3", "m4"} {
+		if _, _, err := store.CreateMember(cp.ID, name+"@example.com", name, "", "", storage.RoleMember, 1, -1, -1); err != nil {
+			t.Fatalf("CreateMember %s: %v", name, err)
+		}
+	}
+	if _, err := store.UpdateTelegramConfig(cp.ID, storage.TelegramConfig{
+		Enabled:     true,
+		BotToken:    "801:PURE30D",
+		AdminChatID: "801",
+	}); err != nil {
+		t.Fatalf("UpdateTelegramConfig: %v", err)
+	}
+	if _, err := store.UpsertPricing(cp.ID, pricing.ModelPrice{
+		ModelPattern: "gem-pure30-100", MatchType: pricing.MatchTypeExact, Pool: pricing.PoolGemini, OutputPrice: 100,
+	}); err != nil {
+		t.Fatalf("UpsertPricing gemini: %v", err)
+	}
+	if _, err := store.UpsertPricing(cp.ID, pricing.ModelPrice{
+		ModelPattern: "cld-pure30-10", MatchType: pricing.MatchTypeExact, Pool: pricing.PoolClaudeGPT, OutputPrice: 10,
+	}); err != nil {
+		t.Fatalf("UpsertPricing claude: %v", err)
+	}
+	// 清空默认规则并模拟线上 cap_30d_usd=0、cap_7d_calibrated=$2269.30
+	rules, _ := store.ListLimitRules(cp.ID)
+	for _, r := range rules {
+		_ = store.DeleteLimitRule(cp.ID, r.ID)
+	}
+	if _, err := store.UpsertPoolSetting(cp.ID, storage.PoolSetting{
+		Pool: pricing.PoolGemini, Cap5hUSD: 600, Cap7dUSD: 2400, Cap30dUSD: 0,
+	}); err != nil {
+		t.Fatalf("UpsertPoolSetting gemini: %v", err)
+	}
+	if _, err := store.UpsertPoolSetting(cp.ID, storage.PoolSetting{
+		Pool: pricing.PoolClaudeGPT, Cap5hUSD: 25, Cap7dUSD: 50, Cap30dUSD: 0,
+	}); err != nil {
+		t.Fatalf("UpsertPoolSetting claude: %v", err)
+	}
+	if err := store.RecordCalibratedPoolCap(cp.ID, pricing.PoolGemini, "7d", "prior-7d", 2269.30, 0.20); err != nil {
+		t.Fatalf("RecordCalibratedPoolCap: %v", err)
+	}
+
+	now := time.Date(2027, 1, 1, 8, 0, 0, 0, time.UTC)
+	// 15 天前（仅在 30d 内、不在 5h/7d 内）高额消耗：Gemini $2,800（超过原伪上限 $2,431.40 的 115%），Claude $500（超过原伪上限 $50 的 1000%）
+	if _, err := store.InsertUsageEvents(cp.ID, xialu.ID, []scanner.UsageRecord{
+		{SessionHash: "p30-gem-00000001", StepIndex: 1, CreatedAt: now.Add(-15 * 24 * time.Hour).Format(time.RFC3339), Model: "gem-pure30-100", OutputTokens: 28_000_000}, // $2800
+		{SessionHash: "p30-cld-00000001", StepIndex: 1, CreatedAt: now.Add(-15 * 24 * time.Hour).Format(time.RFC3339), Model: "cld-pure30-10", OutputTokens: 50_000_000},  // $500
+	}, now); err != nil {
+		t.Fatalf("InsertUsageEvents: %v", err)
+	}
+
+	disp := &personalCaptureDispatcher{}
+	eng := New(store, DefaultLocation(), disp)
+	eng.SetNowFunc(func() time.Time { return now })
+
+	rep, err := eng.EvaluateCarpool(cp.ID, "30d")
+	if err != nil {
+		t.Fatalf("EvaluateCarpool: %v", err)
+	}
+	// 双池 30d 池汇总均为纯月度消费统计（EffectiveCapUSD=0, ReferenceCapUSD=0）
+	for _, tc := range []struct {
+		pool string
+		want float64
+	}{
+		{pricing.PoolGemini, 2800},
+		{pricing.PoolClaudeGPT, 500},
+	} {
+		p30 := rep.AllPoolSummaries[tc.pool]["30d"]
+		if p30.EffectiveCapUSD != 0 || p30.ReferenceCapUSD != 0 || math.Abs(p30.SpentUSD-tc.want) > 0.01 {
+			t.Fatalf("%s 30d must be pure monthly stats (cap=0, spent=$%.2f), got %+v", tc.pool, tc.want, p30)
+		}
+	}
+	// 成员 30d 配额状态在双池下恒为 ok、CapUSD=0、UsedPct=0
+	for _, me := range rep.Members {
+		if me.Member.ID != xialu.ID {
+			continue
+		}
+		for _, q := range me.Quotas {
+			if q.WindowKey == "30d" && (q.Status != "ok" || q.CapUSD != 0 || q.UsedPct != 0) {
+				t.Fatalf("member 30d quota must stay pure-stats ok with zero cap, got %+v", q)
+			}
+		}
+	}
+	// CheckAndAlert 零 30d 告警
+	alerts, err := eng.CheckAndAlert(cp.ID)
+	if err != nil {
+		t.Fatalf("CheckAndAlert: %v", err)
+	}
+	for _, a := range alerts {
+		if containsSubstr(a.RuleKey, ":30d:") {
+			t.Fatalf("must never emit default 30d alert, got %+v", a)
+		}
+	}
+
+	// 验证显式创建的自定义 limit_rule 引用 ReferenceWindow="30d" 仍安全计算（不除 0）且可正常触发
+	rule30, err := store.CreateLimitRule(cp.ID, storage.LimitRule{
+		Name:            "自定义30d成员限额",
+		Pool:            pricing.PoolGemini,
+		WindowType:      "rolling",
+		WindowSeconds:   20 * 86400,
+		Basis:           "member_quota",
+		ReferenceWindow: "30d",
+		WarnPct:         80,
+		LimitPct:        100,
+		CooldownMinutes: 60,
+		Enabled:         true,
+	})
+	if err != nil {
+		t.Fatalf("CreateLimitRule 30d: %v", err)
+	}
+	repRule, err := eng.EvaluateCarpool(cp.ID, "7d")
+	if err != nil {
+		t.Fatalf("EvaluateCarpool with explicit 30d rule: %v", err)
+	}
+	foundRule := false
+	for _, me := range repRule.Members {
+		if me.Member.ID != xialu.ID {
+			continue
+		}
+		for _, rs := range me.RuleStatuses {
+			if rs.RuleID == rule30.ID {
+				foundRule = true
+				if rs.BaseUSD <= 0 || math.IsNaN(rs.UsedPct) || math.IsInf(rs.UsedPct, 0) || rs.Status != "critical" {
+					t.Fatalf("explicit 30d custom rule must compute safe non-zero base and trigger critical, got %+v", rs)
+				}
+			}
+		}
+	}
+	if !foundRule {
+		t.Fatalf("expected explicit 30d custom rule in evaluation report")
+	}
+
+	// 验证真实 5h / 7d 窗口超限依然正常触发告警
+	if _, err := store.InsertUsageEvents(cp.ID, xialu.ID, []scanner.UsageRecord{
+		{SessionHash: "p30-gem-7d-00001", StepIndex: 1, CreatedAt: now.Add(-1 * time.Hour).Format(time.RFC3339), Model: "gem-pure30-100", OutputTokens: 7_000_000}, // $700 > $567.32 (7d) & > $150 (5h)
+	}, now); err != nil {
+		t.Fatalf("InsertUsageEvents 5h/7d: %v", err)
+	}
+	alerts2, err := eng.CheckAndAlert(cp.ID)
+	if err != nil {
+		t.Fatalf("CheckAndAlert 5h/7d: %v", err)
+	}
+	saw5h, saw7d, sawCustom := false, false, false
+	for _, a := range alerts2 {
+		if containsSubstr(a.RuleKey, ":30d:") {
+			t.Fatalf("must still never emit default 30d alert, got %+v", a)
+		}
+		if a.RuleKey == fmt.Sprintf("member_window_quota:%d:gemini:5h:critical", xialu.ID) {
+			saw5h = true
+		}
+		if a.RuleKey == fmt.Sprintf("member_window_quota:%d:gemini:7d:critical", xialu.ID) {
+			saw7d = true
+		}
+		if a.RuleKey == fmt.Sprintf("custom_limit_rule:%d:%d:critical", rule30.ID, xialu.ID) {
+			sawCustom = true
+		}
+	}
+	if !saw5h || !saw7d || !sawCustom {
+		t.Fatalf("expected 5h=%v 7d=%v custom30d=%v alerts to fire normally, got %+v", saw5h, saw7d, sawCustom, alerts2)
 	}
 }

@@ -1390,16 +1390,17 @@ func TestTelegramStatusUsesOfficial7dAfterRolloverWithStaleAndMidCycleOverrides(
 		"<b>94.7%</b> · $120.00/",
 		"(官方)",
 		"01/06 18:51",
-		"$2,149.70/",
+		"🔹 <code>30d\u00a0</code> 累计 <b>$2,149.70</b>",
 		"<b>61.0%</b> · $2.33/$50.00 (官方)",
 		"12/31 04:01",
+		"🔹 <code>30d\u00a0</code> 累计 <b>$2.33</b>",
 		"7d 合计 <b>$122.33</b>",
 	} {
 		if !strings.Contains(statusReply, want) {
 			t.Fatalf("/status missing %q, got:\n%s", want, statusReply)
 		}
 	}
-	for _, forbidden := range []string{"01/05 05:00", "01/01 06:51", "$2,029.70", "$5.97", "$25.60"} {
+	for _, forbidden := range []string{"01/05 05:00", "01/01 06:51", "$2,029.70", "$5.97", "$25.60", "$2,149.70/"} {
 		if strings.Contains(statusReply, forbidden) {
 			t.Fatalf("/status must not contain stale value %q, got:\n%s", forbidden, statusReply)
 		}
@@ -1412,5 +1413,110 @@ func TestTelegramStatusUsesOfficial7dAfterRolloverWithStaleAndMidCycleOverrides(
 	meReply := n.HandleCommandText(ctx, "961:ROLLOVERTOK", "961", "private", "961", "/me")
 	if strings.Contains(meReply, "$2,029.70") || !strings.Contains(meReply, "$120.00") {
 		t.Fatalf("/me must show only post-reset Gemini 7d spend ($120.00), got:\n%s", meReply)
+	}
+}
+
+func TestTelegramStatusAndMeRender30dAsPureSpendWithoutFakeCapOrAlertLight(t *testing.T) {
+	store, err := storage.OpenServerStore(":memory:")
+	if err != nil {
+		t.Fatalf("OpenServerStore: %v", err)
+	}
+	defer store.Close()
+
+	loc := guard.DefaultLocation()
+	fixedNow := time.Date(2027, 1, 1, 8, 0, 0, 0, time.UTC)
+	store.SetNowFunc(func() time.Time { return fixedNow })
+
+	cp, _, err := store.CreateCarpool("30d纯统计TG群", 4)
+	if err != nil {
+		t.Fatalf("CreateCarpool: %v", err)
+	}
+	xialu, _, err := store.CreateMember(cp.ID, "xialu352@example.com", "xialu352", "", "971", storage.RoleAdmin, 1, -1, -1)
+	if err != nil {
+		t.Fatalf("CreateMember xialu: %v", err)
+	}
+	for _, name := range []string{"b", "c", "d"} {
+		if _, _, err := store.CreateMember(cp.ID, name+"@example.com", name, "", "", storage.RoleMember, 1, -1, -1); err != nil {
+			t.Fatalf("CreateMember %s: %v", name, err)
+		}
+	}
+	if _, err := store.UpdateTelegramConfig(cp.ID, storage.TelegramConfig{
+		Enabled:     true,
+		BotToken:    "971:PURE30DTOK",
+		AdminChatID: "971",
+	}); err != nil {
+		t.Fatalf("UpdateTelegramConfig: %v", err)
+	}
+	if _, err := store.UpsertPricing(cp.ID, pricing.ModelPrice{
+		ModelPattern: "gem-tg30-100", MatchType: pricing.MatchTypeExact, Pool: pricing.PoolGemini, OutputPrice: 100,
+	}); err != nil {
+		t.Fatalf("UpsertPricing gemini: %v", err)
+	}
+	if _, err := store.UpsertPricing(cp.ID, pricing.ModelPrice{
+		ModelPattern: "cld-tg30-10", MatchType: pricing.MatchTypeExact, Pool: pricing.PoolClaudeGPT, OutputPrice: 10,
+	}); err != nil {
+		t.Fatalf("UpsertPricing claude: %v", err)
+	}
+	if err := store.RecordCalibratedPoolCap(cp.ID, pricing.PoolGemini, "7d", "prior-7d", 2269.30, 0.20); err != nil {
+		t.Fatalf("RecordCalibratedPoolCap: %v", err)
+	}
+
+	// 15 天前大额消费（超过原 30d 伪上限），5h/7d 为 0
+	if _, err := store.InsertUsageEvents(cp.ID, xialu.ID, []scanner.UsageRecord{
+		{SessionHash: "tg30-gem-0000001", StepIndex: 1, CreatedAt: fixedNow.Add(-15 * 24 * time.Hour).Format(time.RFC3339), Model: "gem-tg30-100", OutputTokens: 21_572_500}, // $2,157.25
+		{SessionHash: "tg30-cld-0000001", StepIndex: 1, CreatedAt: fixedNow.Add(-15 * 24 * time.Hour).Format(time.RFC3339), Model: "cld-tg30-10", OutputTokens: 1_572_000},   // $15.72
+	}, fixedNow); err != nil {
+		t.Fatalf("InsertUsageEvents: %v", err)
+	}
+
+	eng := guard.New(store, loc, nil)
+	eng.SetNowFunc(func() time.Time { return fixedNow })
+	n := New(store, eng, loc)
+	ctx := context.Background()
+
+	statusReply := n.HandleCommandText(ctx, "971:PURE30DTOK", "971", "private", "971", "/status")
+	for _, want := range []string{
+		"🔹 <code>30d\u00a0</code> 累计 <b>$2,157.25</b>",
+		"🔹 <code>30d\u00a0</code> 累计 <b>$15.72</b>",
+	} {
+		if !strings.Contains(statusReply, want) {
+			t.Fatalf("/status missing pure 30d spend line %q, got:\n%s", want, statusReply)
+		}
+	}
+	for _, forbidden := range []string{"$2,157.25/", "$15.72/", "$2,431.40", "$9,600"} {
+		if strings.Contains(statusReply, forbidden) {
+			t.Fatalf("/status must not display fake 30d cap %q, got:\n%s", forbidden, statusReply)
+		}
+	}
+
+	meReply := n.HandleCommandText(ctx, "971:PURE30DTOK", "971", "private", "971", "/me")
+	for _, want := range []string{
+		"🔵 <b>Gemini 池</b> · 🟢 正常",
+		"🟠 <b>Claude &amp; GPT 池</b> · 🟢 正常",
+		"🔹 <code>30d\u00a0</code> <b>$2,157.25</b>",
+		"🔹 <code>30d\u00a0</code> <b>$15.72</b>",
+	} {
+		if !strings.Contains(meReply, want) {
+			t.Fatalf("/me missing pure 30d line %q, got:\n%s", want, meReply)
+		}
+	}
+	for _, forbidden := range []string{"🟡 预警", "🔴 触限", "🟡 <code>30d", "🔴 <code>30d", "$2,431.40", "$2,157.25/"} {
+		if strings.Contains(meReply, forbidden) {
+			t.Fatalf("/me must not show 30d alert light or fake cap %q, got:\n%s", forbidden, meReply)
+		}
+	}
+
+	// 防御性验证：tgPoolWorstStatusMeta 即使收到 30d=critical 也必须跳过
+	emoji, label := tgPoolWorstStatusMeta([]guard.MemberQuotaSummary{
+		{WindowKey: "today", Status: "critical", UsedPct: 200},
+		{WindowKey: "30d", Status: "critical", UsedPct: 300},
+		{WindowKey: "5h", Status: "ok", UsedPct: 5},
+		{WindowKey: "7d", Status: "ok", UsedPct: 10},
+	})
+	if emoji != "🟢" || label != "正常" {
+		t.Fatalf("tgPoolWorstStatusMeta must skip both today and 30d, got %s %s", emoji, label)
+	}
+	if zero30 := tgFormatMemberQuotaLine(guard.MemberQuotaSummary{WindowKey: "30d", SpentUSD: 0, CapUSD: 0, Status: "ok"}, false); zero30 != "⚪ <code>30d\u00a0</code> $0.00" {
+		t.Fatalf("unexpected zero-spend 30d line: %q", zero30)
 	}
 }

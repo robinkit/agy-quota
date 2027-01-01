@@ -899,9 +899,6 @@ func (e *Engine) EvaluateCarpoolContext(ctx context.Context, carpoolID int64, wi
 		},
 	}
 	for _, ps := range poolSettingRows {
-		if ps.Cap30dUSD <= 0 && ps.Cap7dUSD > 0 {
-			ps.Cap30dUSD = ps.Cap7dUSD * 4
-		}
 		psMap[ps.Pool] = ps
 	}
 
@@ -1069,22 +1066,11 @@ func (e *Engine) EvaluateCarpoolContext(ctx context.Context, carpoolID int64, wi
 				refCap = ps.Cap5hUSD
 				effCap = refCap
 			case "30d":
-				refCap = ps.Cap30dUSD
-				if refCap <= 0 {
-					refCap = ps.Cap7dUSD * 4
-				}
-				effCap = refCap
-				if weekSum, ok := allPoolSummaries[pool]["7d"]; ok &&
-					(weekSum.CapSource == "calibrated" || weekSum.CapSource == "estimated") &&
-					weekSum.rawEffectiveCapUSD > 0 {
-					effCap = weekSum.rawEffectiveCapUSD * (30.0 / 7.0)
-					capSource = weekSum.CapSource
-					capConfidence = weekSum.CapConfidence
-					calibratedSamplePct = weekSum.CalibratedSamplePct
-					if weekSum.LearnedCapUSD > 0 {
-						learnedCapUSD = round2(weekSum.LearnedCapUSD * (30.0 / 7.0))
-					}
-				}
+				// 30d 仅作纯月度消费统计（与 today 保持同一纯统计语义），不再以 7d × 30/7 或 7d × 4 伪造默认限额。
+				refCap = 0
+				effCap = 0
+				capSource = "reference"
+				capConfidence = "reference"
 			case "today":
 				refCap = ps.Cap7dUSD
 				effCap = refCap
@@ -1332,6 +1318,19 @@ func (e *Engine) EvaluateCarpoolContext(ctx context.Context, carpoolID int64, wi
 		return pct, source, capUSD
 	}
 
+	resolveRulePoolCap := func(pool, refWK string) float64 {
+		if refWK != "30d" {
+			return allPoolSummaries[pool][refWK].rawEffectiveCapUSD
+		}
+		if psMap[pool].Cap30dUSD > 0 {
+			return psMap[pool].Cap30dUSD
+		}
+		if weekCap := allPoolSummaries[pool]["7d"].rawEffectiveCapUSD; weekCap > 0 {
+			return weekCap * (30.0 / 7.0)
+		}
+		return psMap[pool].Cap7dUSD * (30.0 / 7.0)
+	}
+
 	selectedWK := strings.ToLower(strings.TrimSpace(windowKey))
 	if selectedWK != "5h" && selectedWK != "7d" && selectedWK != "30d" && selectedWK != "today" {
 		selectedWK = "7d"
@@ -1431,7 +1430,7 @@ func (e *Engine) EvaluateCarpoolContext(ctx context.Context, carpoolID int64, wi
 				pct, src, capUSD := resolveMemberQuota(m, pool, wk)
 				usedPct := safePct(mSpent, capUSD)
 				status := "ok"
-				if wk != "today" {
+				if wk != "today" && wk != "30d" {
 					if capUSD > 0 && usedPct >= 100 {
 						status = "critical"
 					} else if capUSD > 0 && usedPct >= 80 {
@@ -1515,17 +1514,26 @@ func (e *Engine) EvaluateCarpoolContext(ctx context.Context, carpoolID int64, wi
 			}
 			if r.Basis == "pool" {
 				if r.Pool == pricing.PoolAll {
-					baseUSD = safeAdd(allPoolSummaries[pricing.PoolGemini][refWK].rawEffectiveCapUSD, allPoolSummaries[pricing.PoolClaudeGPT][refWK].rawEffectiveCapUSD)
+					baseUSD = safeAdd(resolveRulePoolCap(pricing.PoolGemini, refWK), resolveRulePoolCap(pricing.PoolClaudeGPT, refWK))
 				} else {
-					baseUSD = allPoolSummaries[r.Pool][refWK].rawEffectiveCapUSD
+					baseUSD = resolveRulePoolCap(r.Pool, refWK)
 				}
 			} else {
+				resolveRuleMemberCap := func(pool string) float64 {
+					pct, _, capUSD := resolveMemberQuota(m, pool, refWK)
+					if refWK != "30d" {
+						return capUSD
+					}
+					v := resolveRulePoolCap(pool, refWK) * (pct / 100.0)
+					if math.IsNaN(v) || math.IsInf(v, 0) || v < 0 {
+						return 0
+					}
+					return v
+				}
 				if r.Pool == pricing.PoolAll {
-					_, _, c1 := resolveMemberQuota(m, pricing.PoolGemini, refWK)
-					_, _, c2 := resolveMemberQuota(m, pricing.PoolClaudeGPT, refWK)
-					baseUSD = safeAdd(c1, c2)
+					baseUSD = safeAdd(resolveRuleMemberCap(pricing.PoolGemini), resolveRuleMemberCap(pricing.PoolClaudeGPT))
 				} else {
-					_, _, baseUSD = resolveMemberQuota(m, r.Pool, refWK)
+					baseUSD = resolveRuleMemberCap(r.Pool)
 				}
 			}
 
@@ -1993,7 +2001,7 @@ func (e *Engine) CheckAndAlert(carpoolID int64) ([]PendingAlert, error) {
 			continue
 		}
 		for _, q := range me.Quotas {
-			if q.WindowKey == "today" {
+			if q.WindowKey == "today" || q.WindowKey == "30d" {
 				continue
 			}
 			if ps, ok := report.AllPoolSummaries[q.Pool][q.WindowKey]; ok && ps.CapConfidence == "early" {

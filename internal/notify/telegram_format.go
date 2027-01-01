@@ -335,10 +335,19 @@ func tgPoolRemainHint(remPct float64) string {
 	}
 }
 
+func tgIsPureStatWindow(wk string) bool {
+	switch strings.ToLower(strings.TrimSpace(wk)) {
+	case "today", "30d":
+		return true
+	default:
+		return false
+	}
+}
+
 func tgPoolWorstStatusMeta(quotas []guard.MemberQuotaSummary) (emoji, label string) {
 	hasWarn := false
 	for _, q := range quotas {
-		if strings.EqualFold(strings.TrimSpace(q.WindowKey), "today") {
+		if tgIsPureStatWindow(q.WindowKey) {
 			continue
 		}
 		switch strings.ToLower(strings.TrimSpace(q.Status)) {
@@ -497,7 +506,8 @@ func tgRenderSpendCard(title string, total, gemini, claude float64, topModels []
 }
 
 func tgFormatMemberQuotaLine(q guard.MemberQuotaSummary, idle bool) string {
-	if strings.EqualFold(strings.TrimSpace(q.WindowKey), "today") {
+	wk := strings.ToLower(strings.TrimSpace(q.WindowKey))
+	if wk == "today" {
 		if idle || math.IsNaN(q.SpentUSD) || math.IsInf(q.SpentUSD, 0) || q.SpentUSD <= 0.0001 {
 			return fmt.Sprintf("⚪ %s $0.00", tgWindowTag(q.WindowKey))
 		}
@@ -508,6 +518,12 @@ func tgFormatMemberQuotaLine(q guard.MemberQuotaSummary, idle bool) string {
 			}
 			return fmt.Sprintf("🔹 %s <b>%s</b> · 占 7d <b>%.1f%%</b>",
 				tgWindowTag(q.WindowKey), tgFormatUSD(q.SpentUSD), pct)
+		}
+		return fmt.Sprintf("🔹 %s <b>%s</b>", tgWindowTag(q.WindowKey), tgFormatUSD(q.SpentUSD))
+	}
+	if wk == "30d" {
+		if idle || math.IsNaN(q.SpentUSD) || math.IsInf(q.SpentUSD, 0) || q.SpentUSD <= 0.0001 {
+			return fmt.Sprintf("⚪ %s $0.00", tgWindowTag(q.WindowKey))
 		}
 		return fmt.Sprintf("🔹 %s <b>%s</b>", tgWindowTag(q.WindowKey), tgFormatUSD(q.SpentUSD))
 	}
@@ -545,8 +561,8 @@ func tgRenderMemberQuotaAndRules(eval *guard.MemberEvaluation) (activeBlock, ale
 		active := false
 		for _, q := range qs {
 			st := strings.ToLower(strings.TrimSpace(q.Status))
-			isToday := strings.EqualFold(strings.TrimSpace(q.WindowKey), "today")
-			if q.SpentUSD > 0.0001 || (!isToday && (st == "warn" || st == "critical")) {
+			isPureStat := tgIsPureStatWindow(q.WindowKey)
+			if q.SpentUSD > 0.0001 || (!isPureStat && (st == "warn" || st == "critical")) {
 				active = true
 				break
 			}
@@ -772,6 +788,14 @@ func tgRenderStatusPoolsCard(allSummaries map[string]map[string]guard.PoolSummar
 			p, ok := byWin[wk]
 			if !poolOK || !ok {
 				b.WriteString(fmt.Sprintf("\n⚪ %s 暂无数据", tgWindowTag(wk)))
+				continue
+			}
+			if wk == "30d" {
+				if math.IsNaN(p.SpentUSD) || math.IsInf(p.SpentUSD, 0) || p.SpentUSD <= 0.0001 {
+					b.WriteString(fmt.Sprintf("\n⚪ %s 累计 $0.00", tgWindowTag(wk)))
+				} else {
+					b.WriteString(fmt.Sprintf("\n🔹 %s 累计 <b>%s</b>", tgWindowTag(wk), tgFormatUSD(p.SpentUSD)))
+				}
 				continue
 			}
 			remPct := p.RemainingPct

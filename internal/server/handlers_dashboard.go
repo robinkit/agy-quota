@@ -751,7 +751,7 @@ func (s *Server) handleDashboard(w http.ResponseWriter, r *http.Request, auth *A
 			effectiveUsedPct = acc.cost / effectiveCap * 100.0
 		}
 		status := "ok"
-		if window != "today" {
+		if window != "today" && window != "30d" {
 			if effectiveUsedPct >= 95.0 {
 				status = "over"
 			} else if effectiveUsedPct >= 75.0 {
@@ -926,7 +926,7 @@ func (s *Server) resolveWindowRange(window string, nowUTC time.Time) (startUTC, 
 		dayStart := time.Date(localNow.Year(), localNow.Month(), localNow.Day(), 0, 0, 0, 0, s.loc)
 		return dayStart.UTC(), endUTC, "今日消费（对照 7d 周配额）"
 	case "30d":
-		return nowUTC.Add(-30 * 24 * time.Hour), endUTC, "近 30 天参考容量（周容量 × 30/7）"
+		return nowUTC.Add(-30 * 24 * time.Hour), endUTC, "近 30 天消费统计"
 	default:
 		return nowUTC.Add(-7 * 24 * time.Hour), endUTC, "7 天 20x 滚动总容量"
 	}
@@ -939,10 +939,7 @@ func resolvePoolCapForWindow(ps storage.PoolSetting, window string) float64 {
 	case "today":
 		return ps.Cap7dUSD
 	case "30d":
-		if ps.Cap30dUSD > 0 {
-			return ps.Cap30dUSD
-		}
-		return ps.Cap7dUSD * (30.0 / 7.0)
+		return 0
 	default:
 		return ps.Cap7dUSD
 	}

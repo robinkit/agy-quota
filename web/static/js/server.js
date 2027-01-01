@@ -1703,42 +1703,60 @@ function renderPoolSummaryCard(poolKey, ps, badgeCls, badgeText, fillCls, displa
   };
   const isRemaining = normalizeDisplayMode(displayMode) === 'remaining';
   const hasOfficial = Boolean(p.official_available && p.official_remaining_pct !== undefined);
+  const isPureStat30d = state.window === '30d' || (!hasOfficial && Number(p.cap_usd || 0) <= 0);
   const isManualOfficial = hasOfficial && p.quota_source === 'manual_official';
-  const usedPct = hasOfficial
-    ? Number(p.official_used_pct ?? Math.max(0, 100 - Number(p.official_remaining_pct ?? 100)))
-    : Number(p.usage_pct_of_cap || 0);
-  const remPct = hasOfficial
-    ? Number(p.official_remaining_pct ?? 100)
-    : Math.min(100, Math.max(0, 100 - usedPct));
-  const barPct = isRemaining
-    ? Math.min(100, Math.max(0, remPct))
-    : Math.min(100, Math.max(0, usedPct));
-  const isDanger = isRemaining ? remPct < 5 : usedPct >= 95;
-  const isWarn = !isDanger && (isRemaining ? remPct <= 25 : usedPct >= 75);
+  const usedPct = isPureStat30d
+    ? 0
+    : hasOfficial
+      ? Number(p.official_used_pct ?? Math.max(0, 100 - Number(p.official_remaining_pct ?? 100)))
+      : Number(p.usage_pct_of_cap || 0);
+  const remPct = isPureStat30d
+    ? 100
+    : hasOfficial
+      ? Number(p.official_remaining_pct ?? 100)
+      : Math.min(100, Math.max(0, 100 - usedPct));
+  const barPct = isPureStat30d
+    ? 0
+    : isRemaining
+      ? Math.min(100, Math.max(0, remPct))
+      : Math.min(100, Math.max(0, usedPct));
+  const isDanger = !isPureStat30d && (isRemaining ? remPct < 5 : usedPct >= 95);
+  const isWarn = !isPureStat30d && !isDanger && (isRemaining ? remPct <= 25 : usedPct >= 75);
   const effectiveFillCls = isDanger ? 'fill-danger' : isWarn ? 'fill-warn' : fillCls;
   const statusBadgeCls = isDanger ? 'badge-danger' : isWarn ? 'badge-warn' : 'badge-neutral';
-  const sourceBadge = hasOfficial
-    ? isManualOfficial
-      ? '<span class="badge badge-ok">手动填入官方 %</span>'
-      : '<span class="badge badge-ok">官方 agy 同步</span>'
-    : '<span class="badge badge-neutral">静态参考池</span>';
+  const sourceBadge = isPureStat30d
+    ? '<span class="badge badge-neutral">月度消费统计</span>'
+    : hasOfficial
+      ? isManualOfficial
+        ? '<span class="badge badge-ok">手动填入官方 %</span>'
+        : '<span class="badge badge-ok">官方 agy 同步</span>'
+      : '<span class="badge badge-neutral">静态参考池</span>';
 
-  const heroHtml = isRemaining
+  const heroHtml = isPureStat30d
     ? `
       <div class="pool-official-hero">
-        <span class="metric-big num">剩余 ${fmtPct(remPct)}</span>
-        <span class="badge ${statusBadgeCls} num">已用 ${fmtPct(usedPct)}</span>
+        <span class="metric-big num">${fmtUSD(p.cost_usd)}</span>
+        <span class="badge badge-neutral">近 30 天累计</span>
       </div>
     `
-    : `
-      <div class="pool-official-hero">
-        <span class="metric-big num">已用 ${fmtPct(usedPct)}</span>
-        <span class="badge ${statusBadgeCls} num">剩余 ${fmtPct(remPct)}</span>
-      </div>
-    `;
+    : isRemaining
+      ? `
+        <div class="pool-official-hero">
+          <span class="metric-big num">剩余 ${fmtPct(remPct)}</span>
+          <span class="badge ${statusBadgeCls} num">已用 ${fmtPct(usedPct)}</span>
+        </div>
+      `
+      : `
+        <div class="pool-official-hero">
+          <span class="metric-big num">已用 ${fmtPct(usedPct)}</span>
+          <span class="badge ${statusBadgeCls} num">剩余 ${fmtPct(remPct)}</span>
+        </div>
+      `;
 
   let resetLineHtml = '';
-  if (hasOfficial) {
+  if (isPureStat30d) {
+    resetLineHtml = '<div class="metric-sub">纯月度消费统计（不设默认 30d 限额，配额预警仅针对 5h / 7d）</div>';
+  } else if (hasOfficial) {
     const resetText = p.official_reset_at
       ? `重置于 ${fmtTimeShort(p.official_reset_at)}`
       : isManualOfficial
@@ -1751,22 +1769,26 @@ function renderPoolSummaryCard(poolKey, ps, badgeCls, badgeText, fillCls, displa
     resetLineHtml = `<div class="metric-sub num">已报 ${fmtUSD(p.cost_usd)} · 官方参考额度 ${fmtUSD(p.cap_usd)}</div>`;
   }
 
-  const isLowSample = Boolean(p.implied_pool_low_sample);
-  const hasImplied = !isLowSample && p.implied_pool_usd !== undefined && p.implied_pool_usd !== null && Number(p.implied_pool_usd) > 0;
-  const impliedValText = hasImplied
-    ? fmtUSD(p.implied_pool_usd)
-    : isLowSample
-      ? '暂按参考池'
-      : hasOfficial
-        ? '待消耗 ≥5%'
-        : '待手动校准';
-  const impliedSubText = hasImplied
-    ? '全员接入后最准'
-    : isLowSample
-      ? '已用不足 5%'
-      : hasOfficial
-        ? '已用≥5%自动反推'
-        : '填入剩余%即反推';
+  const isLowSample = !isPureStat30d && Boolean(p.implied_pool_low_sample);
+  const hasImplied = !isPureStat30d && !isLowSample && p.implied_pool_usd !== undefined && p.implied_pool_usd !== null && Number(p.implied_pool_usd) > 0;
+  const impliedValText = isPureStat30d
+    ? '纯统计'
+    : hasImplied
+      ? fmtUSD(p.implied_pool_usd)
+      : isLowSample
+        ? '暂按参考池'
+        : hasOfficial
+          ? '待消耗 ≥5%'
+          : '待手动校准';
+  const impliedSubText = isPureStat30d
+    ? '不设默认月限额'
+    : hasImplied
+      ? '全员接入后最准'
+      : isLowSample
+        ? '已用不足 5%'
+        : hasOfficial
+          ? '已用≥5%自动反推'
+          : '填入剩余%即反推';
 
   const metaBadges = [];
   if (p.cycle_start_is_override && p.effective_cycle_start) {
@@ -1820,7 +1842,7 @@ function renderPoolSummaryCard(poolKey, ps, badgeCls, badgeText, fillCls, displa
         </div>
         <div class="pool-metric-cell">
           <div class="pool-metric-label">官方参考额度</div>
-          <div class="pool-metric-val num">${fmtUSD(p.cap_usd)}</div>
+          <div class="pool-metric-val num">${isPureStat30d ? '不设限额' : fmtUSD(p.cap_usd)}</div>
           <div class="pool-metric-sub num">5h ${fmtUSDCompact(p.cap_5h_usd)} / 7d ${fmtUSDCompact(p.cap_7d_usd)}</div>
         </div>
         <div class="pool-metric-cell" title="基于已接入成员上报自动反推：全车已上报 ÷ 官方已用%，全员接入后最准">
@@ -1876,10 +1898,12 @@ function renderDashboard(data) {
       : '<span class="badge badge-ok">已同步官方校准</span>'
     : '<span class="badge badge-neutral">静态参考模式</span>';
   const teamEffCal =
-    team.effective_cap_source === 'calibrated' && Number(team.effective_pool_cap_usd || 0) > 0;
-  let teamSubLine = teamEffCal
-    ? `实测有效满池 ≈ ${fmtUSD(team.effective_pool_cap_usd)} · 官方参考 ${fmtUSD(team.pool_cap_usd)}`
-    : `官方参考合计 ${fmtUSD(team.pool_cap_usd)} · Gemini 与 Claude/GPT 独立计额`;
+    state.window !== '30d' && team.effective_cap_source === 'calibrated' && Number(team.effective_pool_cap_usd || 0) > 0;
+  let teamSubLine = state.window === '30d'
+    ? '近 30 天纯消费统计 · 不设默认月限额（真实限额以 5h / 7d 为准）'
+    : teamEffCal
+      ? `实测有效满池 ≈ ${fmtUSD(team.effective_pool_cap_usd)} · 官方参考 ${fmtUSD(team.pool_cap_usd)}`
+      : `官方参考合计 ${fmtUSD(team.pool_cap_usd)} · Gemini 与 Claude/GPT 独立计额`;
   if (state.pool !== 'all' && team.official_available && team.official_remaining_pct !== undefined) {
     const impliedTxt = team.implied_pool_usd ? ` · 实时计算 ${fmtUSD(team.implied_pool_usd)}` : '';
     const officialLead = state.displayMode === 'used'
@@ -1931,7 +1955,7 @@ function renderDashboard(data) {
     `;
   } else {
     membersGrid.innerHTML = members
-      .map((m) => renderMemberCardHTML(m, { allowEditSelf: true, displayMode: state.displayMode }))
+      .map((m) => renderMemberCardHTML(m, { allowEditSelf: true, displayMode: state.displayMode, window: state.window }))
       .join('');
   }
 

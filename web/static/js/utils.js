@@ -194,30 +194,38 @@ export function renderMemberCardHTML(m, opts = {}) {
       : effCap > 0
         ? (costUsd / effCap) * 100
         : Number(m.quota_usage_pct || 0);
-  const isOver = effPct >= 100;
-  const overPct = Math.max(0, effPct - 100);
-  const remPct = Math.min(100, Math.max(0, 100 - effPct));
-  const remUsd = Math.max(0, effCap - costUsd);
-  const effectiveStatus =
-    effPct >= 95 || m.quota_status === 'over'
+  const isPureStat = opts.window === '30d' || effCap <= 0;
+  const isOver = !isPureStat && effPct >= 100;
+  const overPct = isPureStat ? 0 : Math.max(0, effPct - 100);
+  const remPct = isPureStat ? 100 : Math.min(100, Math.max(0, 100 - effPct));
+  const remUsd = isPureStat ? 0 : Math.max(0, effCap - costUsd);
+  const effectiveStatus = isPureStat
+    ? 'ok'
+    : effPct >= 95 || m.quota_status === 'over'
       ? 'over'
       : effPct >= 75 || m.quota_status === 'warn'
         ? 'warn'
         : 'ok';
   const fillCls = effectiveStatus === 'over' ? 'fill-danger' : effectiveStatus === 'warn' ? 'fill-warn' : 'fill-ok';
-  const quotaBarWidth = isRemaining ? (isOver ? 0 : remPct) : Math.min(100, Math.max(0, effPct));
+  const quotaBarWidth = isPureStat ? 0 : (isRemaining ? (isOver ? 0 : remPct) : Math.min(100, Math.max(0, effPct)));
   const teamShareWidth = Math.min(100, Math.max(0, Number(m.team_share_pct || 0)));
   const benchPct = Math.min(96, Math.max(4, Number(m.share_pct || 25)));
   const emailDisplay = m.email || m.email_mask || '';
   const deviceCount = Number(m.device_count || 0);
-  const capHTML = isCalibrated
-    ? `<div class="member-cap num" title="按官方实时校准反推满池均摊">实测均摊 ≈ ${fmtUSD(effCap)}</div><div class="member-cap-ref num">参考 ${fmtUSD(refCap)}</div>`
-    : `<div class="member-cap num">参考均摊 ${fmtUSD(effCap)}</div>`;
-  const personalProgressLabel = isRemaining
-    ? (isCalibrated ? '个人实测剩余额度' : '个人参考剩余额度')
-    : (isCalibrated ? '个人实测额度已用' : '个人参考额度已用');
+  const capHTML = isPureStat
+    ? '<div class="member-cap num">月度纯统计</div><div class="member-cap-ref">不设默认 30d 限额</div>'
+    : isCalibrated
+      ? `<div class="member-cap num" title="按官方实时校准反推满池均摊">实测均摊 ≈ ${fmtUSD(effCap)}</div><div class="member-cap-ref num">参考 ${fmtUSD(refCap)}</div>`
+      : `<div class="member-cap num">参考均摊 ${fmtUSD(effCap)}</div>`;
+  const personalProgressLabel = isPureStat
+    ? '30 天累计消费'
+    : isRemaining
+      ? (isCalibrated ? '个人实测剩余额度' : '个人参考剩余额度')
+      : (isCalibrated ? '个人实测额度已用' : '个人参考额度已用');
   let personalStatusBadgeHTML = '';
-  if (isRemaining) {
+  if (isPureStat) {
+    personalStatusBadgeHTML = `<span class="badge badge-neutral num">仅统计 · ${fmtUSD(costUsd)}</span>`;
+  } else if (isRemaining) {
     if (isOver) {
       personalStatusBadgeHTML = `<span class="badge badge-danger num">已超额 +${fmtPct(overPct)}</span>`;
     } else if (effectiveStatus === 'over') {
